@@ -1,0 +1,78 @@
+#pragma once
+
+#include "seppia/types.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+namespace seppia::cuda {
+
+enum class AllReduceBackend : uint8_t {
+    direct_p2p,
+    host_bounce,
+};
+
+enum class AllReduceFault : uint32_t {
+    none = 0,
+    timeout = 1,
+    peer_abort = 2,
+    shape_mismatch = 3,
+    desync = 4,
+};
+
+inline constexpr uint64_t k_allreduce_timeout_ns = 4'000'000'000ull;
+
+struct AllReduceOptions {
+    int max_rows = 0;
+    int hidden = 2048;
+    AllReduceBackend backend = AllReduceBackend::direct_p2p;
+    bool allow_fallback = true;
+    uint64_t timeout_ns = k_allreduce_timeout_ns;
+};
+
+struct AllReduceReport {
+    AllReduceFault code = AllReduceFault::none;
+    int rank = -1;
+    int block = -1;
+    uint32_t want_seq = 0;
+    uint32_t seen_seq = 0;
+    uint32_t rows = 0;
+
+    bool ok() const noexcept { return code == AllReduceFault::none; }
+};
+
+const char* name(AllReduceFault fault) noexcept;
+const char* name(AllReduceBackend backend) noexcept;
+
+class AllReduce2 {
+  public:
+    AllReduce2() noexcept;
+    ~AllReduce2() noexcept;
+
+    AllReduce2(const AllReduce2&) = delete;
+    AllReduce2& operator=(const AllReduce2&) = delete;
+    AllReduce2(AllReduce2&&) noexcept;
+    AllReduce2& operator=(AllReduce2&&) noexcept;
+
+    static AllReduce2 create(int dev_a, int dev_b, const AllReduceOptions& options);
+
+    void enqueue(int rank, const uint16_t* in_bf16, uint16_t* out_bf16, int rows,
+                 Stream stream) const;
+
+    AllReduceReport poll() const noexcept;
+    void check() const;
+    void recover();
+
+    explicit operator bool() const noexcept { return impl_ != nullptr; }
+    int device(int rank) const;
+    int max_rows() const noexcept;
+    int hidden() const noexcept;
+    AllReduceBackend backend() const noexcept;
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace seppia::cuda
