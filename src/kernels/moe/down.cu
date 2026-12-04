@@ -219,21 +219,33 @@ void launch_down_generic(const uint16_t* act, int m, const int32_t* idx, const f
                          bool use_split, bool enable_pdl, Stream stream) {
     using D = MoeDims<kH, kI, kExperts>;
     const auto* w = static_cast<const uint8_t*>(expert.w2);
-    if (!use_split) {
+    if constexpr ((kI / 128) * 32 < k_tile * k_max_m) {
+        (void)ws;
+        (void)use_split;
         CUDA_CHECK(pdl_launch(
             moe_down_fused_generic_kernel<kH, kI, kExperts, k_fmt, Tree>, dim3(D::k_down_tiles),
             dim3(D::k_down_warps * 32), 0, stream, enable_pdl, act, idx, wts, w, expert.w2_scale,
             expert.w2_factor, m, conv_w, conv_state, out, conv_hist, tree_mask));
         return;
+    } else {
+        if (!use_split) {
+            CUDA_CHECK(pdl_launch(
+                moe_down_fused_generic_kernel<kH, kI, kExperts, k_fmt, Tree>, dim3(D::k_down_tiles),
+                dim3(D::k_down_warps * 32), 0, stream, enable_pdl, act, idx, wts, w,
+                expert.w2_scale, expert.w2_factor, m, conv_w, conv_state, out, conv_hist,
+                tree_mask));
+            return;
+        }
+        const int gy = m == 1 ? k_topk : std::max(k_topk, m * k_topk / k_split_slot_div);
+        dispatch_bool(gy < m * k_topk, [&](auto loop_c) {
+            CUDA_CHECK(pdl_launch(
+                moe_down_split_generic_kernel<kH, kI, kExperts, k_fmt,
+                                              std::decay_t<decltype(loop_c)>::value, Tree>,
+                dim3(D::k_down_tiles, gy), dim3(D::k_split_warps * 32), 0, stream, false, act, idx,
+                wts, w, expert.w2_scale, expert.w2_factor, m, conv_w, conv_state, out, conv_hist,
+                static_cast<uint16_t*>(ws.scratch), ws.counters, tree_mask));
+        });
     }
-    const int gy = m == 1 ? k_topk : std::max(k_topk, m * k_topk / k_split_slot_div);
-    dispatch_bool(gy < m * k_topk, [&](auto loop_c) {
-        CUDA_CHECK(pdl_launch(
-            moe_down_split_generic_kernel<kH, kI, kExperts, k_fmt, std::decay_t<decltype(loop_c)>::value, Tree>,
-            dim3(D::k_down_tiles, gy), dim3(D::k_split_warps * 32), 0, stream, false, act, idx,
-            wts, w, expert.w2_scale, expert.w2_factor, m, conv_w, conv_state, out, conv_hist,
-            static_cast<uint16_t*>(ws.scratch), ws.counters, tree_mask));
-    });
 }
 
 
@@ -579,8 +591,14 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     SEPPIA_CHECK(kI % expert_block_qk(fmt) == 0,
                  "moe::down: inter dim is not divisible by expert w2 block size");
 
+    constexpr bool k_narrow = (kI / 128) * 32 < k_tile * k_max_m;
+    SEPPIA_CHECK(!k_narrow || (fmt != weights::ExpertFormat::nvfp4 && fmt != weights::ExpertFormat::mxfp8),
+                 "moe::down: nvfp4/mxfp8 unsupported when inter < 512");
+
     bool use_split = false;
-    if (fmt == weights::ExpertFormat::nvfp4) {
+    if (k_narrow) {
+        use_split = false;
+    } else if (fmt == weights::ExpertFormat::nvfp4) {
         use_split = paths.moe_down_nvfp4 == gpu::MoeDownPath::split_k;
     } else if (fmt == weights::ExpertFormat::mxfp8) {
         use_split = paths.moe_down_mxfp8 == gpu::MoeDownPath::split_k;
@@ -606,7 +624,7 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     const uint8_t* active_tree_mask = use_tree ? tree_mask : nullptr;
 
 #ifdef SEPPIA_HAS_SM120A
-    if (!use_tree && paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a &&
+    if (kI != 256 && !use_tree && paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a &&
         facts.has_block_scaled_mma &&
         (fmt == weights::ExpertFormat::nvfp4 || fmt == weights::ExpertFormat::mxfp8)) {
         detail::down_120a(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
@@ -615,20 +633,29 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
         return;
     }
 #endif
+    (void)evict_first;
     dispatch_expert_format(fmt, [&](auto fmt_tag) {
         if constexpr (std::decay_t<decltype(fmt_tag)>::value == weights::ExpertFormat::nvfp4) {
-            dispatch_bool(use_tree, [&](auto tree_c) {
-                launch_down_fast<kH, kI, kExperts, 0, std::decay_t<decltype(tree_c)>::value>(
-                    act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
-                    active_tree_mask, ws, facts, evict_first, enable_pdl, stream);
-            });
+            if constexpr ((kI / 128) * 32 >= k_tile * k_max_m) {
+                dispatch_bool(use_tree, [&](auto tree_c) {
+                    launch_down_fast<kH, kI, kExperts, 0, std::decay_t<decltype(tree_c)>::value>(
+                        act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
+                        active_tree_mask, ws, facts, evict_first, enable_pdl, stream);
+                });
+            } else {
+                SEPPIA_UNREACHABLE();
+            }
         } else if constexpr (std::decay_t<decltype(fmt_tag)>::value ==
                              weights::ExpertFormat::mxfp8) {
-            dispatch_bool(use_tree, [&](auto tree_c) {
-                launch_down_fast<kH, kI, kExperts, 1, std::decay_t<decltype(tree_c)>::value>(
-                    act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
-                    active_tree_mask, ws, facts, evict_first, enable_pdl, stream);
-            });
+            if constexpr ((kI / 128) * 32 >= k_tile * k_max_m) {
+                dispatch_bool(use_tree, [&](auto tree_c) {
+                    launch_down_fast<kH, kI, kExperts, 1, std::decay_t<decltype(tree_c)>::value>(
+                        act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
+                        active_tree_mask, ws, facts, evict_first, enable_pdl, stream);
+                });
+            } else {
+                SEPPIA_UNREACHABLE();
+            }
         } else if constexpr (kH == 2048 && kI == 512 && kExperts == 256 &&
                              (std::decay_t<decltype(fmt_tag)>::value ==
                                   weights::ExpertFormat::iq4_xs ||
@@ -668,6 +695,10 @@ void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
             down_impl<2048, 512, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
                                       conv_hist_f32, nullptr, ws, facts, paths, stream);
             return;
+        case TileSpec::h2048_i256_e256:
+            down_impl<2048, 256, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
+                                      conv_hist_f32, nullptr, ws, facts, paths, stream);
+            return;
         case TileSpec::unsupported:
             SEPPIA_CHECK(false, "moe::down: unsupported MoE shape");
             return;
@@ -686,6 +717,10 @@ void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
             return;
         case TileSpec::h2048_i512_e256:
             down_impl<2048, 512, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
+                                      conv_hist_f32, tree_mask, ws, facts, paths, stream);
+            return;
+        case TileSpec::h2048_i256_e256:
+            down_impl<2048, 256, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
                                       conv_hist_f32, tree_mask, ws, facts, paths, stream);
             return;
         case TileSpec::unsupported:

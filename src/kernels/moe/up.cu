@@ -116,6 +116,8 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
     SEPPIA_CHECK(x_bf16 != nullptr && idx != nullptr && expert.w13 != nullptr && out_bf16 != nullptr,
                  "moe::up: null argument");
     const weights::ExpertFormat fmt = expert.w13_format;
+    SEPPIA_CHECK(kI >= 512 || (fmt != weights::ExpertFormat::nvfp4 && fmt != weights::ExpertFormat::mxfp8),
+                 "moe::up: nvfp4/mxfp8 unsupported when inter < 512");
     if (fmt == weights::ExpertFormat::nvfp4) {
         SEPPIA_CHECK(expert.w13_scale != nullptr && expert.w13_factor != nullptr,
                      "moe::up: nvfp4 requires w13_scale and w13_factor");
@@ -132,21 +134,33 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
     const bool loop = gy < m * k_topk;
 
 #ifdef SEPPIA_HAS_SM120A
-    if (paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a && facts.has_block_scaled_mma &&
+    if (kI != 256 && paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a &&
+        facts.has_block_scaled_mma &&
         (fmt == weights::ExpertFormat::nvfp4 || fmt == weights::ExpertFormat::mxfp8)) {
         detail::up_120a(x_bf16, m, idx, expert, out_bf16, grid, split, loop, evict_first,
                         enable_pdl, Shape{kH, kI, kExperts, k_topk, k_softcap}, stream);
         return;
     }
 #endif
+    (void)evict_first;
     dispatch_expert_format(fmt, [&](auto fmt_tag) {
         if constexpr (std::decay_t<decltype(fmt_tag)>::value == weights::ExpertFormat::nvfp4) {
-            launch_up_compact<kH, kI, kExperts, 0, k_softcap>(
-                x_bf16, m, idx, expert, out_bf16, facts, split, evict_first, enable_pdl, stream);
+            if constexpr (kI >= 512) {
+                launch_up_compact<kH, kI, kExperts, 0, k_softcap>(
+                    x_bf16, m, idx, expert, out_bf16, facts, split, evict_first, enable_pdl,
+                    stream);
+            } else {
+                SEPPIA_UNREACHABLE();
+            }
         } else if constexpr (std::decay_t<decltype(fmt_tag)>::value ==
                              weights::ExpertFormat::mxfp8) {
-            launch_up_compact<kH, kI, kExperts, 1, k_softcap>(
-                x_bf16, m, idx, expert, out_bf16, facts, split, evict_first, enable_pdl, stream);
+            if constexpr (kI >= 512) {
+                launch_up_compact<kH, kI, kExperts, 1, k_softcap>(
+                    x_bf16, m, idx, expert, out_bf16, facts, split, evict_first, enable_pdl,
+                    stream);
+            } else {
+                SEPPIA_UNREACHABLE();
+            }
         } else if constexpr (kH == 2048 && kI == 512 && kExperts == 256 &&
                              (std::decay_t<decltype(fmt_tag)>::value ==
                                   weights::ExpertFormat::iq4_xs ||
@@ -297,6 +311,15 @@ void up(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert
                                               stream);
             } else {
                 up_impl<2048, 512, 256, false>(x_bf16, m, idx, expert, out_bf16, facts, paths,
+                                               stream);
+            }
+            return;
+        case TileSpec::h2048_i256_e256:
+            if (shape.softcap_act) {
+                up_impl<2048, 256, 256, true>(x_bf16, m, idx, expert, out_bf16, facts, paths,
+                                              stream);
+            } else {
+                up_impl<2048, 256, 256, false>(x_bf16, m, idx, expert, out_bf16, facts, paths,
                                                stream);
             }
             return;
