@@ -2,6 +2,7 @@
 
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/moe/moe.h"
+#include "models/common/nvfp4_reorder.h"
 
 #include <algorithm>
 #include <cmath>
@@ -107,8 +108,16 @@ Raw make_raw(Rng& rng, weights::ExpertFormat f, int rows, int cols, double sd) {
 std::vector<float> decode(const Raw& r) {
     std::vector<float> out(static_cast<std::size_t>(k_alloc) * r.rows * r.cols);
     for (std::size_t i = 0; i < static_cast<std::size_t>(k_alloc) * r.rows; ++i) {
-        model::dequant_row_f32(storage_of(r.fmt), r.bytes.data() + i * r.row_bytes, r.cols,
-                               &out[i * r.cols]);
+        const uint8_t* rp = r.bytes.data() + i * r.row_bytes;
+        if (r.fmt == weights::ExpertFormat::bf16) {
+            for (int c = 0; c < r.cols; ++c) {
+                uint16_t bits = 0;
+                std::memcpy(&bits, rp + static_cast<std::size_t>(c) * 2, 2);
+                out[i * r.cols + c] = bf16_to_f32(bits);
+            }
+        } else {
+            model::dequant_row_f32(storage_of(r.fmt), rp, r.cols, &out[i * r.cols]);
+        }
         for (int c = 0; c < r.cols; ++c) out[i * r.cols + c] = round_bf16_f32(out[i * r.cols + c]);
     }
     return out;
@@ -263,8 +272,7 @@ bool test_decode(const GpuContext& ctx, Rng& rng, const HalfPair& p, weights::Ga
     const auto a_h0 = bf16_download(act_half[0]);
     const auto a_h1 = bf16_download(act_half[1]);
 
-    std::vector<float> cat(a_full.size()), ref_up(a_full.size());
-    std::vector<float> ref_h0(a_h0.size());
+    std::vector<float> cat(a_full.size());
     for (std::size_t pr = 0; pr < pairs; ++pr) {
         for (int i = 0; i < k_inter_half; ++i) {
             cat[pr * k_inter_full + i] = a_h0[pr * k_inter_half + i];
@@ -400,7 +408,9 @@ std::vector<int32_t> cpu_topk(const std::vector<float>& logits, const std::vecto
     for (int t = 0; t < tokens; ++t) {
         std::vector<int> order(k_experts);
         std::iota(order.begin(), order.end(), 0);
-        auto score = [&](int e) { return static_cast<double>(logits[static_cast<std::size_t>(t) * k_experts + e]) + bias[e]; };
+        auto score = [&](int e) {
+            return 1.0 / (1.0 + std::exp(-static_cast<double>(logits[static_cast<std::size_t>(t) * k_experts + e]))) + bias[e];
+        };
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return score(a) > score(b); });
         std::vector<int> top(order.begin(), order.begin() + k_topk);
         std::sort(top.begin(), top.end());

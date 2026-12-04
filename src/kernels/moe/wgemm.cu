@@ -1584,7 +1584,7 @@ void launch_quantize_8bit(const uint16_t* x_bf16, int rows, int cols, uint8_t* o
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <WgemmMode k_mode, class Fn>
+template <WgemmMode k_mode, bool k_allow_half = true, class Fn>
 void dispatch_wgemm_shape(const Shape& shape, const char* err_tag, Fn&& fn) {
     switch (shape.tile_spec()) {
         case TileSpec::h2304_i1152_e128:
@@ -1610,14 +1610,18 @@ void dispatch_wgemm_shape(const Shape& shape, const char* err_tag, Fn&& fn) {
             }
             return;
         case TileSpec::h2048_i256_e256:
-            if constexpr (k_mode == WgemmMode::up) {
-                dispatch_bool(shape.softcap_act, [&](auto soft_c) {
+            if constexpr (k_allow_half) {
+                if constexpr (k_mode == WgemmMode::up) {
+                    dispatch_bool(shape.softcap_act, [&](auto soft_c) {
+                        fn(std::integral_constant<int, 2048>{}, std::integral_constant<int, 256>{},
+                           soft_c);
+                    });
+                } else {
                     fn(std::integral_constant<int, 2048>{}, std::integral_constant<int, 256>{},
-                       soft_c);
-                });
+                       std::false_type{});
+                }
             } else {
-                fn(std::integral_constant<int, 2048>{}, std::integral_constant<int, 256>{},
-                   std::false_type{});
+                SEPPIA_CHECK(false, err_tag);
             }
             return;
         case TileSpec::unsupported:
@@ -1732,7 +1736,7 @@ void wgemm_down(const weights::Expert& expert, const uint16_t* act_bf16, int tok
 bool wgemm_fp8_supported(weights::ExpertFormat format, weights::GateUpLayout layout, bool is_up,
                          const gpu::Facts& facts, const Shape& shape) noexcept {
     if (!facts.has_fp8) return false;
-    if (!shape.has_fast_tile()) return false;
+    if (!shape.has_fast_tile() || shape.tile_spec() == TileSpec::h2048_i256_e256) return false;
     if (is_up && layout != weights::GateUpLayout::interleaved) return false;
     if (format != weights::ExpertFormat::nvfp4 && format != weights::ExpertFormat::mxfp8) {
         return false;
@@ -1744,8 +1748,6 @@ bool wgemm_fp8_supported(weights::ExpertFormat format, weights::GateUpLayout lay
             smem = fp8_smem_bytes<2048, 512>(nvfp4, is_up);
             break;
         case TileSpec::h2048_i256_e256:
-            smem = fp8_smem_bytes<2048, 256>(nvfp4, is_up);
-            break;
         case TileSpec::h2304_i1152_e128:
         case TileSpec::unsupported:
             smem = fp8_smem_bytes<2304, 1152>(nvfp4, is_up);
@@ -1764,8 +1766,8 @@ void quantize_fp8(const uint16_t* x_bf16, int rows, int cols, uint8_t* out_fp8,
 void wgemm_gate_up_fp8(const weights::Expert& expert, const uint8_t* x_fp8, const float* x_scales,
                        int tokens, const RouteWork& work, uint16_t* act_bf16,
                        const gpu::Facts& facts, Stream stream) {
-    dispatch_wgemm_shape<WgemmMode::up>(work.shape, "moe::wgemm_gate_up_fp8: invalid arguments",
-                                        [&](auto h_c, auto i_c, auto soft_c) {
+    dispatch_wgemm_shape<WgemmMode::up, false>(work.shape, "moe::wgemm_gate_up_fp8: invalid arguments",
+                                               [&](auto h_c, auto i_c, auto soft_c) {
         run_wgemm_fp8<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
                       WgemmMode::up, std::decay_t<decltype(soft_c)>::value>(
             expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
@@ -1777,8 +1779,8 @@ void wgemm_gate_up_fp8(const weights::Expert& expert, const uint8_t* x_fp8, cons
 void wgemm_down_fp8(const weights::Expert& expert, const uint8_t* act_fp8, const float* act_scales,
                     int tokens, const RouteWork& work, uint16_t* down_bf16,
                     const gpu::Facts& facts, Stream stream) {
-    dispatch_wgemm_shape<WgemmMode::down>(work.shape, "moe::wgemm_down_fp8: invalid arguments",
-                                          [&](auto h_c, auto i_c, auto soft_c) {
+    dispatch_wgemm_shape<WgemmMode::down, false>(work.shape, "moe::wgemm_down_fp8: invalid arguments",
+                                                 [&](auto h_c, auto i_c, auto soft_c) {
         run_wgemm_fp8<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
                       WgemmMode::down, std::decay_t<decltype(soft_c)>::value>(
             expert.w2, expert.w2_scale, expert.w2_factor, expert.w2_format,
@@ -1790,7 +1792,7 @@ void wgemm_down_fp8(const weights::Expert& expert, const uint8_t* act_fp8, const
 bool wgemm_int8_supported(weights::ExpertFormat format, weights::GateUpLayout layout, bool is_up,
                           const gpu::Facts& facts, const Shape& shape) noexcept {
     if (facts.cc() < 80) return false;
-    if (!shape.has_fast_tile()) return false;
+    if (!shape.has_fast_tile() || shape.tile_spec() == TileSpec::h2048_i256_e256) return false;
     if (is_up && layout != weights::GateUpLayout::interleaved) return false;
     if (format != weights::ExpertFormat::nvfp4) return false;
     int smem = 0;
@@ -1799,8 +1801,6 @@ bool wgemm_int8_supported(weights::ExpertFormat format, weights::GateUpLayout la
             smem = int8_smem_bytes<2048, 512>(is_up);
             break;
         case TileSpec::h2048_i256_e256:
-            smem = int8_smem_bytes<2048, 256>(is_up);
-            break;
         case TileSpec::h2304_i1152_e128:
         case TileSpec::unsupported:
             smem = int8_smem_bytes<2304, 1152>(is_up);
@@ -1819,8 +1819,8 @@ void quantize_int8(const uint16_t* x_bf16, int rows, int cols, int8_t* out_i8,
 void wgemm_gate_up_int8(const weights::Expert& expert, const int8_t* x_i8, const float* x_scales,
                         int tokens, const RouteWork& work, uint16_t* act_bf16,
                         const gpu::Facts& facts, Stream stream) {
-    dispatch_wgemm_shape<WgemmMode::up>(work.shape, "moe::wgemm_gate_up_int8: invalid arguments",
-                                        [&](auto h_c, auto i_c, auto soft_c) {
+    dispatch_wgemm_shape<WgemmMode::up, false>(work.shape, "moe::wgemm_gate_up_int8: invalid arguments",
+                                               [&](auto h_c, auto i_c, auto soft_c) {
         run_wgemm_int8<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
                        WgemmMode::up, std::decay_t<decltype(soft_c)>::value>(
             expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
@@ -1832,8 +1832,8 @@ void wgemm_gate_up_int8(const weights::Expert& expert, const int8_t* x_i8, const
 void wgemm_down_int8(const weights::Expert& expert, const int8_t* act_i8, const float* act_scales,
                      int tokens, const RouteWork& work, uint16_t* down_bf16,
                      const gpu::Facts& facts, Stream stream) {
-    dispatch_wgemm_shape<WgemmMode::down>(work.shape, "moe::wgemm_down_int8: invalid arguments",
-                                          [&](auto h_c, auto i_c, auto soft_c) {
+    dispatch_wgemm_shape<WgemmMode::down, false>(work.shape, "moe::wgemm_down_int8: invalid arguments",
+                                                 [&](auto h_c, auto i_c, auto soft_c) {
         run_wgemm_int8<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
                        WgemmMode::down, std::decay_t<decltype(soft_c)>::value>(
             expert.w2, expert.w2_scale, expert.w2_factor, expert.w2_format,

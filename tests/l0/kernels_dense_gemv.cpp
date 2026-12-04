@@ -1246,6 +1246,8 @@ int main() {
                 ok &= test_gemv_bf16(ctx, rng, m, 260, 8192, fmt);
                 ok &= test_gemv_bf16(ctx, rng, m, 512, 2048, fmt);
                 ok &= test_gemv_bf16(ctx, rng, m, 640, 2048, fmt);
+                ok &= test_gemv_bf16(ctx, rng, m, 2048, 256, fmt);
+                ok &= test_gemv_bf16(ctx, rng, m, 256, 2048, fmt);
             }
             ok &= test_gemv(ctx, rng, 1, 1, 2048, fmt);
         }
@@ -1254,6 +1256,7 @@ int main() {
             for (int m : {1, 8}) {
                 ok &= test_gemv_bf16(ctx, rng, m, 256, 2048, fmt);
                 ok &= test_gemv_bf16(ctx, rng, m, 128, 4096, fmt);
+                ok &= test_gemv_bf16(ctx, rng, m, 2048, 256, fmt);
             }
         }
         for (int m : {1, 2, 4, 8}) ok &= test_router_softmax(ctx, rng, m, 2048, 256, 8, false);
