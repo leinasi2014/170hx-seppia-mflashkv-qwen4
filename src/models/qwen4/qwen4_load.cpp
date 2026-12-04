@@ -487,22 +487,45 @@ HcWeights load_hc(Loader& ld, std::string_view gguf_prefix, std::string_view hf_
 }  // namespace
 
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
-                                      Stream stream) {
+                                      std::span<const StageSpec> stages,
+                                      std::span<const Stream> streams) {
+    SEPPIA_CHECK(!stages.empty() && stages.size() == streams.size(),
+                 "qwen4 load: stage and stream counts differ");
     std::vector<std::filesystem::path> extra;
     if (cfg.ple_path.has_value() && !cfg.ple_path->empty()) {
         extra.push_back(*cfg.ple_path);
     }
     checkpoint::Bundle bundle(cfg.model_path, extra);
-    cuda::Uploader uploader;
 
     auto w = std::make_unique<Weights>();
-    w->heap.ensure_reserved();
+    const std::size_t n_stages = stages.size();
+    w->heaps.resize(n_stages);
 
     weights::DenseFormat dense_fmt = cfg.profile.precision.dense;
     if (dense_fmt == weights::DenseFormat::fp8 && !cfg.facts.has_fp8) {
         dense_fmt = weights::DenseFormat::int8;
     }
-    Loader ld(bundle, uploader, w->heap, stream, dense_fmt);
+    std::vector<std::unique_ptr<cuda::Uploader>> uploaders(n_stages);
+    std::vector<std::unique_ptr<Loader>> loaders(n_stages);
+    for (std::size_t s = 0; s < n_stages; ++s) {
+        const cuda::ScopedDevice guard(stages[s].device);
+        uploaders[s] = std::make_unique<cuda::Uploader>();
+        w->heaps[s].ensure_reserved();
+        loaders[s] = std::make_unique<Loader>(bundle, *uploaders[s], w->heaps[s], streams[s],
+                                              dense_fmt);
+    }
+    const auto stage_of = [&](int layer) {
+        for (std::size_t s = 0; s < n_stages; ++s) {
+            if (layer >= stages[s].layer_begin && layer < stages[s].layer_end) return s;
+        }
+        throw std::out_of_range("qwen4 load: layer outside every pipeline stage");
+    };
+    const std::size_t front_stage = 0;
+    const std::size_t head_stage = n_stages - 1;
+    cuda::Uploader& uploader = *uploaders[front_stage];
+    Loader& front_ld = *loaders[front_stage];
+    Loader& head_ld = *loaders[head_stage];
+    const cuda::ScopedDevice front_guard(stages[front_stage].device);
 
     const int hidden = model.hidden;
     const int vocab = model.vocab_size;
@@ -530,9 +553,9 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     const int ple_conv_k = model.ple_conv_k > 0 ? model.ple_conv_k : k_ple_conv_k;
 
     const std::string embed_name =
-        ld.is_gguf() ? std::string("token_embd.weight") : (ld.hf_prefix() + "embed_tokens.weight");
+        front_ld.is_gguf() ? std::string("token_embd.weight") : (front_ld.hf_prefix() + "embed_tokens.weight");
     const std::string head_name =
-        ld.is_gguf() ? (bundle.contains("output.weight") ? std::string("output.weight") : embed_name)
+        front_ld.is_gguf() ? (bundle.contains("output.weight") ? std::string("output.weight") : embed_name)
                      : (bundle.contains("lm_head.weight") ? std::string("lm_head.weight") : embed_name);
 
     const checkpoint::TensorInfo& embed_ti = bundle.require(embed_name);
@@ -578,13 +601,22 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             w->embed_on_host = true;
         }
     } else {
-        w->embed = ld.dense(embed_name, vocab, hidden, weights::DenseFormat::bf16);
+        w->embed = front_ld.dense(embed_name, vocab, hidden, weights::DenseFormat::bf16);
         w->embed_on_host = false;
     }
 
-    w->hc_head = load_hc(ld, "output_hc", ld.hf_prefix() + "hyper_connection_mixer.", hc_count,
-                         hidden, hc_lowrank, false);
-    w->lm_head = ld.dense(head_name, vocab, hidden, cfg.policy.head);
+    w->head_embed = w->embed;
+    if (head_stage != front_stage && !w->embed_on_host && w->embed_mapped.data() == nullptr &&
+        cfg.enable_spec) {
+        const cuda::ScopedDevice head_guard(stages[head_stage].device);
+        w->head_embed = head_ld.dense(embed_name, vocab, hidden, weights::DenseFormat::bf16);
+    }
+    {
+        const cuda::ScopedDevice head_guard(stages[head_stage].device);
+        w->hc_head = load_hc(head_ld, "output_hc", head_ld.hf_prefix() + "hyper_connection_mixer.",
+                             hc_count, hidden, hc_lowrank, false);
+        w->lm_head = head_ld.dense(head_name, vocab, hidden, cfg.policy.head);
+    }
 
     w->layers.resize(static_cast<std::size_t>(model.num_layers));
     w->resolved_policy.wproj.resize(static_cast<std::size_t>(model.num_layers), dense_fmt);
@@ -598,6 +630,9 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     w->resolved_policy.is_embed_host = cfg.policy.is_embed_host;
 
     for (int il = 0; il < model.num_layers; ++il) {
+        const std::size_t layer_stage = stage_of(il);
+        const cuda::ScopedDevice layer_guard(stages[layer_stage].device);
+        Loader& ld = *loaders[layer_stage];
         LayerWeights& lw = w->layers[static_cast<std::size_t>(il)];
         lw.idx = il;
         lw.full_attn = is_full_attn(il, full_iv);
@@ -749,11 +784,14 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         w->resolved_policy.w2_expert[static_cast<std::size_t>(il)] = lw.moe.experts.w2_format;
     }
 
-    ld.flush();
-    uploader.drain();
-    w->heap.trim();
-    cuda::sync_setup(stream);
-    ld.release_scratch();
+    for (std::size_t s = 0; s < n_stages; ++s) {
+        const cuda::ScopedDevice guard(stages[s].device);
+        loaders[s]->flush();
+        uploaders[s]->drain();
+        w->heaps[s].trim();
+        cuda::sync_setup(streams[s]);
+        loaders[s]->release_scratch();
+    }
 
     if (model.ple_layer_idx >= 0) {
         const PleParams ple_params = PleParams::from_bundle(model, bundle);
@@ -765,7 +803,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         }
     }
 
-    if (ld.is_gguf()) {
+    if (front_ld.is_gguf()) {
         const std::string mtp_pfx = "blk." + std::to_string(model.num_layers) + ".";
         w->has_mtp_tensors = bundle.contains(mtp_pfx + "nextn.eh_proj.weight") &&
                              bundle.contains(mtp_pfx + "nextn.enorm.weight") &&

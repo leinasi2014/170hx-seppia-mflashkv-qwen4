@@ -128,7 +128,7 @@ MtpDrafter::MtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings, int ma
       max_steps_(resolve_mtp_steps(settings)),
       vocab_override_(resolve_mtp_vocab_override(rt.model_.vocab_size)),
       graphs_enabled_(rt.graphs_enabled_) {
-    weights_ = load_mtp_weights(rt_.cfg_, rt_.model_, rt_.stream_.get());
+    weights_ = load_mtp_weights(rt_.cfg_, rt_.model_, rt_.stream());
     uint64_t fp = math::fnv1a64("seppia.qwen4.mtp.v1");
     fp = math::hash_combine(fp, weights_->hash);
     fp = math::hash_combine(fp, static_cast<uint64_t>(max_steps_));
@@ -333,7 +333,8 @@ void MtpDrafter::emit_input_proj(nn::Ctx& c, int tokens, const int32_t* tok_dev,
         emb_out = emb.forward_host(c, host_tokens);
     } else {
         nn::Embedding emb{};
-        emb.table = rt_.weights_->embed;
+        emb.table = rt_.weights_->head_embed.data != nullptr ? rt_.weights_->head_embed
+                                                             : rt_.weights_->embed;
         emb.paths = &rt_.cfg_.profile.precision.paths;
         emb_out = emb(c, tok_dev, tokens);
     }
@@ -667,7 +668,7 @@ void MtpDrafter::emit_draft_step(nn::Ctx& c, int step_idx, const int32_t* tok_de
                                               ? weights_->hc_head.down_inject
                                               : weights_->hc_head.down;
         const bool want_head_hc_q8 = kernels::dense::can_prepare_q8_1(head_down, 1);
-        rt_.run_moe_and_combine(c, lw, x_mlp, x_mlp_q8, hc_state, inj_mlp.data,
+        rt_.run_moe_and_combine(c, rt_.state_->head(), lw, x_mlp, x_mlp_q8, hc_state, inj_mlp.data,
                                 weights_->hc_head.norm, hc_norm, want_head_hc_q8, next_hc_q8,
                                 false);
     }

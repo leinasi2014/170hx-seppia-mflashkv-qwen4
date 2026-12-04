@@ -18,7 +18,8 @@ void register_builtin_models();
 models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
                                           bool allow_pruned_unembed, bool enable_spec);
 int fit_ctx_or_throw(const gpu::Profile& profile, std::size_t margin_bytes, const char* caller,
-                     const ModelConfig& model = ModelConfig::inkling2_mini());
+                     const ModelConfig& model = ModelConfig::inkling2_mini(),
+                     std::span<const models::DeviceShare> shares = {});
 
 class Session {
   public:

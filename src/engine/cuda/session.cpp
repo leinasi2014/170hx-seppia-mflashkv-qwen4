@@ -6,12 +6,14 @@
 #include <mutex>
 
 #include "core/cuda/check.h"
+#include "core/cuda/peer.h"
 #include "core/host/check.h"
 #include "core/host/perf.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -35,6 +37,8 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
     cfg.model_path = resolved.options.model_path;
     cfg.vision_path = resolved.options.vision_path;
     cfg.ple_path = resolved.options.ple_path;
+    cfg.devices = resolved_devices(resolved.options);
+    cfg.parallel = resolved.options.parallel;
     cfg.vision_disabled = resolved.options.overrides.has_vision.has_value() &&
                           !*resolved.options.overrides.has_vision;
     cfg.model = ModelConfig{};
@@ -50,11 +54,23 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
 }
 
 int fit_ctx_or_throw(const gpu::Profile& profile, std::size_t margin_bytes, const char* caller,
-                     const ModelConfig& model) {
+                     const ModelConfig& model, std::span<const models::DeviceShare> shares) {
     if (profile.ctx.mode != gpu::CtxMode::auto_fit) return profile.ctx.tokens;
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    if (shares.empty()) {
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    } else {
+        free_bytes = std::numeric_limits<std::size_t>::max();
+        for (const models::DeviceShare& s : shares) {
+            std::size_t dev_free = 0;
+            std::size_t dev_total = 0;
+            const cuda::ScopedDevice guard(s.device);
+            CUDA_CHECK(cudaMemGetInfo(&dev_free, &dev_total));
+            const double scaled = static_cast<double>(dev_free) / std::max(s.fraction, 1e-6);
+            free_bytes = std::min(free_bytes, static_cast<std::size_t>(scaled));
+        }
+    }
     const int fitted = gpu::fit_ctx(free_bytes, margin_bytes, profile.precision.kv,
                                     profile.ctx.tokens, model);
     if (fitted < 16) {

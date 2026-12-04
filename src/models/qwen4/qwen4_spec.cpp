@@ -47,11 +47,16 @@ void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
     state_->last_set_m = m;
     state_->cur_pos = position;
 
-    CUDA_CHECK(cudaMemcpyAsync(state_->dev_tokens, state_->host_tokens_pinned,
-                               static_cast<std::size_t>(m) * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, stream_.get()));
-    CUDA_CHECK(cudaMemcpyAsync(state_->dev_pos, state_->host_pos_pinned, 2 * sizeof(int64_t),
-                               cudaMemcpyHostToDevice, stream_.get()));
+    for (StageState& st : state_->stages) {
+        const cuda::ScopedDevice guard(st.spec.device);
+        if (st.front) {
+            CUDA_CHECK(cudaMemcpyAsync(st.dev_tokens, state_->host_tokens_pinned,
+                                       static_cast<std::size_t>(m) * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, st.stream.get()));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(st.dev_pos, state_->host_pos_pinned, 2 * sizeof(int64_t),
+                                   cudaMemcpyHostToDevice, st.stream.get()));
+    }
 }
 
 const float* Qwen4Runtime::run_step(int m) { return run_decode_impl(m, true, false); }
@@ -60,8 +65,9 @@ const float* Qwen4Runtime::run_step_eager(int m) { return run_decode_impl(m, fal
 
 void Qwen4Runtime::run_greedy_step1() {
     const float* logits = run_decode_impl(1, true, false);
-    nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
-                              state_->decode_scratch.capacity_bytes(), stream_.get());
+    const cuda::ScopedDevice guard(state_->head().spec.device);
+    nn::Ctx c = nn::Ctx::over(state_->head().decode_scratch.data(),
+                              state_->head().decode_scratch.capacity_bytes(), state_->head().stream.get());
     nn::Sampler sampler{};
     const kernels::head::Workspace hws{state_->head_scratch, state_->head_scratch_bytes,
                                        state_->head_counters, state_->head_counter_bytes};
@@ -85,20 +91,25 @@ void Qwen4Runtime::rollback_recurrent_to(int accepted_idx) {
                  "qwen4: invalid rollback snapshot index");
     const std::size_t conv_elems = gdn_conv_layer_elems(model_);
     const std::size_t rec_elems = gdn_rec_layer_elems(model_);
-    for (int g = 0; g < state_->num_gdn; ++g) {
-        const auto gi = static_cast<std::size_t>(g);
-        const float* conv_src =
-            state_->gdn_conv_snap[gi] + static_cast<std::size_t>(accepted_idx) * conv_elems;
-        const float* rec_src =
-            state_->gdn_rec_snap[gi] + static_cast<std::size_t>(accepted_idx) * rec_elems;
-        kernels_q4::copy_f32_device(conv_src, state_->gdn_conv[gi], conv_elems, stream_.get());
-        kernels_q4::copy_f32_device(rec_src, state_->gdn_rec[gi], rec_elems, stream_.get());
-    }
-    if (state_->has_ple && state_->ple_conv_snap != nullptr) {
-        const std::size_t ple_elems = ple_conv_state_elems(model_);
-        const float* ple_src =
-            state_->ple_conv_snap + static_cast<std::size_t>(accepted_idx) * ple_elems;
-        kernels_q4::copy_f32_device(ple_src, state_->ple_conv, ple_elems, stream_.get());
+    const int iv = model_.full_attn_interval > 0 ? model_.full_attn_interval : k_full_interval;
+    for (StageState& st : state_->stages) {
+        const cuda::ScopedDevice guard(st.spec.device);
+        const Stream s = st.stream.get();
+        for (const int layer : st.gdn_layers) {
+            const auto gi = static_cast<std::size_t>(gdn_index(layer, iv));
+            const float* conv_src =
+                state_->gdn_conv_snap[gi] + static_cast<std::size_t>(accepted_idx) * conv_elems;
+            const float* rec_src =
+                state_->gdn_rec_snap[gi] + static_cast<std::size_t>(accepted_idx) * rec_elems;
+            kernels_q4::copy_f32_device(conv_src, state_->gdn_conv[gi], conv_elems, s);
+            kernels_q4::copy_f32_device(rec_src, state_->gdn_rec[gi], rec_elems, s);
+        }
+        if (st.front && state_->has_ple && state_->ple_conv_snap != nullptr) {
+            const std::size_t ple_elems = ple_conv_state_elems(model_);
+            const float* ple_src =
+                state_->ple_conv_snap + static_cast<std::size_t>(accepted_idx) * ple_elems;
+            kernels_q4::copy_f32_device(ple_src, state_->ple_conv, ple_elems, s);
+        }
     }
 }
 
@@ -112,6 +123,7 @@ SpecStats Qwen4Runtime::run_plain_decode(
         return stats;
     }
 
+    const cuda::ScopedDevice head_guard(state_->head().spec.device);
     const kernels::head::Workspace hws{state_->head_scratch, state_->head_scratch_bytes,
                                        state_->head_counters, state_->head_counter_bytes};
     nn::Sampler sampler{to_sampling_params(sampling)};
@@ -121,8 +133,8 @@ SpecStats Qwen4Runtime::run_plain_decode(
         if (static_cast<std::size_t>(gen_idx) < sampling.forced.size()) {
             return sampling.forced[static_cast<std::size_t>(gen_idx)];
         }
-        nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
-                                  state_->decode_scratch.capacity_bytes(), stream_.get());
+        nn::Ctx c = nn::Ctx::over(state_->head().decode_scratch.data(),
+                                  state_->head().decode_scratch.capacity_bytes(), state_->head().stream.get());
         if (sampler.params.temperature <= 0.0f) {
             sampler.argmax(c, {logits_dev, 1, model_.vocab_size}, state_->dev_argmax,
                            model_.vocab_size, hws);
@@ -131,8 +143,8 @@ SpecStats Qwen4Runtime::run_plain_decode(
                            model_.vocab_size, hws);
         }
         CUDA_CHECK(cudaMemcpyAsync(state_->host_out_token_pinned, state_->dev_argmax,
-                                   sizeof(int32_t), cudaMemcpyDeviceToHost, stream_.get()));
-        cuda::sync_download(stream_.get());
+                                   sizeof(int32_t), cudaMemcpyDeviceToHost, state_->head().stream.get()));
+        cuda::sync_download(state_->head().stream.get());
         return *state_->host_out_token_pinned;
     };
 
@@ -190,6 +202,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         return stats;
     }
 
+    const cuda::ScopedDevice head_guard(state_->head().spec.device);
     const kernels::head::Workspace hws{state_->head_scratch, state_->head_scratch_bytes,
                                        state_->head_counters, state_->head_counter_bytes};
     nn::Sampler sampler{to_sampling_params(sampling)};
@@ -198,8 +211,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                            nullptr};
 
     auto sample_first = [&](const float* logits_dev) -> int32_t {
-        nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
-                                  state_->decode_scratch.capacity_bytes(), stream_.get());
+        nn::Ctx c = nn::Ctx::over(state_->head().decode_scratch.data(),
+                                  state_->head().decode_scratch.capacity_bytes(), state_->head().stream.get());
         if (sampler.params.temperature <= 0.0f) {
             sampler.argmax(c, {logits_dev, 1, model_.vocab_size}, state_->dev_argmax,
                            model_.vocab_size, hws);
@@ -208,8 +221,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
                            model_.vocab_size, hws);
         }
         CUDA_CHECK(cudaMemcpyAsync(state_->host_out_token_pinned, state_->dev_argmax,
-                                   sizeof(int32_t), cudaMemcpyDeviceToHost, stream_.get()));
-        cuda::sync_download(stream_.get());
+                                   sizeof(int32_t), cudaMemcpyDeviceToHost, state_->head().stream.get()));
+        cuda::sync_download(state_->head().stream.get());
         return *state_->host_out_token_pinned;
     };
 
@@ -244,7 +257,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                       : (drafter.has_taps() ? state_->dev_taps : nullptr);
 
     draft::Proposal prop = drafter.propose(anchor, pos, sampler.params.temperature,
-                                           next_draft_seed(), stream_.get());
+                                           next_draft_seed(), state_->head().stream.get());
     std::array<int32_t, k_max_decode_m> batch_tokens{};
     std::array<int32_t, k_max_decode_m> committed{};
 
@@ -269,20 +282,20 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     CUDA_CHECK(cudaMemcpyAsync(
                         state_->host_draft_tokens_pinned, prop.tokens_dev,
                         static_cast<std::size_t>(k_draft) * sizeof(int32_t),
-                        cudaMemcpyDeviceToHost, stream_.get()));
-                    cuda::sync_download(stream_.get());
+                        cudaMemcpyDeviceToHost, state_->head().stream.get()));
+                    cuda::sync_download(state_->head().stream.get());
                 }
             } else {
                 if (prop.count_dev != nullptr) {
                     CUDA_CHECK(cudaMemcpyAsync(state_->host_draft_count_pinned, prop.count_dev,
                                                sizeof(int32_t), cudaMemcpyDeviceToHost,
-                                               stream_.get()));
+                                               state_->head().stream.get()));
                 }
                 CUDA_CHECK(cudaMemcpyAsync(
                     state_->host_draft_tokens_pinned, prop.tokens_dev,
                     static_cast<std::size_t>(max_k) * sizeof(int32_t), cudaMemcpyDeviceToHost,
-                    stream_.get()));
-                cuda::sync_download(stream_.get());
+                    state_->head().stream.get()));
+                cuda::sync_download(state_->head().stream.get());
                 const int dev_k =
                     prop.count_dev != nullptr ? *state_->host_draft_count_pinned : max_k;
                 k_draft = std::clamp(dev_k, 0, max_k);
@@ -306,7 +319,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             const bool hit_len = stats.generated_tokens >= max_new_tokens;
             const bool hit_ctx = pos >= state_->max_ctx;
             if (hit_cancel || hit_stop || hit_len || hit_ctx || cancel.is_requested()) {
-                drafter.finish_round({}, nullptr, taps_dev, round_pos + 1, stream_.get());
+                drafter.finish_round({}, nullptr, taps_dev, round_pos + 1, state_->head().stream.get());
                 if (hit_cancel || cancel.is_requested()) stats.finish = FinishReason::cancelled;
                 else if (hit_stop) stats.finish = FinishReason::stop;
                 else if (hit_len) stats.finish = FinishReason::length;
@@ -316,7 +329,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             const std::array<int32_t, 1> verified{next_tok};
             anchor = next_tok;
             prop = drafter.advance(verified, nullptr, taps_dev, round_pos + 1,
-                                   sampler.params.temperature, next_draft_seed(), stream_.get());
+                                   sampler.params.temperature, next_draft_seed(), state_->head().stream.get());
             continue;
         }
 
@@ -333,14 +346,14 @@ SpecStats Qwen4Runtime::run_spec_decode(
         draft::Proposal clipped = prop;
         clipped.max_tokens = k_draft;
         clipped.host_count = k_draft;
-        nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
-                                  state_->decode_scratch.capacity_bytes(), stream_.get());
+        nn::Ctx c = nn::Ctx::over(state_->head().decode_scratch.data(),
+                                  state_->head().decode_scratch.capacity_bytes(), state_->head().stream.get());
         sampler.verify(c, {logits, m, model_.vocab_size}, clipped, rng, state_->dev_accept,
                        model_.vocab_size, vsc, hws);
         CUDA_CHECK(cudaMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
                                    sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
-                                   stream_.get()));
-        cuda::sync_download(stream_.get());
+                                   state_->head().stream.get()));
+        cuda::sync_download(state_->head().stream.get());
 
         const int accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_draft);
         const int32_t next_tok = state_->host_accept_pinned->next;
@@ -387,7 +400,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         if (terminal) {
             drafter.finish_round(
                 std::span<const int32_t>(committed.data(), static_cast<std::size_t>(keep_acc)),
-                nullptr, taps_dev, round_pos + 1, stream_.get());
+                nullptr, taps_dev, round_pos + 1, state_->head().stream.get());
             if (hit_cancel) stats.finish = FinishReason::cancelled;
             else if (hit_stop) stats.finish = FinishReason::stop;
             else if (hit_len) stats.finish = FinishReason::length;
@@ -399,7 +412,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         prop = drafter.advance(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
             nullptr, taps_dev, round_pos + 1, sampler.params.temperature, next_draft_seed(),
-            stream_.get());
+            state_->head().stream.get());
     }
 
     return stats;

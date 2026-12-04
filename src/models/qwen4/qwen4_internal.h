@@ -3,6 +3,7 @@
 #include "core/cuda/arena.h"
 #include "core/cuda/heap.h"
 #include "core/cuda/memory.h"
+#include "core/cuda/peer.h"
 #include "core/cuda/stream.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/dense/dense.h"
@@ -114,11 +115,20 @@ struct LayerWeights {
     MoeWeights moe{};
 };
 
+inline constexpr int k_max_stages = 4;
+
+struct StageSpec {
+    int device = 0;
+    int layer_begin = 0;
+    int layer_end = 0;
+};
+
 struct Weights {
-    cuda::Heap heap;
+    std::vector<cuda::Heap> heaps;
     cuda::MappedHost embed_mapped;
     cuda::PinnedHost embed_pinned;
     weights::Dense embed{};
+    weights::Dense head_embed{};
     bool embed_on_host = false;
 
     HcWeights hc_head{};
@@ -141,6 +151,56 @@ struct GraphKey {
     bool operator==(const GraphKey&) const noexcept = default;
 };
 
+struct StageState {
+    StageSpec spec{};
+    bool front = false;
+    bool head = false;
+    std::vector<int> full_layers;
+    std::vector<int> gdn_layers;
+
+    cuda::OwnedStream stream;
+
+    cuda::Arena kv_arena;
+    cuda::Arena qsa_arena;
+    cuda::Arena gdn_arena;
+    cuda::Arena snap_arena;
+
+    cuda::Arena checkpoint_arena;
+    void* ckpt_gdn = nullptr;
+    void* ckpt_ple = nullptr;
+    void* ckpt_qsa_tail = nullptr;
+    std::size_t ckpt_bytes = 0;
+
+    cuda::Arena fixed_io_arena;
+    int32_t* dev_tokens = nullptr;
+    int64_t* dev_pos = nullptr;
+    __nv_bfloat16* dev_embed_stage = nullptr;
+    __nv_bfloat16* dev_hc_mid = nullptr;
+    void* moe_scratch = nullptr;
+    std::size_t moe_scratch_bytes = 0;
+    uint32_t* moe_counters = nullptr;
+    std::size_t moe_counter_bytes = 0;
+    void* router_scratch = nullptr;
+    std::size_t router_scratch_bytes = 0;
+    uint32_t* router_counters = nullptr;
+    std::size_t router_counter_bytes = 0;
+
+    cuda::Arena decode_scratch;
+    cuda::Arena prefill_scratch;
+
+    int num_full() const noexcept { return static_cast<int>(full_layers.size()); }
+    int num_gdn() const noexcept { return static_cast<int>(gdn_layers.size()); }
+    bool owns(int layer) const noexcept { return layer >= spec.layer_begin && layer < spec.layer_end; }
+};
+
+struct DecodeSegment {
+    int stage = 0;
+    int begin = 0;
+    int end = 0;
+    bool first = false;
+    bool last = false;
+};
+
 struct State {
     kv::Format kv_fmt = kv::Format::fp8;
     int max_ctx = 0;
@@ -149,7 +209,8 @@ struct State {
     int num_gdn = 0;
     bool has_ple = false;
 
-    cuda::Arena kv_arena;
+    std::vector<StageState> stages;
+
     void* kv_k[kv::k_max_full_visits]{};
     void* kv_v[kv::k_max_full_visits]{};
     void* kv_aux[kv::k_max_full_visits]{};
@@ -158,33 +219,21 @@ struct State {
     void* kv_k_win[kv::k_max_full_visits]{};
     void* kv_v_win[kv::k_max_full_visits]{};
 
-    cuda::Arena qsa_arena;
     float* qsa_k_tail[kv::k_max_full_visits]{};
     uint8_t* qsa_k_pool[kv::k_max_full_visits]{};
 
-    cuda::Arena gdn_arena;
     std::vector<float*> gdn_conv;
     std::vector<float*> gdn_rec;
 
     cuda::Arena ple_state_arena;
     float* ple_conv = nullptr;
 
-    cuda::Arena snap_arena;
     std::vector<float*> gdn_conv_snap;
     std::vector<float*> gdn_rec_snap;
     float* ple_conv_snap = nullptr;
 
-    cuda::Arena checkpoint_arena;
-    void* ckpt_gdn = nullptr;
-    void* ckpt_ple = nullptr;
-    void* ckpt_qsa_tail = nullptr;
     float* ckpt_logits = nullptr;
-    std::size_t ckpt_bytes = 0;
 
-    cuda::Arena fixed_io_arena;
-    int32_t* dev_tokens = nullptr;
-    int64_t* dev_pos = nullptr;
-    __nv_bfloat16* dev_embed_stage = nullptr;
     __nv_bfloat16* dev_hc_mid = nullptr;
     float* dev_logits = nullptr;
     int32_t* dev_argmax = nullptr;
@@ -197,17 +246,6 @@ struct State {
     float* verify_resid = nullptr;
     int32_t* dev_prop_tokens = nullptr;
     uint16_t* dev_taps = nullptr;
-    void* moe_scratch = nullptr;
-    std::size_t moe_scratch_bytes = 0;
-    uint32_t* moe_counters = nullptr;
-    std::size_t moe_counter_bytes = 0;
-    void* router_scratch = nullptr;
-    std::size_t router_scratch_bytes = 0;
-    uint32_t* router_counters = nullptr;
-    std::size_t router_counter_bytes = 0;
-
-    cuda::Arena decode_scratch;
-    cuda::Arena prefill_scratch;
 
     cuda::OwnedStream ple_copy_stream;
     cuda::Event ple_ready_event;
@@ -260,10 +298,23 @@ struct State {
     int64_t ckpt_rope_pos_delta = 0;
     int last_set_m = 1;
     std::array<int32_t, k_max_decode_m> last_set_tokens{};
+
+    StageState& front() noexcept { return stages.front(); }
+    StageState& head() noexcept { return stages.back(); }
+    const StageState& front() const noexcept { return stages.front(); }
+    const StageState& head() const noexcept { return stages.back(); }
+    std::size_t checkpoint_bytes() const noexcept {
+        std::size_t total = 0;
+        for (const StageState& s : stages) total += s.ckpt_bytes;
+        return total;
+    }
 };
 
+std::vector<StageSpec> plan_stages(const RuntimeConfig& cfg, const ModelConfig& model);
+
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
-                                      Stream stream);
+                                      std::span<const StageSpec> stages,
+                                      std::span<const Stream> streams);
 
 class Qwen4Runtime final : public ModelRuntime {
   public:
@@ -273,7 +324,7 @@ class Qwen4Runtime final : public ModelRuntime {
     const ModelConfig& config() const noexcept override { return model_; }
     const gpu::Facts& facts() const noexcept override { return cfg_.facts; }
     const gpu::Paths& paths() const noexcept override { return cfg_.profile.precision.paths; }
-    Stream stream() const noexcept override { return stream_.get(); }
+    Stream stream() const noexcept override { return state_->head().stream.get(); }
     const edit::Plan& edit_plan() const noexcept override { return edit_plan_; }
     const weights::Policy& resolved_policy() const noexcept override {
         return weights_->resolved_policy;
@@ -289,6 +340,8 @@ class Qwen4Runtime final : public ModelRuntime {
     bool has_native_mtp() const noexcept override;
     bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }
     std::span<const int> verify_widths() const noexcept override { return verify_widths_; }
+    int head_device() const noexcept override { return state_->head().spec.device; }
+    std::vector<DeviceShare> device_shares() const override;
 
     draft::SharedWeights shared_drafter_weights() const noexcept override;
     std::unique_ptr<draft::Drafter> make_native_drafter(
@@ -314,7 +367,7 @@ class Qwen4Runtime final : public ModelRuntime {
                               const std::function<bool(std::span<const int32_t>)>& on_tokens,
                               CancelToken cancel) override;
 
-    std::size_t checkpoint_bytes() const noexcept override { return state_->ckpt_bytes; }
+    std::size_t checkpoint_bytes() const noexcept override { return state_->checkpoint_bytes(); }
     std::size_t full_rows_bytes(int tokens) const noexcept override;
     void save_device_checkpoint() override;
     void restore_device_checkpoint() override;
@@ -361,7 +414,10 @@ class Qwen4Runtime final : public ModelRuntime {
     bool next_layer_wants_hc_q8(int layer_idx, int end_layer, bool fuse_head_norm,
                                 int tokens) const noexcept;
 
+    void plan_segments();
+    void allocate_stage_state(StageState& st, int ctx_tokens);
     void allocate_state(int ctx_tokens);
+    void allocate_stage_scratch(StageState& st);
     void allocate_scratch();
     void stage_ple_async(std::span<const int32_t> tokens, std::span<const int32_t> prev_tokens);
     void pretouch_ple_async(std::span<const int32_t> tokens,
@@ -384,29 +440,31 @@ class Qwen4Runtime final : public ModelRuntime {
                                             int pos0, const int64_t* pos_dev,
                                             const int32_t* mrope_thw, bool is_prefill,
                                             bool sparse_qsa) const;
-    void run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
-                             bool x_q8_ready, nn::Tensor<__nv_bfloat16> hc_state,
-                             const float* inject_w, const float* next_norm_w,
-                             nn::Tensor<__nv_bfloat16> hc_norm_out, bool want_next_hc_q8,
-                             bool& next_hc_q8_ready, bool is_prefill) const;
-    void run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16> hc_state,
-                   nn::Tensor<__nv_bfloat16> hc_norm, bool& hc_norm_valid, bool& hc_q8_valid,
-                   const float* next_norm_w, bool want_next_hc_q8, int pos0,
-                   const int64_t* pos_dev, const int32_t* mrope_thw, bool is_prefill,
-                   bool sparse_qsa, bool record_snapshots, uint16_t* taps_out) const;
+    void run_moe_and_combine(nn::Ctx& c, const StageState& st, const LayerWeights& lw,
+                             nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
+                             nn::Tensor<__nv_bfloat16> hc_state, const float* inject_w,
+                             const float* next_norm_w, nn::Tensor<__nv_bfloat16> hc_norm_out,
+                             bool want_next_hc_q8, bool& next_hc_q8_ready,
+                             bool is_prefill) const;
+    void run_layer(nn::Ctx& c, const StageState& st, int layer_idx,
+                   nn::Tensor<__nv_bfloat16> hc_state, nn::Tensor<__nv_bfloat16> hc_norm,
+                   bool& hc_norm_valid, bool& hc_q8_valid, const float* next_norm_w,
+                   bool want_next_hc_q8, int pos0, const int64_t* pos_dev,
+                   const int32_t* mrope_thw, bool is_prefill, bool sparse_qsa,
+                   bool record_snapshots, uint16_t* taps_out) const;
 
-    void emit_decode_part0(nn::Ctx& c, int m, bool record_snapshots,
-                           bool sparse_qsa = true) const;
-    void emit_decode_part1(nn::Ctx& c, int m, bool record_snapshots,
-                           bool sparse_qsa = true) const;
+    void emit_decode_segment(nn::Ctx& c, const DecodeSegment& seg, int m, bool record_snapshots,
+                             bool sparse_qsa) const;
+    void run_decode_segment(int seg_index, int m, bool use_graph, bool record_snapshots,
+                            bool sparse_qsa, bool& graph_ok, const char*& graph_err);
+    void transfer_hc(int from_stage, int rows);
     const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots);
     void rollback_recurrent_to(int accepted_idx);
-    void seal_step_all_layers(int m) const;
+    void seal_step_stage(const StageState& st, int m) const;
 
     RuntimeConfig cfg_{};
     ModelConfig model_{};
     edit::Plan edit_plan_{};
-    cuda::OwnedStream stream_;
     std::unique_ptr<Weights> weights_;
     std::unique_ptr<State> state_;
     std::unique_ptr<VisionEncoder> vision_;
@@ -414,8 +472,11 @@ class Qwen4Runtime final : public ModelRuntime {
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
     bool wants_raw_hc_ = false;
-    model::GraphCache<GraphKey, std::monostate, 32> graphs_;
+    model::GraphCache<GraphKey, std::monostate, 96> graphs_;
     std::vector<int> verify_widths_;
+    std::vector<DecodeSegment> segments_;
+    int ple_split_segment_ = -1;
+    std::vector<cuda::PeerLink> links_;
     bool graphs_enabled_ = true;
 };
 

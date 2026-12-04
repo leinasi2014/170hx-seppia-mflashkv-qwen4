@@ -1,6 +1,7 @@
 #include "engine/cuda/validate.h"
 
 #include "core/cuda/check.h"
+#include "core/cuda/peer.h"
 #include "engine/cuda/session.h"
 #include "engine/host/options.h"
 #include "models/common/model.h"
@@ -10,7 +11,9 @@
 
 #include <cstddef>
 #include <stdexcept>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace seppia::validate {
 namespace {
@@ -20,25 +23,45 @@ constexpr std::size_t k_auto_fit_margin_bytes = std::size_t{512} << 20;
 }  // namespace
 
 LogitsSession::LogitsSession(const Options& options) {
-    CUDA_CHECK(cudaSetDevice(options.device_index));
+    const std::vector<int> devices = resolved_devices(options);
+    const int front_device = devices.front();
+    CUDA_CHECK(cudaSetDevice(front_device));
 
-    const gpu::Facts facts = gpu::read(options.device_index);
+    const gpu::Facts facts = gpu::read(front_device);
+    for (std::size_t i = 1; i < devices.size(); ++i) {
+        const gpu::Facts other = gpu::read(devices[i]);
+        if (other.cc() != facts.cc() || other.sms != facts.sms) {
+            throw std::invalid_argument(
+                "validate::LogitsSession: pipeline devices must be identical GPU models (device " +
+                std::to_string(devices[i]) + " differs from device " +
+                std::to_string(front_device) + ")");
+        }
+    }
+    CUDA_CHECK(cudaSetDevice(front_device));
     const ResolvedOptions resolved = resolve_options(options, facts);
 
 #ifdef NDEBUG
-    (void)cudaDeviceSetLimit(cudaLimitStackSize, 0);
+    for (const int dev : devices) {
+        const cuda::ScopedDevice guard(dev);
+        (void)cudaDeviceSetLimit(cudaLimitStackSize, 0);
+    }
 #endif
 
     edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr);
     register_builtin_models();
     const models::RuntimeConfig cfg = make_runtime_config(resolved, facts, false, false);
     runtime_ = models::open_model(cfg, std::move(edit_plan));
+    if (const int hd = runtime_->head_device(); hd >= 0) CUDA_CHECK(cudaSetDevice(hd));
     runtime_->finalize_ctx_and_graphs(fit_ctx_or_throw(
-        resolved.profile, k_auto_fit_margin_bytes, "validate::LogitsSession", runtime_->config()));
+        resolved.profile, k_auto_fit_margin_bytes, "validate::LogitsSession", runtime_->config(),
+        runtime_->device_shares()));
 }
 
 LogitsSession::~LogitsSession() noexcept {
-    if (runtime_) cuda::drain_teardown(runtime_->stream());
+    if (runtime_) {
+        if (const int hd = runtime_->head_device(); hd >= 0) (void)cudaSetDevice(hd);
+        cuda::drain_teardown(runtime_->stream());
+    }
 }
 
 std::vector<float> LogitsSession::prefill_logits(std::span<const int32_t> ids) {

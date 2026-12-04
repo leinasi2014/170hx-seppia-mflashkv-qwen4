@@ -1,6 +1,7 @@
 #include "seppia/engine.h"
 
 #include "core/cuda/check.h"
+#include "core/cuda/peer.h"
 #include "core/host/math.h"
 #include "core/host/perf.h"
 #include "engine/cuda/session.h"
@@ -91,27 +92,46 @@ class LiveEngine final : public Engine {
   public:
     explicit LiveEngine(const Options& options) {
         const auto t_start = std::chrono::steady_clock::now();
-        CUDA_CHECK(cudaSetDevice(options.device_index));
+        const std::vector<int> devices = resolved_devices(options);
+        const int front_device = devices.front();
+        head_device_ = options.parallel == ParallelMode::pp ? devices.back() : front_device;
+        CUDA_CHECK(cudaSetDevice(front_device));
 
-        const gpu::Facts facts = gpu::read(options.device_index);
+        const gpu::Facts facts = gpu::read(front_device);
+        for (std::size_t i = 1; i < devices.size(); ++i) {
+            const gpu::Facts other = gpu::read(devices[i]);
+            if (other.cc() != facts.cc() || other.sms != facts.sms) {
+                throw std::invalid_argument(
+                    "open_engine: pipeline devices must be identical GPU models (device " +
+                    std::to_string(devices[i]) + " differs from device " +
+                    std::to_string(front_device) + ")");
+            }
+        }
+        CUDA_CHECK(cudaSetDevice(front_device));
         const ResolvedOptions resolved = resolve_options(options, facts);
 
 #ifdef NDEBUG
-        (void)cudaDeviceSetLimit(cudaLimitStackSize, 0);
+        for (const int dev : devices) {
+            const cuda::ScopedDevice guard(dev);
+            (void)cudaDeviceSetLimit(cudaLimitStackSize, 0);
+        }
 #endif
 
         edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr);
 
         register_builtin_models();
-        const models::RuntimeConfig cfg = make_runtime_config(
-            resolved, facts, resolved.options.use_pruned_unembed,
-            resolved.profile.drafter != draft::Kind::none);
-        runtime_ = models::open_model(cfg, std::move(edit_plan));
-
-        const draft::SharedWeights shared_weights = runtime_->shared_drafter_weights();
         const bool has_dflash2_path =
             resolved.options.drafter.weights_path.has_value() &&
             dflash2::is_dflash2_checkpoint(*resolved.options.drafter.weights_path);
+        const bool enable_spec =
+            resolved.profile.drafter != draft::Kind::none ||
+            (!resolved.options.overrides.drafter.has_value() && has_dflash2_path);
+        const models::RuntimeConfig cfg = make_runtime_config(
+            resolved, facts, resolved.options.use_pruned_unembed, enable_spec);
+        runtime_ = models::open_model(cfg, std::move(edit_plan));
+        CUDA_CHECK(cudaSetDevice(head_device_));
+
+        const draft::SharedWeights shared_weights = runtime_->shared_drafter_weights();
         const bool has_native_mtp = runtime_->has_native_mtp();
         draft::Kind drafter_kind = resolved.profile.drafter;
         if (runtime_->family_name() != "inkling2" && !resolved.options.overrides.drafter) {
@@ -160,7 +180,8 @@ class LiveEngine final : public Engine {
         runtime_->bind_drafter(drafter_.get());
 
         runtime_->finalize_ctx_and_graphs(fit_ctx_or_throw(
-            resolved.profile, k_auto_fit_margin_bytes, "open_engine", runtime_->config()));
+            resolved.profile, k_auto_fit_margin_bytes, "open_engine", runtime_->config(),
+            runtime_->device_shares()));
 
         const weights::Policy& resolved_policy = runtime_->resolved_policy();
         gpu::Precision precision = resolved.profile.precision;
@@ -186,7 +207,14 @@ class LiveEngine final : public Engine {
         const std::size_t full_snapshot_bytes =
             runtime_->checkpoint_bytes() + runtime_->full_rows_bytes(runtime_->max_ctx_tokens()) +
             drafter_ckpt_bytes;
-        store_ = tier::make(resolved.options.tier, fp, full_snapshot_bytes);
+        tier::Settings tier_settings = resolved.options.tier;
+        if (options.parallel == ParallelMode::pp) {
+            tier_settings.host_mode = tier::HostMode::disabled;
+            tier_settings.disk_dir.reset();
+            perf::state().note("pp_park_disabled",
+                               "KV parking spans several devices; parking disabled under --parallel pp");
+        }
+        store_ = tier::make(tier_settings, fp, full_snapshot_bytes);
         session_ = std::make_unique<Session>(*runtime_, drafter_.get(), store_.get(),
                                              resolved.options.tier.min_park_tokens);
 
@@ -223,7 +251,10 @@ class LiveEngine final : public Engine {
     }
 
     ~LiveEngine() noexcept override {
-        if (runtime_) cuda::drain_teardown(runtime_->stream());
+        if (runtime_) {
+            (void)cudaSetDevice(head_device_);
+            cuda::drain_teardown(runtime_->stream());
+        }
     }
 
     std::string_view model_id() const noexcept override { return model_id_; }
@@ -252,6 +283,7 @@ class LiveEngine final : public Engine {
             throw std::invalid_argument("LiveEngine::generate: max_new_tokens must be non-negative");
         }
         validate_prompt_images(prompt, runtime_->has_vision(), runtime_->vision_tile_px());
+        const cuda::ScopedDevice device_guard(head_device_);
 
         const int prompt_tokens = static_cast<int>(prompt.ids.size());
         const int max_ctx = runtime_->max_ctx_tokens();
@@ -387,6 +419,7 @@ class LiveEngine final : public Engine {
     }
 
     std::string model_id_;
+    int head_device_ = 0;
     kv::Format kv_format_ = kv::Format::int8;
     std::unique_ptr<models::ModelRuntime> runtime_;
     std::unique_ptr<draft::Drafter> drafter_;
