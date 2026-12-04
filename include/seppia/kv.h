@@ -1,5 +1,6 @@
 #pragma once
 
+#include "seppia/array.h"
 #include "seppia/model_config.h"
 #include "seppia/types.h"
 
@@ -28,7 +29,7 @@ enum class Format : uint8_t {
     seal2,
 };
 
-inline constexpr auto k_format_names = std::to_array<std::pair<std::string_view, Format>>({
+inline constexpr auto k_format_names = seppia::to_array<std::pair<std::string_view, Format>>({
     {"bf16", Format::bf16},
     {"fp8", Format::fp8},
     {"int8", Format::int8},

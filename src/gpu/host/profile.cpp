@@ -35,6 +35,10 @@ bool matches_rtx_5090(const Facts& f) noexcept {
            f.sms >= 160 && f.sms <= 180;
 }
 
+bool matches_large_sm80(const Facts& f) noexcept {
+    return f.cc() == 80 && f.vram_bytes >= 60 * k_gib;
+}
+
 std::optional<Preset> detect_preset(const Facts& f) noexcept {
     if (matches_rtx_3090(f)) return Preset::rtx_3090;
     if (matches_rtx_4090(f)) return Preset::rtx_4090;
@@ -141,7 +145,15 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
             break;
 
         case Preset::auto_pick:
-            if (facts.vram_bytes >= 30 * k_gib) {
+            if (matches_large_sm80(facts)) {
+                p.precision.dense = weights::DenseFormat::int8;
+                p.precision.kv = kv::Format::int8;
+                p.ctx = CtxLimit{CtxMode::auto_fit, 131072};
+                p.prefill_chunk_tokens = 2048;
+                p.drafter = draft::Kind::dspark;
+                p.is_embed_host = false;
+                p.has_vision = true;
+            } else if (facts.vram_bytes >= 30 * k_gib) {
                 p.precision.dense =
                     facts.has_fp8 ? weights::DenseFormat::fp8 : weights::DenseFormat::bf16;
                 p.precision.kv = facts.has_fp8 ? kv::Format::fp8 : kv::Format::int8;

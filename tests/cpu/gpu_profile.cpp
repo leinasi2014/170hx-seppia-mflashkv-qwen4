@@ -65,6 +65,22 @@ seppia::gpu::Facts make_5090(bool sm120a) {
     return f;
 }
 
+seppia::gpu::Facts make_cmp170hx() {
+    seppia::gpu::Facts f{};
+    f.cc_major = 8;
+    f.cc_minor = 0;
+    f.sms = 70;
+    f.l2_bytes = 40ULL << 20;
+    f.vram_bytes = 64ULL << 30;
+    f.cuda_runtime_version = 12040;
+    f.cuda_driver_version = 12040;
+    f.has_fp8 = false;
+    f.has_l2_evict_first = true;
+    f.has_coop_launch = true;
+    f.has_graph_conditionals = true;
+    return f;
+}
+
 }  // namespace
 
 int main() {
@@ -111,6 +127,22 @@ int main() {
         SEPPIA_TEST_CHECK(p.precision.paths.l2_hints == L2HintMode::evict_first);
         SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
         SEPPIA_TEST_CHECK(is_supported(p.precision.paths, f4090));
+    }
+
+    {
+        const Facts fcmp = make_cmp170hx();
+        const Profile p = pick(fcmp, Preset::auto_pick);
+        SEPPIA_TEST_CHECK(p.support == Support::untested);
+        SEPPIA_TEST_CHECK(p.precision.dense == weights::DenseFormat::int8);
+        SEPPIA_TEST_CHECK(p.precision.kv == kv::Format::int8);
+        SEPPIA_TEST_CHECK(p.ctx == (CtxLimit{CtxMode::auto_fit, 131072}));
+        SEPPIA_TEST_CHECK(!p.is_embed_host);
+        SEPPIA_TEST_CHECK(p.has_vision);
+        SEPPIA_TEST_CHECK(is_supported(p.precision.paths, fcmp));
+
+        Overrides ov{};
+        ov.kv = kv::Format::k8v4;
+        SEPPIA_TEST_CHECK(pick(fcmp, Preset::auto_pick, ov).precision.kv == kv::Format::k8v4);
     }
 
     {

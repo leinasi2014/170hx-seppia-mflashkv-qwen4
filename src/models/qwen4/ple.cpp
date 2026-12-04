@@ -24,6 +24,7 @@ constexpr uint64_t k_splitmix_gamma = 0x9E3779B97F4A7C15ULL;
 constexpr uint64_t k_splitmix_m1 = 0xBF58476D1CE4E5B9ULL;
 constexpr uint64_t k_splitmix_m2 = 0x94D049BB133111EBULL;
 constexpr uint64_t k_prime_stride = 10007ULL;
+constexpr std::size_t k_table_ram_headroom_bytes = std::size_t{4} << 30;
 
 bool is_prime_u64(uint64_t v) noexcept {
     if (v < 2) return false;
@@ -97,6 +98,13 @@ void advise_random_range(const std::byte* ptr, std::size_t bytes) noexcept {
     (void)ptr;
     (void)bytes;
 #endif
+}
+
+void advise_table_range(const std::byte* ptr, std::size_t bytes) noexcept {
+    advise_random_range(ptr, bytes);
+    if (os::has_ram_headroom(bytes, k_table_ram_headroom_bytes)) {
+        os::advise_willneed_range(ptr, bytes);
+    }
 }
 
 inline void touch_row(const std::byte* src, std::size_t rb) noexcept {
@@ -307,7 +315,7 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
         if (auto it = file_idx.find(key); it != file_idx.end()) {
             return owned_files_[it->second];
         }
-        owned_files_.emplace_back(path, true);
+        owned_files_.emplace_back(path, false);
         const std::size_t idx = owned_files_.size() - 1;
         file_idx.emplace(key, idx);
         return owned_files_[idx];
@@ -322,7 +330,7 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
         total_rows_ = gg->bytes / row_bytes_;
         const os::MappedFile& mf = map_file(gg->file_path);
         SEPPIA_CHECK(gg->file_offset + gg->bytes <= mf.size(), "ple: GGUF table out of bounds");
-        advise_random_range(mf.data() + gg->file_offset, gg->bytes);
+        advise_table_range(mf.data() + gg->file_offset, gg->bytes);
         shards_.push_back(Shard{mf.data() + gg->file_offset, 0, total_rows_});
         if (bundle.contains("per_layer_token_embd.scale")) {
             const std::vector<float> sc = bundle.read_f32("per_layer_token_embd.scale");
@@ -346,7 +354,7 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
             const os::MappedFile& mf = map_file(single->file_path);
             SEPPIA_CHECK(single->file_offset + single->bytes <= mf.size(),
                          "ple: safetensors table out of bounds");
-            advise_random_range(mf.data() + single->file_offset, single->bytes);
+            advise_table_range(mf.data() + single->file_offset, single->bytes);
             shards_.push_back(Shard{mf.data() + single->file_offset, 0, total_rows_});
             return true;
         }
@@ -368,7 +376,7 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
             const uint64_t rows = ti->bytes / row_bytes_;
             const os::MappedFile& mf = map_file(ti->file_path);
             SEPPIA_CHECK(ti->file_offset + ti->bytes <= mf.size(), "ple: shard out of bounds");
-            advise_random_range(mf.data() + ti->file_offset, ti->bytes);
+            advise_table_range(mf.data() + ti->file_offset, ti->bytes);
             shards_.push_back(Shard{mf.data() + ti->file_offset, row_cursor, rows});
             row_cursor += rows;
         }

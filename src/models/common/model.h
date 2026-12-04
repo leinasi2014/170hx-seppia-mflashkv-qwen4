@@ -1,5 +1,6 @@
 #pragma once
 
+#include "seppia/array.h"
 #include "seppia/draft.h"
 #include "seppia/edit.h"
 #include "seppia/engine.h"
@@ -33,7 +34,7 @@ enum class ArchFamily : uint8_t {
     deepseek,
 };
 
-inline constexpr auto k_arch_family_names = std::to_array<std::pair<std::string_view, ArchFamily>>({
+inline constexpr auto k_arch_family_names = seppia::to_array<std::pair<std::string_view, ArchFamily>>({
     {"unknown", ArchFamily::unknown},
     {"inkling2", ArchFamily::inkling2},
     {"qwen3", ArchFamily::qwen3},

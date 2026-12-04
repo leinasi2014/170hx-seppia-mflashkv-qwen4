@@ -5,6 +5,7 @@
 #include "core/host/os.h"
 #include "core/host/parse.h"
 #include "image/image.h"
+#include "seppia/array.h"
 #include "seppia/engine.h"
 #include "serve/http.h"
 #include "text/chat.h"
@@ -55,7 +56,7 @@ void on_signal(int) noexcept {
 }
 #endif
 
-constexpr auto k_log_levels = std::to_array<std::pair<std::string_view, log::Level>>({
+constexpr auto k_log_levels = seppia::to_array<std::pair<std::string_view, log::Level>>({
     {"trace", log::Level::trace},
     {"debug", log::Level::debug},
     {"info", log::Level::info},

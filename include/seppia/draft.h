@@ -1,5 +1,6 @@
 #pragma once
 
+#include "seppia/array.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
@@ -25,7 +26,7 @@ enum class Kind : uint8_t {
     hybrid,
 };
 
-inline constexpr auto k_kind_names = std::to_array<std::pair<std::string_view, Kind>>({
+inline constexpr auto k_kind_names = seppia::to_array<std::pair<std::string_view, Kind>>({
     {"none", Kind::none},
     {"dspark", Kind::dspark},
     {"dflash2", Kind::dflash2},

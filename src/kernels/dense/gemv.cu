@@ -1909,7 +1909,8 @@ void dispatch_gemv_impl(const weights::Dense& w, int m, const gpu::Facts& facts,
                 }
             }
 
-            const bool compact_l2 = (facts.cc() < 89) || (facts.l2_bytes > 0 && facts.l2_bytes < (32ULL << 20));
+            const bool compact_l2 = (facts.l2_bytes > 0) ? (facts.l2_bytes < (32ULL << 20))
+                                                         : (facts.cc() < 89);
             constexpr bool k_vec_small_m =
                 E::k_scatter && (K == 2304) && (Block == 256) &&
                 ((MM == 2) || (E::k_inputs == 1 && MM >= 2 && MM <= 4));

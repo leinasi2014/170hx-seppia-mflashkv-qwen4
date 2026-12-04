@@ -17,6 +17,7 @@ class Heap {
     Heap& operator=(Heap&& other) noexcept;
 
     void reserve(std::size_t bytes);
+    void ensure_reserved();
     void grow(std::size_t target_bytes);
     void trim();
     void trim(std::size_t keep_bytes);
@@ -31,7 +32,6 @@ class Heap {
     std::size_t used_bytes() const noexcept { return used_bytes_; }
 
   private:
-    void ensure_reserved();
     void* bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, const char* op);
     void unmap_from(std::size_t keep_chunks, bool is_nothrow);
 

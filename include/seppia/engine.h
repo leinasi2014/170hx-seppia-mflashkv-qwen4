@@ -1,5 +1,6 @@
 #pragma once
 
+#include "seppia/array.h"
 #include "seppia/draft.h"
 #include "seppia/edit.h"
 #include "seppia/gpu.h"
@@ -59,7 +60,7 @@ enum class ReuseMode : uint8_t {
     parked,
 };
 
-inline constexpr auto k_reuse_names = std::to_array<std::pair<std::string_view, ReuseMode>>({
+inline constexpr auto k_reuse_names = seppia::to_array<std::pair<std::string_view, ReuseMode>>({
     {"none", ReuseMode::none},
     {"extend", ReuseMode::extend},
     {"checkpoint", ReuseMode::checkpoint},
@@ -75,7 +76,7 @@ enum class FinishReason : uint8_t {
     cancelled,
 };
 
-inline constexpr auto k_finish_names = std::to_array<std::pair<std::string_view, FinishReason>>({
+inline constexpr auto k_finish_names = seppia::to_array<std::pair<std::string_view, FinishReason>>({
     {"stop", FinishReason::stop},
     {"length", FinishReason::length},
     {"ctx_limit", FinishReason::ctx_limit},

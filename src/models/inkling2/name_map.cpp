@@ -1,5 +1,7 @@
 #include "models/inkling2/name_map.h"
 
+#include "seppia/array.h"
+
 #include <array>
 #include <charconv>
 #include <stdexcept>
@@ -22,7 +24,7 @@ struct LayerEntry {
     std::string_view gguf_suffix;
 };
 
-inline constexpr auto k_global_entries = std::to_array<GlobalEntry>({
+inline constexpr auto k_global_entries = seppia::to_array<GlobalEntry>({
     {TensorRole::embed, "embed", "model.llm.embed.weight", "token_embd.weight"},
     {TensorRole::embed_norm, "embed_norm", "model.llm.embed_norm.weight", "token_embd_norm.weight"},
     {TensorRole::final_query, "final_query", "model.llm.attn_res.output_query", "output_res_q.weight"},
@@ -34,7 +36,7 @@ inline constexpr auto k_global_entries = std::to_array<GlobalEntry>({
      "model.llm.middle_cycle_cross_pass_kv_queries", "loop_cross_pass_kv_q.weight"},
 });
 
-inline constexpr auto k_layer_entries = std::to_array<LayerEntry>({
+inline constexpr auto k_layer_entries = seppia::to_array<LayerEntry>({
     {TensorRole::attn_norm, "attn_norm", "attn_norm.weight", "attn_norm.weight"},
     {TensorRole::q_input_norm, "q_input_norm", "q_input_norm.weight", "attn_q_norm.weight"},
     {TensorRole::k_input_norm, "k_input_norm", "k_input_norm.weight", "attn_k_norm.weight"},

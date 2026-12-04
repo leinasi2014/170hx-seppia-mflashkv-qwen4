@@ -1,5 +1,6 @@
 #pragma once
 
+#include "seppia/array.h"
 #include "seppia/edit_visit.h"
 #include "seppia/model_config.h"
 #include "seppia/types.h"
@@ -22,7 +23,7 @@ enum class Kind : uint8_t {
     combined,
 };
 
-inline constexpr auto k_kind_names = std::to_array<std::pair<std::string_view, Kind>>({
+inline constexpr auto k_kind_names = seppia::to_array<std::pair<std::string_view, Kind>>({
     {"none", Kind::none},
     {"ablation", Kind::ablation},
     {"steer", Kind::steer},

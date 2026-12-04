@@ -1,5 +1,6 @@
 #pragma once
 
+#include "seppia/array.h"
 #include "seppia/types.h"
 
 #include <array>
@@ -55,7 +56,7 @@ enum class DenseFormat : uint8_t {
     mxfp4,
 };
 
-inline constexpr auto k_dense_names = std::to_array<std::pair<std::string_view, DenseFormat>>({
+inline constexpr auto k_dense_names = seppia::to_array<std::pair<std::string_view, DenseFormat>>({
     {"bf16", DenseFormat::bf16},
     {"fp8", DenseFormat::fp8},
     {"int8", DenseFormat::int8},
@@ -88,7 +89,7 @@ enum class ExpertFormat : uint8_t {
     mxfp4,
 };
 
-inline constexpr auto k_expert_names = std::to_array<std::pair<std::string_view, ExpertFormat>>({
+inline constexpr auto k_expert_names = seppia::to_array<std::pair<std::string_view, ExpertFormat>>({
     {"nvfp4", ExpertFormat::nvfp4},
     {"mxfp8", ExpertFormat::mxfp8},
     {"bf16", ExpertFormat::bf16},
