@@ -65,6 +65,7 @@ struct RuntimeConfig {
     std::optional<std::filesystem::path> ple_path;
     std::vector<int> devices;
     ParallelMode parallel = ParallelMode::none;
+    AllReduceMode allreduce = AllReduceMode::auto_pick;
     bool vision_disabled = false;
     ModelConfig model = ModelConfig::inkling2_mini();
     gpu::Facts facts{};

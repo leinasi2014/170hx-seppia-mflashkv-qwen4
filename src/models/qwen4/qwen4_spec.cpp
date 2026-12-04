@@ -89,8 +89,8 @@ const float* Qwen4Runtime::decode_logits(int32_t token, int position) {
 void Qwen4Runtime::rollback_recurrent_to(int accepted_idx) {
     SEPPIA_CHECK(accepted_idx >= 0 && accepted_idx < k_max_decode_m,
                  "qwen4: invalid rollback snapshot index");
-    const std::size_t conv_elems = gdn_conv_layer_elems(model_);
-    const std::size_t rec_elems = gdn_rec_layer_elems(model_);
+    const std::size_t conv_elems = gdn_conv_layer_elems(local_model_);
+    const std::size_t rec_elems = gdn_rec_layer_elems(local_model_);
     const int iv = model_.full_attn_interval > 0 ? model_.full_attn_interval : k_full_interval;
     for (StageState& st : state_->stages) {
         const cuda::ScopedDevice guard(st.spec.device);
@@ -98,17 +98,17 @@ void Qwen4Runtime::rollback_recurrent_to(int accepted_idx) {
         for (const int layer : st.gdn_layers) {
             const auto gi = static_cast<std::size_t>(gdn_index(layer, iv));
             const float* conv_src =
-                state_->gdn_conv_snap[gi] + static_cast<std::size_t>(accepted_idx) * conv_elems;
+                st.gdn_conv_snap[gi] + static_cast<std::size_t>(accepted_idx) * conv_elems;
             const float* rec_src =
-                state_->gdn_rec_snap[gi] + static_cast<std::size_t>(accepted_idx) * rec_elems;
-            kernels_q4::copy_f32_device(conv_src, state_->gdn_conv[gi], conv_elems, s);
-            kernels_q4::copy_f32_device(rec_src, state_->gdn_rec[gi], rec_elems, s);
+                st.gdn_rec_snap[gi] + static_cast<std::size_t>(accepted_idx) * rec_elems;
+            kernels_q4::copy_f32_device(conv_src, st.gdn_conv[gi], conv_elems, s);
+            kernels_q4::copy_f32_device(rec_src, st.gdn_rec[gi], rec_elems, s);
         }
-        if (st.front && state_->has_ple && state_->ple_conv_snap != nullptr) {
+        if (st.front && state_->has_ple && st.ple_conv_snap != nullptr) {
             const std::size_t ple_elems = ple_conv_state_elems(model_);
             const float* ple_src =
-                state_->ple_conv_snap + static_cast<std::size_t>(accepted_idx) * ple_elems;
-            kernels_q4::copy_f32_device(ple_src, state_->ple_conv, ple_elems, s);
+                st.ple_conv_snap + static_cast<std::size_t>(accepted_idx) * ple_elems;
+            kernels_q4::copy_f32_device(ple_src, st.ple_conv, ple_elems, s);
         }
     }
 }
@@ -145,6 +145,7 @@ SpecStats Qwen4Runtime::run_plain_decode(
         CUDA_CHECK(cudaMemcpyAsync(state_->host_out_token_pinned, state_->dev_argmax,
                                    sizeof(int32_t), cudaMemcpyDeviceToHost, state_->head().stream.get()));
         cuda::sync_download(state_->head().stream.get());
+        check_allreduce();
         return *state_->host_out_token_pinned;
     };
 
@@ -191,7 +192,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids, draft::Drafter& drafter,
     const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel) {
-    if (!sampling.forced.empty() || state_->gdn_conv_snap.empty()) {
+    const bool has_snaps = std::any_of(
+        state_->stages.begin(), state_->stages.end(),
+        [](const StageState& st) { return !st.gdn_conv_snap.empty(); });
+    if (!sampling.forced.empty() || !has_snaps) {
         return run_plain_decode(first_logits_dev, start_pos, max_new_tokens, sampling, stop_ids,
                                 on_tokens, cancel);
     }
@@ -223,6 +227,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         CUDA_CHECK(cudaMemcpyAsync(state_->host_out_token_pinned, state_->dev_argmax,
                                    sizeof(int32_t), cudaMemcpyDeviceToHost, state_->head().stream.get()));
         cuda::sync_download(state_->head().stream.get());
+        check_allreduce();
         return *state_->host_out_token_pinned;
     };
 
@@ -354,6 +359,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                    sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
                                    state_->head().stream.get()));
         cuda::sync_download(state_->head().stream.get());
+        check_allreduce();
 
         const int accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_draft);
         const int32_t next_tok = state_->host_accept_pinned->next;

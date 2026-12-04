@@ -102,7 +102,7 @@ class LiveEngine final : public Engine {
             const gpu::Facts other = gpu::read(devices[i]);
             if (other.cc() != facts.cc() || other.sms != facts.sms) {
                 throw std::invalid_argument(
-                    "open_engine: pipeline devices must be identical GPU models (device " +
+                    "open_engine: multi-GPU devices must be identical GPU models (device " +
                     std::to_string(devices[i]) + " differs from device " +
                     std::to_string(front_device) + ")");
             }
@@ -208,11 +208,12 @@ class LiveEngine final : public Engine {
             runtime_->checkpoint_bytes() + runtime_->full_rows_bytes(runtime_->max_ctx_tokens()) +
             drafter_ckpt_bytes;
         tier::Settings tier_settings = resolved.options.tier;
-        if (options.parallel == ParallelMode::pp) {
+        if (options.parallel != ParallelMode::none) {
             tier_settings.host_mode = tier::HostMode::disabled;
             tier_settings.disk_dir.reset();
-            perf::state().note("pp_park_disabled",
-                               "KV parking spans several devices; parking disabled under --parallel pp");
+            perf::state().note(
+                options.parallel == ParallelMode::pp ? "pp_park_disabled" : "tp_park_disabled",
+                "KV parking spans several devices; parking disabled under multi-GPU parallelism");
         }
         store_ = tier::make(tier_settings, fp, full_snapshot_bytes);
         session_ = std::make_unique<Session>(*runtime_, drafter_.get(), store_.get(),

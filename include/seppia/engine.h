@@ -136,6 +136,20 @@ inline constexpr auto k_parallel_names = seppia::to_array<std::pair<std::string_
 
 constexpr std::string_view name_of(ParallelMode m) noexcept { return lookup_name(k_parallel_names, m); }
 
+enum class AllReduceMode : uint8_t {
+    auto_pick,
+    direct,
+    bounce,
+};
+
+inline constexpr auto k_allreduce_names = seppia::to_array<std::pair<std::string_view, AllReduceMode>>({
+    {"auto", AllReduceMode::auto_pick},
+    {"direct", AllReduceMode::direct},
+    {"bounce", AllReduceMode::bounce},
+});
+
+constexpr std::string_view name_of(AllReduceMode m) noexcept { return lookup_name(k_allreduce_names, m); }
+
 struct Options {
     std::filesystem::path model_path;
     std::optional<std::filesystem::path> vision_path;
@@ -143,6 +157,7 @@ struct Options {
     int device_index = 0;
     std::vector<int> devices;
     ParallelMode parallel = ParallelMode::none;
+    AllReduceMode allreduce = AllReduceMode::auto_pick;
     bool use_cuda_graphs = true;
     bool use_pruned_unembed = true;
     gpu::Preset preset = gpu::Preset::auto_pick;

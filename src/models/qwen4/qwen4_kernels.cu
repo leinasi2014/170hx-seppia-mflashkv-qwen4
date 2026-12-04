@@ -552,6 +552,59 @@ bool launch_hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
     return false;
 }
 
+template <bool MoeIsF32>
+__global__ void __launch_bounds__(k_threads)
+add_gated_shared_vec8_kernel(const float4* __restrict__ moe_f32, const Bf16x8* moe_bf16,
+                             const Bf16x8* __restrict__ shared_out,
+                             const __nv_bfloat16* __restrict__ shared_gate_logit,
+                             Bf16x8* out_bf16, int tokens, int n_vec) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * k_threads + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(n_vec);
+    if (idx >= total) return;
+    const int t = static_cast<int>(idx / static_cast<std::size_t>(n_vec));
+    const float sh_g = sigmoid_f32(__bfloat162float(shared_gate_logit[t]));
+    const Bf16x8 s = shared_out[idx];
+    Bf16x8 y{};
+    if constexpr (MoeIsF32) {
+        const float4 b0 = moe_f32[idx * 2];
+        const float4 b1 = moe_f32[idx * 2 + 1];
+        y.p0 = __floats2bfloat162_rn(fmaf(sh_g, __low2float(s.p0), b0.x),
+                                     fmaf(sh_g, __high2float(s.p0), b0.y));
+        y.p1 = __floats2bfloat162_rn(fmaf(sh_g, __low2float(s.p1), b0.z),
+                                     fmaf(sh_g, __high2float(s.p1), b0.w));
+        y.p2 = __floats2bfloat162_rn(fmaf(sh_g, __low2float(s.p2), b1.x),
+                                     fmaf(sh_g, __high2float(s.p2), b1.y));
+        y.p3 = __floats2bfloat162_rn(fmaf(sh_g, __low2float(s.p3), b1.z),
+                                     fmaf(sh_g, __high2float(s.p3), b1.w));
+    } else {
+        const Bf16x8 b = moe_bf16[idx];
+        y.p0 = __floats2bfloat162_rn(fmaf(sh_g, __low2float(s.p0), __low2float(b.p0)),
+                                     fmaf(sh_g, __high2float(s.p0), __high2float(b.p0)));
+        y.p1 = __floats2bfloat162_rn(fmaf(sh_g, __low2float(s.p1), __low2float(b.p1)),
+                                     fmaf(sh_g, __high2float(s.p1), __high2float(b.p1)));
+        y.p2 = __floats2bfloat162_rn(fmaf(sh_g, __low2float(s.p2), __low2float(b.p2)),
+                                     fmaf(sh_g, __high2float(s.p2), __high2float(b.p2)));
+        y.p3 = __floats2bfloat162_rn(fmaf(sh_g, __low2float(s.p3), __low2float(b.p3)),
+                                     fmaf(sh_g, __high2float(s.p3), __high2float(b.p3)));
+    }
+    out_bf16[idx] = y;
+}
+
+template <bool MoeIsF32>
+__global__ void __launch_bounds__(k_threads)
+add_gated_shared_scalar_kernel(const float* __restrict__ moe_f32, const __nv_bfloat16* moe_bf16,
+                               const __nv_bfloat16* __restrict__ shared_out,
+                               const __nv_bfloat16* __restrict__ shared_gate_logit,
+                               __nv_bfloat16* out_bf16, int tokens, int hidden) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * k_threads + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(hidden);
+    if (idx >= total) return;
+    const int t = static_cast<int>(idx / static_cast<std::size_t>(hidden));
+    const float sh_g = sigmoid_f32(__bfloat162float(shared_gate_logit[t]));
+    const float b = MoeIsF32 ? moe_f32[idx] : __bfloat162float(moe_bf16[idx]);
+    out_bf16[idx] = __float2bfloat16_rn(fmaf(sh_g, __bfloat162float(shared_out[idx]), b));
+}
+
 __global__ void __launch_bounds__(k_threads)
 swiglu_split_vec8_kernel(const Bf16x8* gate, const Bf16x8* __restrict__ up,
                          Bf16x8* out, std::size_t n_vec) {
@@ -1513,6 +1566,45 @@ bool hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
     return launch_hc_post_combine<false, false, false>(
         hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
         next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds);
+}
+
+void add_gated_shared_bf16(const float* moe_f32, const __nv_bfloat16* moe_bf16,
+                           const __nv_bfloat16* shared_out, const __nv_bfloat16* shared_gate_logit,
+                           __nv_bfloat16* out_bf16, int tokens, int hidden, cudaStream_t stream) {
+    if (tokens <= 0 || hidden <= 0) return;
+    const bool is_f32 = (moe_f32 != nullptr);
+    SEPPIA_CHECK((is_f32 || moe_bf16 != nullptr) && shared_out != nullptr &&
+                     shared_gate_logit != nullptr && out_bf16 != nullptr,
+                 "qwen4::add_gated_shared_bf16: null pointer");
+    const bool aligned = (hidden & 7) == 0 && is_aligned_16(shared_out) && is_aligned_16(out_bf16) &&
+                         (is_f32 ? is_aligned_16(moe_f32) : is_aligned_16(moe_bf16));
+    if (aligned) {
+        const int n_vec = hidden >> 3;
+        const std::size_t total = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(n_vec);
+        const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
+        if (is_f32) {
+            add_gated_shared_vec8_kernel<true><<<grid, k_threads, 0, stream>>>(
+                reinterpret_cast<const float4*>(moe_f32), nullptr,
+                reinterpret_cast<const Bf16x8*>(shared_out), shared_gate_logit,
+                reinterpret_cast<Bf16x8*>(out_bf16), tokens, n_vec);
+        } else {
+            add_gated_shared_vec8_kernel<false><<<grid, k_threads, 0, stream>>>(
+                nullptr, reinterpret_cast<const Bf16x8*>(moe_bf16),
+                reinterpret_cast<const Bf16x8*>(shared_out), shared_gate_logit,
+                reinterpret_cast<Bf16x8*>(out_bf16), tokens, n_vec);
+        }
+    } else {
+        const std::size_t total = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(hidden);
+        const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
+        if (is_f32) {
+            add_gated_shared_scalar_kernel<true><<<grid, k_threads, 0, stream>>>(
+                moe_f32, nullptr, shared_out, shared_gate_logit, out_bf16, tokens, hidden);
+        } else {
+            add_gated_shared_scalar_kernel<false><<<grid, k_threads, 0, stream>>>(
+                nullptr, moe_bf16, shared_out, shared_gate_logit, out_bf16, tokens, hidden);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void swiglu_split_bf16(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out,

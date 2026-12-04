@@ -32,7 +32,7 @@ LogitsSession::LogitsSession(const Options& options) {
         const gpu::Facts other = gpu::read(devices[i]);
         if (other.cc() != facts.cc() || other.sms != facts.sms) {
             throw std::invalid_argument(
-                "validate::LogitsSession: pipeline devices must be identical GPU models (device " +
+                "validate::LogitsSession: multi-GPU devices must be identical GPU models (device " +
                 std::to_string(devices[i]) + " differs from device " +
                 std::to_string(front_device) + ")");
         }

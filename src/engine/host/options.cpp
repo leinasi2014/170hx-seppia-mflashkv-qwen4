@@ -59,6 +59,13 @@ std::string first_non_empty_env(const char* a, const char* b) {
     return env::str(b);
 }
 
+std::optional<AllReduceMode> parse_allreduce_mode(std::string_view lower) noexcept {
+    if (lower == "auto") return AllReduceMode::auto_pick;
+    if (lower == "direct" || lower == "direct_p2p") return AllReduceMode::direct;
+    if (lower == "bounce" || lower == "host_bounce") return AllReduceMode::bounce;
+    return std::nullopt;
+}
+
 void validate_parallel(const Options& options) {
     const std::vector<int> devices = resolved_devices(options);
     for (std::size_t i = 0; i < devices.size(); ++i) {
@@ -70,7 +77,7 @@ void validate_parallel(const Options& options) {
     switch (options.parallel) {
         case ParallelMode::none:
             if (devices.size() != 1) {
-                throw std::invalid_argument("--devices with several GPUs requires --parallel pp");
+                throw std::invalid_argument("--devices with several GPUs requires --parallel pp or tp");
             }
             return;
         case ParallelMode::pp:
@@ -80,7 +87,11 @@ void validate_parallel(const Options& options) {
             }
             return;
         case ParallelMode::tp:
-            throw std::invalid_argument("--parallel tp is not implemented yet; use pp or none");
+            if (devices.size() != 2) {
+                throw std::invalid_argument("--parallel tp requires exactly 2 devices, got " +
+                                            std::to_string(devices.size()));
+            }
+            return;
     }
 }
 
@@ -169,6 +180,8 @@ Options options_from_env(Options base) {
         base.devices = parse_device_list("SEPPIA_DEVICES", v);
     }
     apply_env_named("SEPPIA_PARALLEL", base.parallel, k_parallel_names);
+    apply_env_enum("SEPPIA_ALLREDUCE", base.allreduce, parse_allreduce_mode,
+                   "must be one of auto, direct, bounce");
     apply_env_enum("SEPPIA_PROFILE", base.preset, gpu::parse,
                    "must be one of auto, 3090, 4090, 5090, none");
     apply_env_enum("SEPPIA_DENSE", base.overrides.dense, weights::parse_dense,

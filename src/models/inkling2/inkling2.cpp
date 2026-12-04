@@ -93,6 +93,8 @@ void append_proj_layout(std::vector<int>& out, bool full, bool single_input) {
 
 Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     : cfg_(cfg), edit_(std::move(edit_plan)) {
+    SEPPIA_CHECK(cfg_.parallel == ParallelMode::none && cfg_.devices.size() <= 1,
+                 "Inkling2Runtime: multi-GPU parallelism is only supported for qwen4");
     if (cfg_.cap_ctx_tokens < 16) {
         throw std::invalid_argument("Inkling2Runtime: cap_ctx_tokens must be at least 16");
     }

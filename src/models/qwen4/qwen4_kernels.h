@@ -33,6 +33,10 @@ bool hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
                      int hc_count, float eps, cudaStream_t stream,
                      int32_t* q8_qs = nullptr, float* q8_ds = nullptr);
 
+void add_gated_shared_bf16(const float* moe_f32, const __nv_bfloat16* moe_bf16,
+                           const __nv_bfloat16* shared_out, const __nv_bfloat16* shared_gate_logit,
+                           __nv_bfloat16* out_bf16, int tokens, int hidden, cudaStream_t stream);
+
 void swiglu_split_bf16(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out,
                        std::size_t count, cudaStream_t stream);
 
