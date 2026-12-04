@@ -18,7 +18,7 @@
 namespace seppia::cuda {
 namespace {
 
-constexpr int k_threads = 512;
+constexpr int k_threads = 256;
 constexpr int k_max_blocks = 32;
 constexpr uint32_t k_flag_stride_u64 = 16;
 constexpr std::size_t k_flags_bytes =
@@ -169,7 +169,6 @@ allreduce2_kernel(const RankView v, const uint4* __restrict__ in, uint4* out, ui
     const uint4* src = v.data_me + static_cast<std::size_t>(slot) * v.slot_u4;
 
     for (uint32_t i = block * k_chunk_u4 + t; i < n_u4; i += k_stride_u4) dst[i] = in[i];
-    __threadfence_system();
     __syncthreads();
     if (t == 0) {
         uint64_t* flag = v.flags_peer + (static_cast<std::size_t>(slot) * k_max_blocks + block) * k_flag_stride_u64;

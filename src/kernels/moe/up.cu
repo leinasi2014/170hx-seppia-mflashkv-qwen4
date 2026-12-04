@@ -132,7 +132,8 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
     const bool loop = gy < m * k_topk;
 
 #ifdef SEPPIA_HAS_SM120A
-    if (paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a && facts.has_block_scaled_mma &&
+    if (kI != 256 && paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a &&
+        facts.has_block_scaled_mma &&
         (fmt == weights::ExpertFormat::nvfp4 || fmt == weights::ExpertFormat::mxfp8)) {
         detail::up_120a(x_bf16, m, idx, expert, out_bf16, grid, split, loop, evict_first,
                         enable_pdl, Shape{kH, kI, kExperts, k_topk, k_softcap}, stream);
@@ -297,6 +298,15 @@ void up(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert
                                               stream);
             } else {
                 up_impl<2048, 512, 256, false>(x_bf16, m, idx, expert, out_bf16, facts, paths,
+                                               stream);
+            }
+            return;
+        case TileSpec::h2048_i256_e256:
+            if (shape.softcap_act) {
+                up_impl<2048, 256, 256, true>(x_bf16, m, idx, expert, out_bf16, facts, paths,
+                                              stream);
+            } else {
+                up_impl<2048, 256, 256, false>(x_bf16, m, idx, expert, out_bf16, facts, paths,
                                                stream);
             }
             return;

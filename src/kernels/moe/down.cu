@@ -606,7 +606,7 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     const uint8_t* active_tree_mask = use_tree ? tree_mask : nullptr;
 
 #ifdef SEPPIA_HAS_SM120A
-    if (!use_tree && paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a &&
+    if (kI != 256 && !use_tree && paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a &&
         facts.has_block_scaled_mma &&
         (fmt == weights::ExpertFormat::nvfp4 || fmt == weights::ExpertFormat::mxfp8)) {
         detail::down_120a(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
@@ -668,6 +668,10 @@ void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
             down_impl<2048, 512, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
                                       conv_hist_f32, nullptr, ws, facts, paths, stream);
             return;
+        case TileSpec::h2048_i256_e256:
+            down_impl<2048, 256, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
+                                      conv_hist_f32, nullptr, ws, facts, paths, stream);
+            return;
         case TileSpec::unsupported:
             SEPPIA_CHECK(false, "moe::down: unsupported MoE shape");
             return;
@@ -686,6 +690,10 @@ void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
             return;
         case TileSpec::h2048_i512_e256:
             down_impl<2048, 512, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
+                                      conv_hist_f32, tree_mask, ws, facts, paths, stream);
+            return;
+        case TileSpec::h2048_i256_e256:
+            down_impl<2048, 256, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
                                       conv_hist_f32, tree_mask, ws, facts, paths, stream);
             return;
         case TileSpec::unsupported:

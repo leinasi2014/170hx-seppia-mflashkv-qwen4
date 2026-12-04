@@ -42,6 +42,7 @@ struct Args {
     long long min_ars = 200000;
     double min_secs = 0.0;
     bool use_graph = true;
+    std::vector<int> sizes;
 };
 
 class DeviceScope {
@@ -497,7 +498,8 @@ double percentile(std::vector<double> v, double q) {
 
 void run_bench(const Args& a, cu::AllReduceBackend backend) {
     constexpr int k_samples = 400;
-    const int row_set[] = {1, 4, 8, 64, 1024};
+    const std::vector<int> row_set =
+        a.sizes.empty() ? std::vector<int>{1, 4, 8, 64, 1024} : a.sizes;
     for (const int rows : row_set) {
         cu::AllReduce2 ar = make_ar(a, backend, 1024);
         Rank rank[2];
@@ -562,6 +564,14 @@ bool parse(int argc, char** argv, Args& a) {
         else if (k == "--dev-a") a.dev_a = std::atoi(val());
         else if (k == "--dev-b") a.dev_b = std::atoi(val());
         else if (k == "--launch") a.use_graph = false;
+        else if (k == "--sizes") {
+            const std::string s = val();
+            for (std::size_t p = 0; p < s.size();) {
+                const std::size_t q = s.find(',', p);
+                a.sizes.push_back(std::atoi(s.substr(p, q == std::string::npos ? q : q - p).c_str()));
+                p = q == std::string::npos ? s.size() : q + 1;
+            }
+        }
         else return false;
     }
     return a.rows >= 1 && a.chain >= 1 && a.batch >= 1;

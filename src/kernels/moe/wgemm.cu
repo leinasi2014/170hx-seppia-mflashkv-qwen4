@@ -1412,6 +1412,19 @@ wgemm_q8_kernel(const WgemmQ8Args g) {
     }
 }
 
+template <int kH, int kI>
+constexpr int fp8_smem_bytes(bool nvfp4, bool is_up) noexcept {
+    return nvfp4 ? (is_up ? WgemmFp8Cfg<k_fmt_nvfp4, kH, 128>::k_smem_bytes
+                          : WgemmFp8Cfg<k_fmt_nvfp4, kI, 128>::k_smem_bytes)
+                 : (is_up ? WgemmFp8Cfg<k_fmt_mxfp8, kH, 128>::k_smem_bytes
+                          : WgemmFp8Cfg<k_fmt_mxfp8, kI, 128>::k_smem_bytes);
+}
+
+template <int kH, int kI>
+constexpr int int8_smem_bytes(bool is_up) noexcept {
+    return is_up ? WgemmInt8Cfg<kH, 128>::k_smem_bytes : WgemmInt8Cfg<kI, 128>::k_smem_bytes;
+}
+
 bool fast_smem_fits(const gpu::Facts& facts, int smem_bytes) noexcept {
     return facts.smem_block_optin_bytes == 0 || facts.smem_block_optin_bytes >= smem_bytes;
 }
@@ -1596,6 +1609,17 @@ void dispatch_wgemm_shape(const Shape& shape, const char* err_tag, Fn&& fn) {
                    std::false_type{});
             }
             return;
+        case TileSpec::h2048_i256_e256:
+            if constexpr (k_mode == WgemmMode::up) {
+                dispatch_bool(shape.softcap_act, [&](auto soft_c) {
+                    fn(std::integral_constant<int, 2048>{}, std::integral_constant<int, 256>{},
+                       soft_c);
+                });
+            } else {
+                fn(std::integral_constant<int, 2048>{}, std::integral_constant<int, 256>{},
+                   std::false_type{});
+            }
+            return;
         case TileSpec::unsupported:
             SEPPIA_CHECK(false, err_tag);
             return;
@@ -1713,18 +1737,20 @@ bool wgemm_fp8_supported(weights::ExpertFormat format, weights::GateUpLayout lay
     if (format != weights::ExpertFormat::nvfp4 && format != weights::ExpertFormat::mxfp8) {
         return false;
     }
-    const int smem =
-        (shape.tile_spec() == TileSpec::h2048_i512_e256)
-            ? (format == weights::ExpertFormat::nvfp4
-                   ? (is_up ? WgemmFp8Cfg<k_fmt_nvfp4, 2048, 128>::k_smem_bytes
-                            : WgemmFp8Cfg<k_fmt_nvfp4, 512, 128>::k_smem_bytes)
-                   : (is_up ? WgemmFp8Cfg<k_fmt_mxfp8, 2048, 128>::k_smem_bytes
-                            : WgemmFp8Cfg<k_fmt_mxfp8, 512, 128>::k_smem_bytes))
-            : (format == weights::ExpertFormat::nvfp4
-                   ? (is_up ? WgemmFp8Cfg<k_fmt_nvfp4, 2304, 128>::k_smem_bytes
-                            : WgemmFp8Cfg<k_fmt_nvfp4, 1152, 128>::k_smem_bytes)
-                   : (is_up ? WgemmFp8Cfg<k_fmt_mxfp8, 2304, 128>::k_smem_bytes
-                            : WgemmFp8Cfg<k_fmt_mxfp8, 1152, 128>::k_smem_bytes));
+    const bool nvfp4 = format == weights::ExpertFormat::nvfp4;
+    int smem = 0;
+    switch (shape.tile_spec()) {
+        case TileSpec::h2048_i512_e256:
+            smem = fp8_smem_bytes<2048, 512>(nvfp4, is_up);
+            break;
+        case TileSpec::h2048_i256_e256:
+            smem = fp8_smem_bytes<2048, 256>(nvfp4, is_up);
+            break;
+        case TileSpec::h2304_i1152_e128:
+        case TileSpec::unsupported:
+            smem = fp8_smem_bytes<2304, 1152>(nvfp4, is_up);
+            break;
+    }
     return fast_smem_fits(facts, smem);
 }
 
@@ -1767,12 +1793,19 @@ bool wgemm_int8_supported(weights::ExpertFormat format, weights::GateUpLayout la
     if (!shape.has_fast_tile()) return false;
     if (is_up && layout != weights::GateUpLayout::interleaved) return false;
     if (format != weights::ExpertFormat::nvfp4) return false;
-    const int smem =
-        (shape.tile_spec() == TileSpec::h2048_i512_e256)
-            ? (is_up ? WgemmInt8Cfg<2048, 128>::k_smem_bytes
-                                               : WgemmInt8Cfg<512, 128>::k_smem_bytes)
-                                      : (is_up ? WgemmInt8Cfg<2304, 128>::k_smem_bytes
-                                               : WgemmInt8Cfg<1152, 128>::k_smem_bytes);
+    int smem = 0;
+    switch (shape.tile_spec()) {
+        case TileSpec::h2048_i512_e256:
+            smem = int8_smem_bytes<2048, 512>(is_up);
+            break;
+        case TileSpec::h2048_i256_e256:
+            smem = int8_smem_bytes<2048, 256>(is_up);
+            break;
+        case TileSpec::h2304_i1152_e128:
+        case TileSpec::unsupported:
+            smem = int8_smem_bytes<2304, 1152>(is_up);
+            break;
+    }
     return fast_smem_fits(facts, smem);
 }
 

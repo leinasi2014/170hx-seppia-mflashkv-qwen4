@@ -64,6 +64,7 @@ void up_120a(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
                                                       loop, evict_first, enable_pdl, stream);
             }
             return;
+        case TileSpec::h2048_i256_e256:
         case TileSpec::unsupported:
             SEPPIA_CHECK(false, "moe::up_120a: unsupported MoE shape");
             return;

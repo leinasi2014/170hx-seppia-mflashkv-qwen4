@@ -22,6 +22,7 @@ enum class TileSpec : uint8_t {
     unsupported = 0,
     h2304_i1152_e128,
     h2048_i512_e256,
+    h2048_i256_e256,
 };
 
 struct Shape {
@@ -38,6 +39,7 @@ struct Shape {
     constexpr TileSpec tile_spec() const noexcept {
         if (matches(2304, 1152, 128)) return TileSpec::h2304_i1152_e128;
         if (matches(2048, 512, 256)) return TileSpec::h2048_i512_e256;
+        if (matches(2048, 256, 256)) return TileSpec::h2048_i256_e256;
         return TileSpec::unsupported;
     }
 
