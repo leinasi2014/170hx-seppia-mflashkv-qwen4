@@ -1,4 +1,5 @@
 #include "core/cuda/check.h"
+#include "core/cuda/device_cache.h"
 #include "core/host/check.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
@@ -220,7 +221,8 @@ route_coop_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int 
 }
 
 int max_coop_route_ctas() {
-    static const int max_ctas = []() {
+    static cuda::DeviceCache<int> max_ctas;
+    return max_ctas.get([]() {
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess) return 0;
         int coop = 0;
@@ -237,8 +239,7 @@ int max_coop_route_ctas() {
             return 0;
         }
         return bpsm * sms;
-    }();
-    return max_ctas;
+    });
 }
 
 template <bool kTopK8>

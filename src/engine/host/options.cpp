@@ -59,6 +59,31 @@ std::string first_non_empty_env(const char* a, const char* b) {
     return env::str(b);
 }
 
+void validate_parallel(const Options& options) {
+    const std::vector<int> devices = resolved_devices(options);
+    for (std::size_t i = 0; i < devices.size(); ++i) {
+        if (devices[i] < 0) throw std::invalid_argument("devices must be non-negative");
+        for (std::size_t j = i + 1; j < devices.size(); ++j) {
+            if (devices[i] == devices[j]) throw std::invalid_argument("devices must be distinct");
+        }
+    }
+    switch (options.parallel) {
+        case ParallelMode::none:
+            if (devices.size() != 1) {
+                throw std::invalid_argument("--devices with several GPUs requires --parallel pp");
+            }
+            return;
+        case ParallelMode::pp:
+            if (devices.size() != 2) {
+                throw std::invalid_argument("--parallel pp requires exactly 2 devices, got " +
+                                            std::to_string(devices.size()));
+            }
+            return;
+        case ParallelMode::tp:
+            throw std::invalid_argument("--parallel tp is not implemented yet; use pp or none");
+    }
+}
+
 }  // namespace
 
 gpu::CtxLimit parse_ctx_limit(std::string_view spec) {
@@ -101,6 +126,31 @@ void parse_host_budget(std::string_view spec, tier::Settings& tier) {
     tier.host_budget_bytes = bytes;
 }
 
+std::vector<int> parse_device_list(std::string_view name, std::string_view spec) {
+    std::vector<int> out;
+    std::string_view rest = parse::trim_ascii(spec);
+    if (rest.empty()) parse::fail(name, spec, "empty device list");
+    while (!rest.empty()) {
+        const std::size_t comma = rest.find(',');
+        const std::string_view item = parse::trim_ascii(rest.substr(0, comma));
+        const int id = parse::number<int>(name, spec, item);
+        if (id < 0) parse::fail(name, spec, "device index must be non-negative");
+        for (const int seen : out) {
+            if (seen == id) parse::fail(name, spec, "duplicate device index");
+        }
+        out.push_back(id);
+        if (comma == std::string_view::npos) break;
+        rest = rest.substr(comma + 1);
+        if (rest.empty()) parse::fail(name, spec, "trailing comma in device list");
+    }
+    return out;
+}
+
+std::vector<int> resolved_devices(const Options& options) {
+    if (options.devices.empty()) return {options.device_index};
+    return options.devices;
+}
+
 Options options_from_env(Options base) {
     if (base.model_path.empty()) {
         const std::string model = first_non_empty_env("SEPPIA_MODEL", "SEPPIA_MODEL_PATH");
@@ -115,6 +165,10 @@ Options options_from_env(Options base) {
     if (const std::string v = env::str("SEPPIA_DEVICE"); !v.empty()) {
         base.device_index = parse::number<int>("SEPPIA_DEVICE", v, v);
     }
+    if (const std::string v = env::str("SEPPIA_DEVICES"); !v.empty()) {
+        base.devices = parse_device_list("SEPPIA_DEVICES", v);
+    }
+    apply_env_named("SEPPIA_PARALLEL", base.parallel, k_parallel_names);
     apply_env_enum("SEPPIA_PROFILE", base.preset, gpu::parse,
                    "must be one of auto, 3090, 4090, 5090, none");
     apply_env_enum("SEPPIA_DENSE", base.overrides.dense, weights::parse_dense,
@@ -198,6 +252,7 @@ void validate_options(const Options& options) {
     if (options.device_index < 0) {
         throw std::invalid_argument("device_index must be non-negative");
     }
+    validate_parallel(options);
     if (options.overrides.ctx.has_value() && options.overrides.ctx->tokens <= 0) {
         throw std::invalid_argument("ctx tokens must be positive");
     }

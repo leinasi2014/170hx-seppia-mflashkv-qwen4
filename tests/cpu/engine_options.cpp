@@ -296,11 +296,89 @@ void test_cli_quant_flags() {
     }
 }
 
+void test_multi_device_options() {
+    const std::vector<int> two = parse_device_list("devices", " 0, 1 ");
+    SEPPIA_TEST_EQ(two.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(two[0], 0);
+    SEPPIA_TEST_EQ(two[1], 1);
+    SEPPIA_TEST_THROWS((void)parse_device_list("devices", ""), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)parse_device_list("devices", "0,0"), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)parse_device_list("devices", "0,"), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)parse_device_list("devices", "-1"), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)parse_device_list("devices", "a"), std::invalid_argument);
+
+    {
+        Options single;
+        single.device_index = 2;
+        SEPPIA_TEST_EQ(resolved_devices(single).size(), std::size_t{1});
+        SEPPIA_TEST_EQ(resolved_devices(single)[0], 2);
+        validate_options(single);
+    }
+    {
+        Options pp;
+        pp.devices = {0, 1};
+        pp.parallel = ParallelMode::pp;
+        validate_options(pp);
+        SEPPIA_TEST_EQ(resolved_devices(pp)[1], 1);
+    }
+    {
+        Options pp_one;
+        pp_one.parallel = ParallelMode::pp;
+        SEPPIA_TEST_THROWS(validate_options(pp_one), std::invalid_argument);
+        Options pp_three;
+        pp_three.devices = {0, 1, 2};
+        pp_three.parallel = ParallelMode::pp;
+        SEPPIA_TEST_THROWS(validate_options(pp_three), std::invalid_argument);
+        Options none_two;
+        none_two.devices = {0, 1};
+        SEPPIA_TEST_THROWS(validate_options(none_two), std::invalid_argument);
+        Options tp;
+        tp.devices = {0, 1};
+        tp.parallel = ParallelMode::tp;
+        SEPPIA_TEST_THROWS(validate_options(tp), std::invalid_argument);
+    }
+    {
+        test::ScopedEnv e_devices("SEPPIA_DEVICES", "1,0");
+        test::ScopedEnv e_parallel("SEPPIA_PARALLEL", "pp");
+        const Options opt = options_from_env();
+        SEPPIA_TEST_EQ(opt.devices.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(opt.devices[0], 1);
+        SEPPIA_TEST_CHECK(opt.parallel == ParallelMode::pp);
+        test::ScopedEnv e_bad("SEPPIA_PARALLEL", "ring");
+        SEPPIA_TEST_THROWS(options_from_env(), std::invalid_argument);
+    }
+
+    auto parse_args = [](std::initializer_list<const char*> args) {
+        std::vector<std::string> storage(args.begin(), args.end());
+        std::vector<char*> argv;
+        for (std::string& s : storage) argv.push_back(s.data());
+        cli::ArgParser ap("seppia", "test");
+        cli::EngineFlags flags{};
+        cli::add_engine_flags(ap, flags);
+        ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
+        return cli::build_engine_options(ap, flags);
+    };
+    {
+        const Options opt =
+            parse_args({"seppia", "model", "--devices", "0,1", "--parallel", "pp"});
+        SEPPIA_TEST_EQ(opt.devices.size(), std::size_t{2});
+        SEPPIA_TEST_CHECK(opt.parallel == ParallelMode::pp);
+        const Options plain = parse_args({"seppia", "model"});
+        SEPPIA_TEST_CHECK(plain.devices.empty());
+        SEPPIA_TEST_CHECK(plain.parallel == ParallelMode::none);
+        SEPPIA_TEST_THROWS((void)parse_args({"seppia", "model", "--parallel", "tp", "--devices", "0,1"}),
+                           std::invalid_argument);
+        SEPPIA_TEST_THROWS((void)parse_args({"seppia", "model", "--devices", "0,1"}),
+                           std::invalid_argument);
+    }
+}
+
 int main() {
     return seppia::test::run("engine_options", [] {
         test_ctx_and_budget_parsers();
         test_env_parsing();
         test_validation_and_resolve();
         test_cli_quant_flags();
+        test_multi_device_options();
     });
 }

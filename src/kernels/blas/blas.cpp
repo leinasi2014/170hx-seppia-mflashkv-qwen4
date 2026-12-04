@@ -1,12 +1,14 @@
 #include "kernels/blas/blas.h"
 
 #include "core/cuda/check.h"
+#include "core/cuda/device_cache.h"
 #include "core/host/perf.h"
 
 #include <cublasLt.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -27,16 +29,19 @@ void check(cublasStatus_t status, const char* what) {
     }
 }
 
+struct DeviceHandle {
+    cublasLtHandle_t value = nullptr;
+    DeviceHandle() { check(cublasLtCreate(&value), "cublasLtCreate"); }
+    ~DeviceHandle() {
+        if (value != nullptr) cublasLtDestroy(value);
+    }
+    DeviceHandle(const DeviceHandle&) = delete;
+    DeviceHandle& operator=(const DeviceHandle&) = delete;
+};
+
 cublasLtHandle_t handle() {
-    struct SharedHandle {
-        cublasLtHandle_t value = nullptr;
-        SharedHandle() { check(cublasLtCreate(&value), "cublasLtCreate"); }
-        ~SharedHandle() {
-            if (value != nullptr) cublasLtDestroy(value);
-        }
-    };
-    static const SharedHandle shared;
-    return shared.value;
+    static cuda::DeviceCache<std::unique_ptr<DeviceHandle>> handles;
+    return handles.get([] { return std::make_unique<DeviceHandle>(); })->value;
 }
 
 struct Gemm {

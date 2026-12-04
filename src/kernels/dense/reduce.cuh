@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/cuda/check.h"
+#include "core/cuda/device_cache.h"
 #include "core/host/check.h"
 #include "core/host/math.h"
 #include "kernels/common/convert.cuh"

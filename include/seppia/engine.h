@@ -122,11 +122,27 @@ struct LiveStats {
     GenerateStats last_request{};
 };
 
+enum class ParallelMode : uint8_t {
+    none,
+    pp,
+    tp,
+};
+
+inline constexpr auto k_parallel_names = seppia::to_array<std::pair<std::string_view, ParallelMode>>({
+    {"none", ParallelMode::none},
+    {"pp", ParallelMode::pp},
+    {"tp", ParallelMode::tp},
+});
+
+constexpr std::string_view name_of(ParallelMode m) noexcept { return lookup_name(k_parallel_names, m); }
+
 struct Options {
     std::filesystem::path model_path;
     std::optional<std::filesystem::path> vision_path;
     std::optional<std::filesystem::path> ple_path;
     int device_index = 0;
+    std::vector<int> devices;
+    ParallelMode parallel = ParallelMode::none;
     bool use_cuda_graphs = true;
     bool use_pruned_unembed = true;
     gpu::Preset preset = gpu::Preset::auto_pick;

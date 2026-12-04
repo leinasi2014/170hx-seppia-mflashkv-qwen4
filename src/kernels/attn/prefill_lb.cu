@@ -405,11 +405,11 @@ __global__ void __launch_bounds__(Nt, 1) lb_prefill_kernel(const Prefill p) {
 template <class Codec, bool FusedRel, int Nt>
 void launch_prefill_lb(const Prefill& args, cudaStream_t stream) {
     using L = PfLbSmem<Codec, FusedRel, Nt>;
-    static const bool attr_ok = [] {
+    static cuda::DeviceCache<bool> attr_ok;
+    (void)attr_ok.get([] {
         configure_max_smem(lb_prefill_kernel<Codec, FusedRel, Nt>, L::k_bytes);
         return true;
-    }();
-    (void)attr_ok;
+    });
     const dim3 grid(static_cast<unsigned>((k_gqa * args.tokens + L::k_pf_rows - 1) / L::k_pf_rows),
                     static_cast<unsigned>(k_hkv));
     lb_prefill_kernel<Codec, FusedRel, Nt><<<grid, L::k_pf_nt, L::k_bytes, stream>>>(args);

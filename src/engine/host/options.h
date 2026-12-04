@@ -3,6 +3,7 @@
 #include "seppia/engine.h"
 
 #include <string_view>
+#include <vector>
 
 namespace seppia {
 
@@ -14,6 +15,9 @@ struct ResolvedOptions {
 
 gpu::CtxLimit parse_ctx_limit(std::string_view spec);
 void parse_host_budget(std::string_view spec, tier::Settings& tier);
+
+std::vector<int> parse_device_list(std::string_view name, std::string_view spec);
+std::vector<int> resolved_devices(const Options& options);
 
 Options options_from_env(Options base = {});
 void validate_options(const Options& options);

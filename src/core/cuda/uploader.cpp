@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace seppia::cuda {
@@ -104,6 +105,7 @@ Uploader::~Uploader() noexcept {
 bool Uploader::ensure_gpu() {
     if (gpu_init_attempted_) return ready_;
     gpu_init_attempted_ = true;
+    CUDA_CHECK(cudaGetDevice(&device_));
     const std::size_t alloc_bytes = bounce_bytes_ + 2 * k_direct_align_bytes;
     auto fail = [&](const char* reason, bool clear) {
         perf::state().note("uploader_unpinned", reason);
@@ -258,7 +260,17 @@ UploadStats Uploader::upload(std::span<const UploadSlice> slices, Stream stream)
     const std::vector<std::size_t> order = sort_indices(slices);
     if (order.empty()) return stats;
 
-    if (!ensure_gpu()) {
+    const bool gpu_ready = ensure_gpu();
+    if (gpu_ready) {
+        int current = 0;
+        CUDA_CHECK(cudaGetDevice(&current));
+        if (current != device_) {
+            throw std::logic_error("cuda::Uploader::upload: uploader is bound to device " +
+                                   std::to_string(device_) + " but current device is " +
+                                   std::to_string(current));
+        }
+    }
+    if (!gpu_ready) {
         bool has_host_src = false;
         for (std::size_t idx : order) {
             const UploadSlice& c = slices[idx];

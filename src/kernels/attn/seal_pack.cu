@@ -251,11 +251,11 @@ void launch_pack_seal_blocks(const uint16_t* src, const uint16_t* win, int64_t p
                              int64_t b_start, int n_blocks, int kv, char* cache, char* aux_cache,
                              cudaStream_t stream) {
     constexpr std::size_t k_smem = static_cast<std::size_t>(PackBlockSmem<B>::k_bytes);
-    static const bool attr_ok = [] {
+    static cuda::DeviceCache<bool> attr_ok;
+    (void)attr_ok.get([] {
         configure_max_smem(pack_seal_blocks_kernel<B>, k_smem);
         return true;
-    }();
-    (void)attr_ok;
+    });
     const unsigned grid = static_cast<unsigned>(n_blocks * k_hkv);
     pack_seal_blocks_kernel<B><<<grid, k_pack_nt, k_smem, stream>>>(
         src, win, pos0, b_start, n_blocks, kv, cache, aux_cache);
@@ -265,11 +265,11 @@ void launch_pack_seal_blocks(const uint16_t* src, const uint16_t* win, int64_t p
 template <int B>
 void launch_seal_step(const SealStepParams& p, cudaStream_t stream) {
     constexpr std::size_t k_smem = static_cast<std::size_t>(k_pack_nw * ViterbiWarpSmem<B>::k_bytes);
-    static const bool attr_ok = [] {
+    static cuda::DeviceCache<bool> attr_ok;
+    (void)attr_ok.get([] {
         configure_max_smem(seal_step_kernel<B>, k_smem);
         return true;
-    }();
-    (void)attr_ok;
+    });
     const int total_warps = p.m * p.count * k_hkv;
     const unsigned grid = static_cast<unsigned>((total_warps + k_pack_nw - 1) / k_pack_nw);
     seal_step_kernel<B><<<grid, k_pack_nt, k_smem, stream>>>(p);

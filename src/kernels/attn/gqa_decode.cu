@@ -523,11 +523,11 @@ void launch_pack_gqa_seal_blocks(const uint16_t* k_src, const uint16_t* k_win,
                                  int kv_count, char* k_cache, char* v_cache, char* aux_cache,
                                  cudaStream_t stream) {
     constexpr std::size_t k_smem = static_cast<std::size_t>(GqaPackBlockSmem<B>::k_bytes);
-    static const bool attr_ok = [] {
+    static cuda::DeviceCache<bool> attr_ok;
+    (void)attr_ok.get([] {
         configure_max_smem(pack_gqa_seal_blocks_kernel<B>, k_smem);
         return true;
-    }();
-    (void)attr_ok;
+    });
     const dim3 grid(static_cast<unsigned>(n_blocks * kv_heads * k_gqa_halves),
                     static_cast<unsigned>(kv_count));
     pack_gqa_seal_blocks_kernel<B><<<grid, k_pack_nt, k_smem, stream>>>(
@@ -583,11 +583,11 @@ void run_pack_gqa_seal(const GqaPackKv& args, cudaStream_t stream) {
 template <int B>
 void launch_gqa_seal_step(const GqaSealStepParams& p, cudaStream_t stream) {
     constexpr std::size_t k_smem = static_cast<std::size_t>(k_pack_nw * ViterbiWarpSmem<B>::k_bytes);
-    static const bool attr_ok = [] {
+    static cuda::DeviceCache<bool> attr_ok;
+    (void)attr_ok.get([] {
         configure_max_smem(gqa_seal_step_kernel<B>, k_smem);
         return true;
-    }();
-    (void)attr_ok;
+    });
     const int total_warps = p.m * p.count * p.kv_heads * k_gqa_halves;
     const unsigned grid = static_cast<unsigned>((total_warps + k_pack_nw - 1) / k_pack_nw);
     gqa_seal_step_kernel<B><<<grid, k_pack_nt, k_smem, stream>>>(p);
@@ -625,11 +625,11 @@ void run_gqa_decode(const GqaDecode& args, int splits, int gate_hs, int gate_rs,
                     float scale_log2e, cudaStream_t stream) {
     constexpr std::size_t k_smem = static_cast<std::size_t>(GqaSmem<Tag::k_is_seal>::k_bytes);
     if constexpr (Tag::k_is_seal) {
-        static const bool attr_ok = [] {
+        static cuda::DeviceCache<bool> attr_ok;
+        (void)attr_ok.get([] {
             configure_max_smem(gqa_decode_kernel<Tag>, k_smem);
             return true;
-        }();
-        (void)attr_ok;
+        });
     }
 
     const int gqa = args.shape.gqa();

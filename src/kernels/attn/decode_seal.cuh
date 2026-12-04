@@ -493,7 +493,8 @@ inline void launch_seal_decode_impl(SealDecodeParams p, const gpu::Facts& facts,
                                     Stream stream) {
     constexpr std::size_t k_smem = SealDecodeSmem<M, LutMode>::k_bytes;
     auto fn = seal_decode_kernel<M, B_K, B_V, Evict, Tree, LutMode>;
-    static const int occ = cached_occupancy_blocks(fn, k_smem, k_nt);
+    static cuda::DeviceCache<int> occ_cache;
+    const int occ = occ_cache.get([&] { return cached_occupancy_blocks(fn, k_smem, k_nt); });
     const int sms = facts.sms > 0 ? facts.sms : 1;
     const int max_grid = (sms * occ) / k_hkv;
     const int cs = std::clamp(max_grid, 1, k_max_splits);

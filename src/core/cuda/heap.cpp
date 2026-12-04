@@ -170,6 +170,19 @@ void Heap::grow(std::size_t target_bytes) {
 void Heap::unmap_from(std::size_t keep_chunks, bool is_nothrow) {
     if (keep_chunks >= handles_.size()) return;
     const DriverApi& cu = driver();
+    struct DeviceGuard {
+        int previous = -1;
+        explicit DeviceGuard(int target) noexcept {
+            int current = 0;
+            if (cudaGetDevice(&current) == cudaSuccess && current != target &&
+                cudaSetDevice(target) == cudaSuccess) {
+                previous = current;
+            }
+        }
+        ~DeviceGuard() noexcept {
+            if (previous >= 0) (void)cudaSetDevice(previous);
+        }
+    } const device_guard(device_);
     const cudaError_t sync_err = cudaDeviceSynchronize();  // perf-lint-ok: cold VMM teardown before cuMemUnmap
     if (!is_nothrow) CUDA_CHECK(sync_err);
 

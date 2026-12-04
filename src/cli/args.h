@@ -116,6 +116,8 @@ struct EngineFlags {
     bool no_qcache = false;
     bool no_cuda_graphs = false;
     int device = 0;
+    std::string devices;
+    std::string parallel = "none";
 };
 
 void add_engine_flags(ArgParser& ap, EngineFlags& flags);

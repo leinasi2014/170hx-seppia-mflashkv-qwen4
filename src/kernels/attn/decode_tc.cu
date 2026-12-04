@@ -778,11 +778,15 @@ void launch_tc_impl(TcParams& p, const gpu::Facts& facts, bool use_cluster, bool
                     cudaStream_t stream) {
     auto fn = decode_tc_kernel<M, Full, F8, Scs, Evict, Tree>;
     constexpr std::size_t k_smem = TcSmem<M, F8>::k_bytes;
-    static const int per_sm_cached = cached_occupancy_blocks(fn, k_smem, k_nt);
-    static bool cluster_attr_set = false;
-    if (use_cluster && !cluster_attr_set) {
-        CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
-        cluster_attr_set = true;
+    static cuda::DeviceCache<int> per_sm_cache;
+    const int per_sm_cached =
+        per_sm_cache.get([&] { return cached_occupancy_blocks(fn, k_smem, k_nt); });
+    static cuda::DeviceCache<bool> cluster_attr;
+    if (use_cluster) {
+        (void)cluster_attr.get([&] {
+            CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+            return true;
+        });
     }
     if constexpr (Full) {
         p.cs = use_cluster ? k_cs

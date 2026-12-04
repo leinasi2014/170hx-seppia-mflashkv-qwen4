@@ -64,6 +64,7 @@ class Uploader {
     void drain() noexcept;
     void release_gpu() noexcept;
     bool ready() const noexcept { return ready_; }
+    int device() const noexcept { return device_; }
 
   private:
     enum class JobKind : uint8_t { copy_warm, read_direct, read_cached };
@@ -112,6 +113,7 @@ class Uploader {
     std::array<bool, k_bounce_count> in_flight_{false, false};
     int slot_ = 0;
     bool gpu_init_attempted_ = false;
+    int device_ = -1;
     bool ready_ = false;
 
     std::byte* host_bounce_ = nullptr;

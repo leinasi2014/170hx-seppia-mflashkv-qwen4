@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/cuda/device_cache.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/attn/seal_codec.cuh"
 

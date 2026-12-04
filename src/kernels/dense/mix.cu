@@ -1513,7 +1513,8 @@ void dispatch_fast_m(int m, Fn&& fn) {
 
 template <auto Kernel>
 int max_active_l2_blocks() {
-    static const int n = [] {
+    static cuda::DeviceCache<int> blocks;
+    return blocks.get([] {
         int active = 0;
         if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, Kernel, k_l2_nt, 0) !=
             cudaSuccess) {
@@ -1521,8 +1522,7 @@ int max_active_l2_blocks() {
             return 1;
         }
         return active > 0 ? active : 1;
-    }();
-    return n;
+    });
 }
 
 template <int M, bool HasCopies>

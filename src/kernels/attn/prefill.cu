@@ -537,11 +537,11 @@ __global__ void __launch_bounds__(k_pf_nt, 2) prefill_attn_kernel(const Prefill 
 
 template <bool Fp8, bool Explicit, bool FusedRel>
 void launch_prefill_std(const Prefill& p, cudaStream_t stream) {
-    static const bool attr_ok = [] {
+    static cuda::DeviceCache<bool> attr_ok;
+    (void)attr_ok.get([] {
         configure_max_smem(prefill_attn_kernel<Fp8, Explicit, FusedRel>, sizeof(PrefillSmem));
         return true;
-    }();
-    (void)attr_ok;
+    });
     const dim3 grid(static_cast<unsigned>((k_gqa * p.tokens + k_pf_br - 1) / k_pf_br),
                     static_cast<unsigned>(k_hkv));
     prefill_attn_kernel<Fp8, Explicit, FusedRel><<<grid, k_pf_nt, sizeof(PrefillSmem), stream>>>(p);

@@ -54,10 +54,17 @@ struct DetectedModel {
     ModelConfig config{};
 };
 
+struct DeviceShare {
+    int device = 0;
+    double fraction = 1.0;
+};
+
 struct RuntimeConfig {
     std::filesystem::path model_path;
     std::optional<std::filesystem::path> vision_path;
     std::optional<std::filesystem::path> ple_path;
+    std::vector<int> devices;
+    ParallelMode parallel = ParallelMode::none;
     bool vision_disabled = false;
     ModelConfig model = ModelConfig::inkling2_mini();
     gpu::Facts facts{};
@@ -111,6 +118,8 @@ class ModelRuntime {
     virtual bool has_drafter() const noexcept = 0;
     virtual bool has_native_mtp() const noexcept { return false; }
     virtual bool has_width(int m) const noexcept = 0;
+    virtual int head_device() const noexcept { return -1; }
+    virtual std::vector<DeviceShare> device_shares() const { return {}; }
     virtual std::span<const int> verify_widths() const noexcept = 0;
 
     virtual draft::SharedWeights shared_drafter_weights() const noexcept = 0;

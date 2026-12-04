@@ -362,6 +362,8 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.flag("--no-qcache", "disable on-disk quantized dense weight cache", &f.no_qcache);
     ap.flag("--no-cuda-graphs", "disable CUDA graph capture and replay", &f.no_cuda_graphs);
     ap.option("--device", "N", "CUDA device index (default: 0)", &f.device);
+    ap.option("--devices", "LIST", "comma-separated CUDA device indices, e.g. 0,1 (needs --parallel)", &f.devices);
+    ap.option("--parallel", "none|pp|tp", "multi-GPU strategy (default: none)", &f.parallel, {"none", "pp", "tp"});
 }
 
 Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
@@ -440,6 +442,8 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
     if (ap.given("--min-park-tokens")) opt.tier.min_park_tokens = f.min_park_tokens;
     if (f.no_cuda_graphs) opt.use_cuda_graphs = false;
     if (ap.given("--device")) opt.device_index = f.device;
+    if (ap.given("--devices")) opt.devices = parse_device_list("--devices", f.devices);
+    if (ap.given("--parallel")) opt.parallel = parse::named("--parallel", f.parallel, k_parallel_names);
 
     qcache::Config qc{};
     qc.enabled = !env::flag("SEPPIA_NO_QCACHE").value_or(false);

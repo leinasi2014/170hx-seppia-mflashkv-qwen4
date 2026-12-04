@@ -488,7 +488,9 @@ template <int M, class Codec, l2::Evict Evict, bool Tree>
 void launch_lb_impl(const LbParams& p, const gpu::Facts& facts, bool use_pdl, cudaStream_t stream) {
     auto fn = lb_decode_kernel<M, Codec, Evict, Tree>;
     constexpr std::size_t k_smem = LbSmem<M, Codec>::k_bytes;
-    static const int per_sm_cached = cached_occupancy_blocks(fn, k_smem, k_nt);
+    static cuda::DeviceCache<int> per_sm_cache;
+    const int per_sm_cached =
+        per_sm_cache.get([&] { return cached_occupancy_blocks(fn, k_smem, k_nt); });
     const int cs = std::max(1, std::min(k_max_splits,
                                         (facts.sms > 0 ? facts.sms : 80) * per_sm_cached / k_hkv));
     cudaLaunchAttribute attrs[2]{};

@@ -1,4 +1,5 @@
 #include "core/cuda/check.h"
+#include "core/cuda/device_cache.h"
 #include "core/host/check.h"
 #include "kernels/moe/moe_device.cuh"
 
@@ -1430,9 +1431,10 @@ int plan_wgemm_grid(int tokens, const RouteWork& work, int& tr, const char* tag)
 
 template <auto k_kernel, int k_smem, class Args>
 void launch_dyn_smem(int grid, Stream stream, const Args& g) {
-    static const cudaError_t attr =
-        cudaFuncSetAttribute(k_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, k_smem);
-    CUDA_CHECK(attr);
+    static cuda::DeviceCache<cudaError_t> attr;
+    CUDA_CHECK(attr.get([] {
+        return cudaFuncSetAttribute(k_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, k_smem);
+    }));
     k_kernel<<<static_cast<unsigned>(grid), k_nt, k_smem, stream>>>(g);
     CUDA_CHECK(cudaGetLastError());
 }

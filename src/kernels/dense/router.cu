@@ -146,7 +146,8 @@ void launch_router_sync(const Router& args, bool use_pdl, Stream stream) {
 }
 
 int pick_cluster_size_16_or_8() {
-    static const int cl = [] {
+    static cuda::DeviceCache<int> cluster_size;
+    return cluster_size.get([] {
         auto k = router_kernel<16, 8, RouterSync::cluster_reduce>;
         if (cudaFuncSetAttribute(k, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) != cudaSuccess) {
             (void)cudaGetLastError();
@@ -168,8 +169,7 @@ int pick_cluster_size_16_or_8() {
             n = 0;
         }
         return n > 0 ? 16 : 8;
-    }();
-    return cl;
+    });
 }
 
 }  // namespace

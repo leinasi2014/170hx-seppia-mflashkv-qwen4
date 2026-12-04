@@ -491,16 +491,18 @@ __global__ void __launch_bounds__(k_m1_nt, 4) decode_m1_kernel(const M1Params p)
 template <bool Full, bool F8, l2::Evict Evict>
 void launch_m1(const M1Params& p, bool use_cluster, bool use_pdl, cudaStream_t stream) {
     auto fn = decode_m1_kernel<Full, F8, Evict>;
-    static bool smem_attr_set = false;
-    static bool cluster_attr_set = false;
-    if (!smem_attr_set) {
+    static cuda::DeviceCache<bool> smem_attr;
+    static cuda::DeviceCache<bool> cluster_attr;
+    (void)smem_attr.get([&] {
         CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         static_cast<int>(M1Smem::k_bytes)));
-        smem_attr_set = true;
-    }
-    if (use_cluster && !cluster_attr_set) {
-        CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
-        cluster_attr_set = true;
+        return true;
+    });
+    if (use_cluster) {
+        (void)cluster_attr.get([&] {
+            CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+            return true;
+        });
     }
     cudaLaunchAttribute attrs[2]{};
     cudaLaunchConfig_t cfg =
