@@ -152,7 +152,22 @@ struct QsaIndexSelect {
 static_assert(std::is_trivially_copyable_v<QsaIndexSelect>);
 static_assert(!std::is_polymorphic_v<QsaIndexSelect>);
 
+struct QsaSelectTopk {
+    const float* scores = nullptr;
+    int m = 1;
+    int compress_ratio = k_qsa_compress_ratio;
+    int top_blocks = 512;
+    int64_t pos0 = 0;
+    const int64_t* pos_dev = nullptr;
+    int max_blocks = 0;
+    int32_t* selected_blocks = nullptr;
+    int32_t* selected_counts = nullptr;
+};
+static_assert(std::is_trivially_copyable_v<QsaSelectTopk>);
+static_assert(!std::is_polymorphic_v<QsaSelectTopk>);
+
 std::size_t qsa_index_select_scratch_bytes(int max_m, int max_blocks) noexcept;
+void qsa_select_topk(const QsaSelectTopk& args, Stream stream);
 void qsa_index_select(const QsaIndexSelect& args, Stream stream);
 
 struct GqaDecode {

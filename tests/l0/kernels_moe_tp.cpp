@@ -384,7 +384,7 @@ bool test_decode(const GpuContext& ctx, Rng& rng, const HalfPair& p, weights::Ga
         ok &= judge((tag + " down: split vs unsplit q8_0").c_str(),
                     compare(o_full, out_raw.download()), decode_bars);
 
-        if (uf == weights::ExpertFormat::q8_0 && df == weights::ExpertFormat::q8_0 &&
+        if (m == 1 && uf == weights::ExpertFormat::q8_0 && df == weights::ExpertFormat::q8_0 &&
             moe::supports_q8_fused_up_down(full.desc, k_shape_full) &&
             moe::supports_q8_fused_up_down(half0.desc, k_shape_half)) {
             DeviceArray<int8_t> dx_i8(static_cast<std::size_t>(m) * k_hidden);

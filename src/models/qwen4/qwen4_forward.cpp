@@ -572,19 +572,10 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
 
     auto lo = c.alloc<__nv_bfloat16>(tokens, hc_lowrank);
     bool lo_q8 = false;
-    const bool can_fuse_up_q8 =
-        !c.is_measuring() && tokens >= 1 && tokens <= k_max_decode_m && hc_count == 4 &&
-        (hidden & 31) == 0 && hc.up.format == weights::DenseFormat::q8_0 &&
-        hc.up.row_map == nullptr && hc.up.data != nullptr && hc.up.scales != nullptr &&
-        hc.up.cols == 256 && hc.up.rows == hc_count * hidden &&
-        (reinterpret_cast<std::uintptr_t>(hc.up.data) & 15u) == 0u &&
-        (reinterpret_cast<std::uintptr_t>(hc.up.scales) & 3u) == 0u;
-    const bool want_lo_q8 =
-        !c.is_measuring() && !can_fuse_up_q8 && kernels::dense::can_prepare_q8_1(hc.up, tokens);
+    const bool want_lo_q8 = !c.is_measuring() && kernels::dense::can_prepare_q8_1(hc.up, tokens);
     const kernels::dense::Q8Scratch q8 =
-        (want_lo_q8 || q8_xn || (emit_x_q8 && !c.is_measuring()))
-            ? kernels::dense::q8_1_scratch()
-            : kernels::dense::Q8Scratch{};
+        (want_lo_q8 || (emit_x_q8 && !c.is_measuring())) ? kernels::dense::q8_1_scratch()
+                                                         : kernels::dense::Q8Scratch{};
     const bool evict_first =
         (cfg_.profile.precision.paths.l2_hints == gpu::L2HintMode::evict_first) &&
         cfg_.facts.has_l2_evict_first;
@@ -593,30 +584,14 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
     uint32_t* const hc_done = st ? st->hc_split_done : nullptr;
     bool fused_down = false;
     if (!c.is_measuring() && !want_lo_q8 && tokens <= k_max_decode_m) {
-        const int32_t* const xn_qs = q8_xn ? q8.qs : nullptr;
-        const float* const xn_ds = q8_xn ? q8.ds : nullptr;
         if (hc.has_merged_down_inject()) {
-            if (hc.down_inject.format == weights::DenseFormat::int8) {
-                fused_down = kernels_q4::hc_down_inject_silu_int8(
-                    hc.down_inject, xn.data, lo.data, inject_out, tokens, hc_lowrank, hc_count,
-                    true, evict_first, hc_partial, hc_done, c.stream);
-            } else if (hc.down_inject.format == weights::DenseFormat::q8_0 &&
-                       hc.down_inject.scales != nullptr) {
-                fused_down = kernels_q4::hc_down_inject_silu_q8_split(
-                    hc.down_inject, xn.data, lo.data, inject_out, tokens, hc_lowrank, hc_count,
-                    true, evict_first, hc_partial, hc_done, c.stream, xn_qs, xn_ds);
-            }
+            fused_down = kernels_q4::hc_down_inject_silu_int8(
+                hc.down_inject, xn.data, lo.data, inject_out, tokens, hc_lowrank, hc_count, true,
+                evict_first, hc_partial, hc_done, c.stream);
         } else if (inject_out == nullptr) {
-            if (hc.down.format == weights::DenseFormat::int8) {
-                fused_down = kernels_q4::hc_down_inject_silu_int8(
-                    hc.down, xn.data, lo.data, nullptr, tokens, hc_lowrank, hc_count, false,
-                    evict_first, hc_partial, hc_done, c.stream);
-            } else if (hc.down.format == weights::DenseFormat::q8_0 &&
-                       hc.down.scales != nullptr) {
-                fused_down = kernels_q4::hc_down_inject_silu_q8_split(
-                    hc.down, xn.data, lo.data, nullptr, tokens, hc_lowrank, hc_count, false,
-                    evict_first, hc_partial, hc_done, c.stream, xn_qs, xn_ds);
-            }
+            fused_down = kernels_q4::hc_down_inject_silu_int8(
+                hc.down, xn.data, lo.data, nullptr, tokens, hc_lowrank, hc_count, false,
+                evict_first, hc_partial, hc_done, c.stream);
         }
     }
     if (!fused_down) {
@@ -652,17 +627,9 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
     if (!c.is_measuring() && tokens <= k_max_decode_m) {
         const bool want_q8 = emit_x_q8 && ((hidden & 255) == 0) && (q8.qs != nullptr) &&
                              (q8.ds != nullptr);
-        if (hc.up.format == weights::DenseFormat::int8) {
-            fused_up = kernels_q4::hc_up_pre_mix_int8(
-                hc.up, lo.data, xn.data, mixed.data, tokens, hidden, hc_count, evict_first,
-                c.stream, taps, num_taps, tap_slot, want_q8 ? q8.qs : nullptr,
-                want_q8 ? q8.ds : nullptr);
-        } else if (hc.up.format == weights::DenseFormat::q8_0 && hc.up.scales != nullptr) {
-            fused_up = kernels_q4::hc_up_pre_mix_q8_split(
-                hc.up, lo.data, xn.data, mixed.data, tokens, hidden, hc_count, evict_first,
-                c.stream, taps, num_taps, tap_slot, want_q8 ? q8.qs : nullptr,
-                want_q8 ? q8.ds : nullptr);
-        }
+        fused_up = kernels_q4::hc_up_pre_mix_int8(
+            hc.up, lo.data, xn.data, mixed.data, tokens, hidden, hc_count, evict_first, c.stream,
+            taps, num_taps, tap_slot, want_q8 ? q8.qs : nullptr, want_q8 ? q8.ds : nullptr);
         if (fused_up) x_q8_ready = want_q8;
     }
     if (!fused_up) {
@@ -1374,8 +1341,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const StageState& st, const L
                 static_cast<std::size_t>(tokens) * shape.top_k *
                 static_cast<std::size_t>(shape.inter / 32) * 48u;
             const bool fuse_q8_act =
-                tokens >= 1 && tokens <= kernels::moe::k_max_decode_m && q8_x_for_moe &&
-                x_q8.qs != nullptr && x_q8.ds != nullptr &&
+                tokens == 1 && q8_x_for_moe && x_q8.qs != nullptr && x_q8.ds != nullptr &&
                 kernels::moe::supports_q8_fused_up_down(lw.moe.experts, shape) &&
                 st.moe_scratch != nullptr &&
                 (reinterpret_cast<std::uintptr_t>(st.moe_scratch) & 15u) == 0u &&

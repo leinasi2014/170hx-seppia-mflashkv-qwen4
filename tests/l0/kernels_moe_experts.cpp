@@ -1196,11 +1196,49 @@ bool test_qwen4_fused_q8_up_down(const GpuContext& ctx, Rng& rng, const ExpertMa
     DeviceArray<float> dout_preq(static_cast<std::size_t>(m) * sh.hidden);
     DeviceArray<float> dout_bf16(static_cast<std::size_t>(m) * sh.hidden);
 
-    moe::up(dx.get(), m, didx.get(), ex, dact_sentinel.get(), ctx.facts, ctx.paths,
-            ctx.stream.get(), sh, x_q8_qs, x_q8_ds, ws_fused.scratch);
-    moe::down(dact_sentinel.get(), m, didx.get(), dwts.get(), ex, nullptr, nullptr,
-              dout_fused.get(), nullptr, ws_fused, ctx.facts, ctx.paths, ctx.stream.get(), sh,
-              true);
+    if (m == 1) {
+        moe::up(dx.get(), m, didx.get(), ex, dact_sentinel.get(), ctx.facts, ctx.paths,
+                ctx.stream.get(), sh, x_q8_qs, x_q8_ds, ws_fused.scratch);
+        moe::down(dact_sentinel.get(), m, didx.get(), dwts.get(), ex, nullptr, nullptr,
+                  dout_fused.get(), nullptr, ws_fused, ctx.facts, ctx.paths, ctx.stream.get(), sh,
+                  true);
+
+        moe::up(dx.get(), m, didx.get(), ex, dact_preq.get(), ctx.facts, ctx.paths,
+                ctx.stream.get(), sh, x_q8_qs, x_q8_ds, nullptr);
+        moe::down(dact_preq.get(), m, didx.get(), dwts.get(), ex, nullptr, nullptr,
+                  dout_preq.get(), nullptr, ws_unfused, ctx.facts, ctx.paths, ctx.stream.get(), sh,
+                  false);
+
+        moe::up(dx.get(), m, didx.get(), ex, dact_bf16.get(), ctx.facts, ctx.paths,
+                ctx.stream.get(), sh);
+        moe::down(dact_bf16.get(), m, didx.get(), dwts.get(), ex, nullptr, nullptr,
+                  dout_bf16.get(), nullptr, ws_unfused, ctx.facts, ctx.paths, ctx.stream.get(), sh,
+                  false);
+        ctx.sync();
+
+        const auto got_fused = dout_fused.download();
+        const auto got_preq = dout_preq.download();
+        const auto got_bf16 = dout_bf16.download();
+        std::vector<double> ref_preq(got_preq.begin(), got_preq.end());
+        std::vector<double> ref_bf16(got_bf16.begin(), got_bf16.end());
+
+        double max_abs_preq = 0.0;
+        bool all_finite = true;
+        for (std::size_t i = 0; i < got_fused.size(); ++i) {
+            if (!std::isfinite(got_fused[i])) all_finite = false;
+            max_abs_preq =
+                std::max(max_abs_preq, std::fabs(static_cast<double>(got_fused[i]) - ref_preq[i]));
+        }
+        const double l2_preq = calc_rel_l2(got_fused, ref_preq);
+        const double l2_bf16 = calc_rel_l2(got_fused, ref_bf16);
+        const bool ok = all_finite && std::isfinite(l2_preq) && std::isfinite(l2_bf16) &&
+                        l2_preq < 1e-4 && max_abs_preq < 1e-3 && l2_bf16 < 0.01;
+        std::printf(
+            "%s qwen4 fused Q8 up->down (%s i=%d M=%d): vs_preq_l2=%.6f max_abs=%.6f vs_bf16_l2=%.5f\n",
+            ok ? "PASS" : "FAIL", layout == weights::GateUpLayout::split ? "split" : "interleaved",
+            sh.inter, m, l2_preq, max_abs_preq, l2_bf16);
+        return ok;
+    }
 
     moe::up(dx.get(), m, didx.get(), ex, dact_preq.get(), ctx.facts, ctx.paths, ctx.stream.get(),
             sh, x_q8_qs, x_q8_ds, nullptr);
@@ -1213,26 +1251,20 @@ bool test_qwen4_fused_q8_up_down(const GpuContext& ctx, Rng& rng, const ExpertMa
               nullptr, ws_unfused, ctx.facts, ctx.paths, ctx.stream.get(), sh, false);
     ctx.sync();
 
-    const auto got_fused = dout_fused.download();
     const auto got_preq = dout_preq.download();
     const auto got_bf16 = dout_bf16.download();
-    std::vector<double> ref_preq(got_preq.begin(), got_preq.end());
     std::vector<double> ref_bf16(got_bf16.begin(), got_bf16.end());
 
-    double max_abs_preq = 0.0;
     bool all_finite = true;
-    for (std::size_t i = 0; i < got_fused.size(); ++i) {
-        if (!std::isfinite(got_fused[i])) all_finite = false;
-        max_abs_preq = std::max(max_abs_preq, std::fabs(static_cast<double>(got_fused[i]) - ref_preq[i]));
+    for (float v : got_preq) {
+        if (!std::isfinite(v)) all_finite = false;
     }
-    const double l2_preq = calc_rel_l2(got_fused, ref_preq);
-    const double l2_bf16 = calc_rel_l2(got_fused, ref_bf16);
-    const bool ok = all_finite && std::isfinite(l2_preq) && std::isfinite(l2_bf16) &&
-                    l2_preq < 1e-4 && max_abs_preq < 1e-3 && l2_bf16 < 0.01;
-    std::printf(
-        "%s qwen4 fused Q8 up->down (%s i=%d M=%d): vs_preq_l2=%.6f max_abs=%.6f vs_bf16_l2=%.5f\n",
-        ok ? "PASS" : "FAIL", layout == weights::GateUpLayout::split ? "split" : "interleaved",
-        sh.inter, m, l2_preq, max_abs_preq, l2_bf16);
+    const double l2_bf16 = calc_rel_l2(got_preq, ref_bf16);
+    const bool ok = all_finite && std::isfinite(l2_bf16) && l2_bf16 < 0.01;
+    std::printf("%s qwen4 preq Q8 up->down (%s i=%d M=%d): vs_bf16_l2=%.5f\n",
+                ok ? "PASS" : "FAIL",
+                layout == weights::GateUpLayout::split ? "split" : "interleaved", sh.inter, m,
+                l2_bf16);
     return ok;
 }
 
