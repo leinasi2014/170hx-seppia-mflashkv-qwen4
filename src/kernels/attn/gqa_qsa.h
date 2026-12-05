@@ -183,9 +183,21 @@ struct GqaDecode {
     GqaShape shape{};
     int32_t* out_q8_qs = nullptr;
     float* out_q8_ds = nullptr;
+    void* sparse_union_scratch = nullptr;
+    std::size_t sparse_union_scratch_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<GqaDecode>);
 static_assert(!std::is_polymorphic_v<GqaDecode>);
+
+constexpr std::size_t gqa_sparse_union_scratch_bytes(int max_m, int max_top_blocks) noexcept {
+    if (max_m <= 1 || max_top_blocks <= 0) return 0;
+    const std::size_t cap =
+        static_cast<std::size_t>(max_m) * static_cast<std::size_t>(max_top_blocks) +
+        static_cast<std::size_t>(max_m);
+    const std::size_t blocks_bytes = (cap * sizeof(int32_t) + 255u) & ~std::size_t{255};
+    const std::size_t masks_bytes = (cap * sizeof(uint8_t) + 255u) & ~std::size_t{255};
+    return blocks_bytes + masks_bytes + std::size_t{256};
+}
 
 std::size_t gqa_decode_scratch_bytes(int max_m, const GqaShape& shape = {}) noexcept;
 void gqa_decode(const GqaDecode& args, Stream stream);
@@ -219,7 +231,7 @@ struct GqaPrefill {
 static_assert(std::is_trivially_copyable_v<GqaPrefill>);
 static_assert(!std::is_polymorphic_v<GqaPrefill>);
 
-inline constexpr int k_gqa_prefill_unpack_max_kv = 16384;
+inline constexpr int k_gqa_prefill_unpack_max_kv = 262144;
 
 std::size_t gqa_prefill_scratch_bytes(kv::Format format, int kv_len,
                                       const GqaShape& shape = {}) noexcept;

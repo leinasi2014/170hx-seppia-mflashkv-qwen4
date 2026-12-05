@@ -573,7 +573,7 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
                             static_cast<int>((args.pos0 + args.m) / args.compress_ratio));
 
     if (grid_blocks > 0) {
-        if (args.m >= k_score_tc_bm) {
+        if (args.m >= 2) {
             const dim3 grid(
                 static_cast<unsigned>((grid_blocks + k_score_tc_bn - 1) / k_score_tc_bn),
                 static_cast<unsigned>((args.m + k_score_tc_bm - 1) / k_score_tc_bm));

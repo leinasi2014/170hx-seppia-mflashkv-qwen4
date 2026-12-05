@@ -95,7 +95,8 @@ Int8Pin pick_ampere_int8_pin(const Gemm& g, int cc) noexcept {
     if (g.m >= 128 && g.n >= 128 && (g.sms <= 0 || tile_grid_count(g.m, g.n, 128, 64) > half_sms)) {
         return {CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_64x6, true};
     }
-    if (cc == 86 && g.m >= 128 && (g.sms <= 0 || tile_grid_count(g.m, g.n, 64, 64) >= half_sms)) {
+    if ((cc == 80 || cc == 86) && g.m >= 128 &&
+        (g.sms <= 0 || tile_grid_count(g.m, g.n, 64, 64) >= half_sms)) {
         return {CUBLASLT_MATMUL_TILE_64x64, CUBLASLT_MATMUL_STAGES_128x5, true};
     }
     return {};

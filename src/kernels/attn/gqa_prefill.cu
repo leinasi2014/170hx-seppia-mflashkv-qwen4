@@ -588,7 +588,7 @@ gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
                     const int b_rem = slot - b_ord * compress_ratio;
                     const int blk =
                         selected_blocks[static_cast<std::size_t>(qi) * top_blocks + b_ord];
-                    tok = blk >= 0 ? (blk * compress_ratio + b_rem) : -1;
+                    tok = (blk >= 0 && blk < n_pool_blocks) ? (blk * compress_ratio + b_rem) : -1;
                 } else {
                     tok = tail_start + (slot - sel_tokens);
                 }
@@ -806,7 +806,8 @@ void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_r
 constexpr int k_unpack_nw = 4;
 constexpr int k_unpack_nt = k_unpack_nw * 32;
 constexpr std::size_t k_unpack_default_cap_bytes = std::size_t{32} << 20;
-constexpr std::size_t k_unpack_min_headroom_bytes = std::size_t{64} << 20;
+constexpr std::size_t k_unpack_max_grow_bytes = std::size_t{512} << 20;
+constexpr std::size_t k_unpack_min_headroom_bytes = std::size_t{256} << 20;
 
 template <class Tag>
 __global__ void __launch_bounds__(k_unpack_nt, 4)
@@ -920,11 +921,17 @@ void* seal_unpack_scratch(std::size_t need_bytes, cudaStream_t stream) {
         return nullptr;
     }
     const std::size_t avail_b = free_b + buf.bytes();
-    std::size_t alloc_b = std::max(need_bytes, k_unpack_default_cap_bytes);
-    if (avail_b < alloc_b + k_unpack_min_headroom_bytes) {
-        if (avail_b < need_bytes + (k_unpack_min_headroom_bytes / 2)) return nullptr;
-        alloc_b = need_bytes;
+    if (avail_b < k_unpack_min_headroom_bytes ||
+        avail_b - k_unpack_min_headroom_bytes < need_bytes) {
+        return nullptr;
     }
+    const std::size_t max_safe_b = avail_b - k_unpack_min_headroom_bytes;
+    std::size_t alloc_b = std::max(need_bytes, k_unpack_default_cap_bytes);
+    if (buf && alloc_b > k_unpack_default_cap_bytes) {
+        const std::size_t grow_cap = std::max(need_bytes, k_unpack_max_grow_bytes);
+        alloc_b = std::min(grow_cap, std::max(alloc_b, buf.bytes() * 2));
+    }
+    if (alloc_b > max_safe_b) alloc_b = need_bytes;
 
     if (buf) {
         cuda::sync_setup(stream);

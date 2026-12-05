@@ -244,6 +244,8 @@ struct StageState {
     float* hc_split_partial = nullptr;
     uint32_t* hc_split_done = nullptr;
     std::size_t hc_split_done_bytes = 0;
+    void* qsa_union_scratch = nullptr;
+    std::size_t qsa_union_scratch_bytes = 0;
 
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;

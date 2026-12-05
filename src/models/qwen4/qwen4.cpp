@@ -239,10 +239,35 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                     cfg_.facts.has_l2_evict_first ? "disabled by profile"
                                                   : "requires sm_80+ & CUDA 12.4/13.4+",
                     false);
-    ps.prefill_gemm_pin.hit(paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo,
-                            "heuristic cuBLASLt", false);
     const LayerWeights& first_lw =
         weights_->stages[0].layers[static_cast<std::size_t>(state_->stages[0].spec.layer_begin)];
+    auto is_ampere_int8_dense = [](const weights::Dense& w) noexcept {
+        switch (w.format) {
+            case weights::DenseFormat::int8:
+            case weights::DenseFormat::q4_0:
+            case weights::DenseFormat::q5_0:
+            case weights::DenseFormat::q8_0:
+            case weights::DenseFormat::iq4_nl:
+            case weights::DenseFormat::mxfp4:
+            case weights::DenseFormat::q4_k:
+            case weights::DenseFormat::q5_k:
+            case weights::DenseFormat::q6_k:
+            case weights::DenseFormat::iq4_xs:
+                return w.data != nullptr;
+            default:
+                return false;
+        }
+    };
+    const weights::Dense& first_hc_down =
+        first_lw.hc_attn.has_merged_down_inject() ? first_lw.hc_attn.down_inject
+                                                  : first_lw.hc_attn.down;
+    const bool ampere_int8_pin =
+        (cfg_.facts.cc() == 80 || cfg_.facts.cc() == 86) && !cfg_.facts.has_fp8 &&
+        (is_ampere_int8_dense(first_hc_down) || is_ampere_int8_dense(first_lw.gdn.out) ||
+         is_ampere_int8_dense(first_lw.qsa.o));
+    ps.prefill_gemm_pin.hit(paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo ||
+                                ampere_int8_pin,
+                            "heuristic cuBLASLt", false);
     const kernels::moe::Shape loc_shape = kernels::moe::Shape::from(local_model_);
     const bool q8_split_mma =
         first_lw.moe.experts.w13_format == weights::ExpertFormat::q8_0 &&
@@ -667,8 +692,10 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
         constexpr std::size_t k_hc_split_partial_bytes =
             std::size_t{17} * 4 * 16 * k_max_decode_m * sizeof(float);
         constexpr std::size_t k_hc_split_done_bytes = std::size_t{32} * sizeof(uint32_t);
+        constexpr std::size_t k_qsa_union_scratch_bytes = std::size_t{32} << 10;
         const std::size_t o_hcp = b.add("hc_sp", k_hc_split_partial_bytes, k_align);
         const std::size_t o_hcd = b.add("hc_sd", k_hc_split_done_bytes, k_align);
+        const std::size_t o_qsa_u = b.add("qsa_union", k_qsa_union_scratch_bytes, k_align);
 
         st.fixed_io_arena.resize(b.finish());
         if (st.front) {
@@ -692,6 +719,8 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
         st.hc_split_partial = reinterpret_cast<float*>(st.fixed_io_arena.at(o_hcp));
         st.hc_split_done = reinterpret_cast<uint32_t*>(st.fixed_io_arena.at(o_hcd));
         st.hc_split_done_bytes = k_hc_split_done_bytes;
+        st.qsa_union_scratch = st.fixed_io_arena.at(o_qsa_u);
+        st.qsa_union_scratch_bytes = k_qsa_union_scratch_bytes;
         if (st.head) {
             state_->dev_hc_mid = st.dev_hc_mid;
             state_->dev_logits = reinterpret_cast<float*>(st.fixed_io_arena.at(o_log));

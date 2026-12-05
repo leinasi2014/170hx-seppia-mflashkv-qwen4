@@ -188,15 +188,15 @@ __device__ __forceinline__ void load_gqa_kv_token_bf16(
             (static_cast<std::size_t>(tok) * kv_heads + g) * k_gqa_d;
         const auto* const kc = static_cast<const char*>(k_cache) + base;
         const auto* const vc = static_cast<const char*>(v_cache) + base;
-        float k0[4], k1[4], v0[4], v1[4];
-        fp8x::unpack_e4m3x4(ld_blk4<true, l2::Evict::first>(kc + 4 * lane, pol), k0);
-        fp8x::unpack_e4m3x4(ld_blk4<true, l2::Evict::first>(kc + 128 + 4 * lane, pol), k1);
-        fp8x::unpack_e4m3x4(ld_blk4<true, l2::Evict::first>(vc + 4 * lane, pol), v0);
-        fp8x::unpack_e4m3x4(ld_blk4<true, l2::Evict::first>(vc + 128 + 4 * lane, pol), v1);
-        store_bf16x4(dst_k + 4 * lane, k0);
-        store_bf16x4(dst_k + 128 + 4 * lane, k1);
-        store_bf16x4(dst_v + 4 * lane, v0);
-        store_bf16x4(dst_v + 128 + 4 * lane, v1);
+        float x[4];
+        fp8x::unpack_e4m3x4(ld_blk4<true, l2::Evict::first>(kc + 4 * lane, pol), x);
+        store_bf16x4(dst_k + 4 * lane, x);
+        fp8x::unpack_e4m3x4(ld_blk4<true, l2::Evict::first>(kc + 128 + 4 * lane, pol), x);
+        store_bf16x4(dst_k + 128 + 4 * lane, x);
+        fp8x::unpack_e4m3x4(ld_blk4<true, l2::Evict::first>(vc + 4 * lane, pol), x);
+        store_bf16x4(dst_v + 4 * lane, x);
+        fp8x::unpack_e4m3x4(ld_blk4<true, l2::Evict::first>(vc + 128 + 4 * lane, pol), x);
+        store_bf16x4(dst_v + 128 + 4 * lane, x);
     } else {
         if (tok < k_seal_sink) {
             const std::size_t base =
@@ -227,19 +227,19 @@ __device__ __forceinline__ void load_gqa_kv_token_bf16(
             const auto* const kc = static_cast<const char*>(k_cache);
             const auto* const vc = static_cast<const char*>(v_cache);
             const auto* const ac = static_cast<const char*>(aux_cache);
-            float k0[4], k1[4], v0[4], v1[4];
+            float x[4];
             decode_seal_half_token<Tag::k_bk, 2>(kc + hb0 * k_kb, ac + hb0 * k_seal_aux_bytes, 0,
-                                                 slot, lut, lane, k0);
+                                                 slot, lut, lane, x);
+            store_bf16x4(dst_k + 4 * lane, x);
             decode_seal_half_token<Tag::k_bk, 2>(kc + hb1 * k_kb, ac + hb1 * k_seal_aux_bytes, 0,
-                                                 slot, lut, lane, k1);
+                                                 slot, lut, lane, x);
+            store_bf16x4(dst_k + 128 + 4 * lane, x);
             decode_seal_half_token<Tag::k_bv, 2>(vc + hb0 * k_vb, ac + hb0 * k_seal_aux_bytes, 1,
-                                                 slot, lut, lane, v0);
+                                                 slot, lut, lane, x);
+            store_bf16x4(dst_v + 4 * lane, x);
             decode_seal_half_token<Tag::k_bv, 2>(vc + hb1 * k_vb, ac + hb1 * k_seal_aux_bytes, 1,
-                                                 slot, lut, lane, v1);
-            store_bf16x4(dst_k + 4 * lane, k0);
-            store_bf16x4(dst_k + 128 + 4 * lane, k1);
-            store_bf16x4(dst_v + 4 * lane, v0);
-            store_bf16x4(dst_v + 128 + 4 * lane, v1);
+                                                 slot, lut, lane, x);
+            store_bf16x4(dst_v + 128 + 4 * lane, x);
         }
     }
 }

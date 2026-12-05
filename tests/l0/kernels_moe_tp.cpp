@@ -383,6 +383,70 @@ bool test_decode(const GpuContext& ctx, Rng& rng, const HalfPair& p, weights::Ga
                     compare(a_full, bf16_download(act_raw)), decode_bars);
         ok &= judge((tag + " down: split vs unsplit q8_0").c_str(),
                     compare(o_full, out_raw.download()), decode_bars);
+
+        if (uf == weights::ExpertFormat::q8_0 && df == weights::ExpertFormat::q8_0 &&
+            moe::supports_q8_fused_up_down(full.desc, k_shape_full) &&
+            moe::supports_q8_fused_up_down(half0.desc, k_shape_half)) {
+            DeviceArray<int8_t> dx_i8(static_cast<std::size_t>(m) * k_hidden);
+            DeviceArray<float> dx_ds(static_cast<std::size_t>(m) * (k_hidden / 32) * 2);
+            moe::quantize_q8(dx.get(), m, k_hidden, dx_i8.get(), dx_ds.get(), ctx.stream.get());
+            const auto* x_q8_qs = reinterpret_cast<const int32_t*>(dx_i8.get());
+            const float* x_q8_ds = dx_ds.get();
+
+            std::vector<uint16_t> nan_f(pairs * k_inter_full, 0x7FC0u);
+            std::vector<uint16_t> nan_h(pairs * k_inter_half, 0x7FC0u);
+            DeviceArray<uint16_t> dnan_f(nan_f), dnan_h(nan_h);
+            DeviceArray<uint16_t> du_f(pairs * k_inter_full), du_h0(pairs * k_inter_half);
+            DeviceArray<float> df_fused(static_cast<std::size_t>(m) * k_hidden),
+                df_unfused(static_cast<std::size_t>(m) * k_hidden),
+                dh0_fused(static_cast<std::size_t>(m) * k_hidden),
+                dh0_unfused(static_cast<std::size_t>(m) * k_hidden),
+                dh1_fused(static_cast<std::size_t>(m) * k_hidden);
+
+            moe::up(dx.get(), m, didx.get(), full.desc, dnan_f.get(), ctx.facts, ctx.paths,
+                    ctx.stream.get(), k_shape_full, x_q8_qs, x_q8_ds, ws_f.scratch);
+            moe::down(dnan_f.get(), m, didx.get(), dwts.get(), full.desc, nullptr, nullptr,
+                      df_fused.get(), nullptr, ws_f, ctx.facts, ctx.paths, ctx.stream.get(),
+                      k_shape_full, true);
+
+            moe::up(dx.get(), m, didx.get(), full.desc, du_f.get(), ctx.facts, ctx.paths,
+                    ctx.stream.get(), k_shape_full, x_q8_qs, x_q8_ds, nullptr);
+            moe::down(du_f.get(), m, didx.get(), dwts.get(), full.desc, nullptr, nullptr,
+                      df_unfused.get(), nullptr, ws_f, ctx.facts, ctx.paths, ctx.stream.get(),
+                      k_shape_full, false);
+
+            moe::up(dx.get(), m, didx.get(), half0.desc, dnan_h.get(), ctx.facts, ctx.paths,
+                    ctx.stream.get(), k_shape_half, x_q8_qs, x_q8_ds, ws_h.scratch);
+            moe::down(dnan_h.get(), m, didx.get(), dwts.get(), half0.desc, nullptr, nullptr,
+                      dh0_fused.get(), nullptr, ws_h, ctx.facts, ctx.paths, ctx.stream.get(),
+                      k_shape_half, true);
+
+            moe::up(dx.get(), m, didx.get(), half0.desc, du_h0.get(), ctx.facts, ctx.paths,
+                    ctx.stream.get(), k_shape_half, x_q8_qs, x_q8_ds, nullptr);
+            moe::down(du_h0.get(), m, didx.get(), dwts.get(), half0.desc, nullptr, nullptr,
+                      dh0_unfused.get(), nullptr, ws_h, ctx.facts, ctx.paths, ctx.stream.get(),
+                      k_shape_half, false);
+
+            moe::up(dx.get(), m, didx.get(), half1.desc, dnan_h.get(), ctx.facts, ctx.paths,
+                    ctx.stream.get(), k_shape_half, x_q8_qs, x_q8_ds, ws_h.scratch);
+            moe::down(dnan_h.get(), m, didx.get(), dwts.get(), half1.desc, nullptr, nullptr,
+                      dh1_fused.get(), nullptr, ws_h, ctx.facts, ctx.paths, ctx.stream.get(),
+                      k_shape_half, true);
+            ctx.sync();
+
+            const auto ff = df_fused.download();
+            const auto fu = df_unfused.download();
+            const auto h0f = dh0_fused.download();
+            const auto h0u = dh0_unfused.download();
+            const auto h1f = dh1_fused.download();
+            std::vector<float> hsum(ff.size());
+            for (std::size_t i = 0; i < hsum.size(); ++i) hsum[i] = h0f[i] + h1f[i];
+            const Bars fused_bars{1e-4, 5e-4};
+            ok &= judge((tag + " fused Q8 i=512 vs unfused").c_str(), compare(ff, fu), fused_bars);
+            ok &= judge((tag + " fused Q8 i=256 vs unfused").c_str(), compare(h0f, h0u), fused_bars);
+            ok &= judge((tag + " fused Q8 sum(halves) vs i=512").c_str(), compare(hsum, ff),
+                        decode_bars);
+        }
     }
 
     std::vector<float> ref_down(o_h0.size());
