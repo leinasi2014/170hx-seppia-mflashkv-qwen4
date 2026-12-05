@@ -32,7 +32,7 @@ struct GqaFmtTag {
 template <bool IsSeal>
 struct GqaSmem {
     static constexpr int k_lut_off = 0;
-    static constexpr int k_lut_bytes = IsSeal ? seal_lut_bytes<1>() : 0;
+    static constexpr int k_lut_bytes = IsSeal ? seal_lut_bytes<2>() : 0;
     static constexpr int k_k_off = k_lut_off + k_lut_bytes;
     static constexpr int k_v_off = k_k_off + k_gqa_tile * k_gqa_d * 4;
     static constexpr int k_scores_off = k_v_off + k_gqa_tile * k_gqa_d * 4;
@@ -138,13 +138,13 @@ __device__ __forceinline__ void load_gqa_kv_token(const void* __restrict__ k_cac
             const auto* const kc = static_cast<const char*>(k_cache);
             const auto* const vc = static_cast<const char*>(v_cache);
             const auto* const ac = static_cast<const char*>(aux_cache);
-            decode_seal_half_token<Tag::k_bk, 1>(kc + hb0 * k_kb, ac + hb0 * k_seal_aux_bytes, 0,
+            decode_seal_half_token<Tag::k_bk, 2>(kc + hb0 * k_kb, ac + hb0 * k_seal_aux_bytes, 0,
                                                  slot, lut, lane, k0);
-            decode_seal_half_token<Tag::k_bk, 1>(kc + hb1 * k_kb, ac + hb1 * k_seal_aux_bytes, 0,
+            decode_seal_half_token<Tag::k_bk, 2>(kc + hb1 * k_kb, ac + hb1 * k_seal_aux_bytes, 0,
                                                  slot, lut, lane, k1);
-            decode_seal_half_token<Tag::k_bv, 1>(vc + hb0 * k_vb, ac + hb0 * k_seal_aux_bytes, 1,
+            decode_seal_half_token<Tag::k_bv, 2>(vc + hb0 * k_vb, ac + hb0 * k_seal_aux_bytes, 1,
                                                  slot, lut, lane, v0);
-            decode_seal_half_token<Tag::k_bv, 1>(vc + hb1 * k_vb, ac + hb1 * k_seal_aux_bytes, 1,
+            decode_seal_half_token<Tag::k_bv, 2>(vc + hb1 * k_vb, ac + hb1 * k_seal_aux_bytes, 1,
                                                  slot, lut, lane, v1);
         }
     }
@@ -153,6 +153,84 @@ __device__ __forceinline__ void load_gqa_kv_token(const void* __restrict__ k_cac
     *reinterpret_cast<float4*>(dst_k + 128 + 4 * lane) = make_float4(k1[0], k1[1], k1[2], k1[3]);
     *reinterpret_cast<float4*>(dst_v + 4 * lane) = make_float4(v0[0], v0[1], v0[2], v0[3]);
     *reinterpret_cast<float4*>(dst_v + 128 + 4 * lane) = make_float4(v1[0], v1[1], v1[2], v1[3]);
+}
+
+template <class Tag>
+__device__ __forceinline__ void load_gqa_kv_token_bf16(
+    const void* __restrict__ k_cache, const void* __restrict__ v_cache,
+    const void* __restrict__ aux_cache, const void* __restrict__ k_sink,
+    const void* __restrict__ v_sink, const void* __restrict__ k_win,
+    const void* __restrict__ v_win, int kv_heads, int g, int tok, int boundary,
+    const uint16_t* __restrict__ lut, int lane, uint16_t* __restrict__ dst_k,
+    uint16_t* __restrict__ dst_v) {
+    if constexpr (Tag::k_kind == GqaKvKind::bf16) {
+        const std::size_t base =
+            (static_cast<std::size_t>(tok) * kv_heads + g) * k_gqa_d;
+        const auto* const kc = static_cast<const uint16_t*>(k_cache) + base;
+        const auto* const vc = static_cast<const uint16_t*>(v_cache) + base;
+        *reinterpret_cast<uint4*>(dst_k + 8 * lane) =
+            __ldg(reinterpret_cast<const uint4*>(kc + 8 * lane));
+        *reinterpret_cast<uint4*>(dst_v + 8 * lane) =
+            __ldg(reinterpret_cast<const uint4*>(vc + 8 * lane));
+    } else if constexpr (Tag::k_kind == GqaKvKind::fp8) {
+        const std::size_t base =
+            (static_cast<std::size_t>(tok) * kv_heads + g) * k_gqa_d;
+        const auto* const kc = static_cast<const uint8_t*>(k_cache) + base;
+        const auto* const vc = static_cast<const uint8_t*>(v_cache) + base;
+        float k0[4], k1[4], v0[4], v1[4];
+        fp8x::unpack_e4m3x4(__ldg(reinterpret_cast<const uint32_t*>(kc + 4 * lane)), k0);
+        fp8x::unpack_e4m3x4(__ldg(reinterpret_cast<const uint32_t*>(kc + 128 + 4 * lane)), k1);
+        fp8x::unpack_e4m3x4(__ldg(reinterpret_cast<const uint32_t*>(vc + 4 * lane)), v0);
+        fp8x::unpack_e4m3x4(__ldg(reinterpret_cast<const uint32_t*>(vc + 128 + 4 * lane)), v1);
+        store_bf16x4(dst_k + 4 * lane, k0);
+        store_bf16x4(dst_k + 128 + 4 * lane, k1);
+        store_bf16x4(dst_v + 4 * lane, v0);
+        store_bf16x4(dst_v + 128 + 4 * lane, v1);
+    } else {
+        if (tok < k_seal_sink) {
+            const std::size_t base =
+                (static_cast<std::size_t>(g) * k_seal_sink + tok) * k_gqa_d;
+            const auto* const ks = static_cast<const uint16_t*>(k_sink) + base;
+            const auto* const vs = static_cast<const uint16_t*>(v_sink) + base;
+            *reinterpret_cast<uint4*>(dst_k + 8 * lane) =
+                __ldg(reinterpret_cast<const uint4*>(ks + 8 * lane));
+            *reinterpret_cast<uint4*>(dst_v + 8 * lane) =
+                __ldg(reinterpret_cast<const uint4*>(vs + 8 * lane));
+        } else if (tok >= boundary) {
+            const int rslot = (tok - k_seal_sink) & (k_seal_ring - 1);
+            const std::size_t base =
+                (static_cast<std::size_t>(g) * k_seal_ring + rslot) * k_gqa_d;
+            const auto* const kw = static_cast<const uint16_t*>(k_win) + base;
+            const auto* const vw = static_cast<const uint16_t*>(v_win) + base;
+            *reinterpret_cast<uint4*>(dst_k + 8 * lane) =
+                __ldg(reinterpret_cast<const uint4*>(kw + 8 * lane));
+            *reinterpret_cast<uint4*>(dst_v + 8 * lane) =
+                __ldg(reinterpret_cast<const uint4*>(vw + 8 * lane));
+        } else {
+            constexpr std::size_t k_kb = static_cast<std::size_t>(Tag::k_bk * 256 + 32);
+            constexpr std::size_t k_vb = static_cast<std::size_t>(Tag::k_bv * 256 + 32);
+            const int bi = tok >> 4;
+            const int slot = tok & 15;
+            const std::size_t hb0 = (static_cast<std::size_t>(bi) * kv_heads + g) * k_gqa_halves;
+            const std::size_t hb1 = hb0 + 1;
+            const auto* const kc = static_cast<const char*>(k_cache);
+            const auto* const vc = static_cast<const char*>(v_cache);
+            const auto* const ac = static_cast<const char*>(aux_cache);
+            float k0[4], k1[4], v0[4], v1[4];
+            decode_seal_half_token<Tag::k_bk, 2>(kc + hb0 * k_kb, ac + hb0 * k_seal_aux_bytes, 0,
+                                                 slot, lut, lane, k0);
+            decode_seal_half_token<Tag::k_bk, 2>(kc + hb1 * k_kb, ac + hb1 * k_seal_aux_bytes, 0,
+                                                 slot, lut, lane, k1);
+            decode_seal_half_token<Tag::k_bv, 2>(vc + hb0 * k_vb, ac + hb0 * k_seal_aux_bytes, 1,
+                                                 slot, lut, lane, v0);
+            decode_seal_half_token<Tag::k_bv, 2>(vc + hb1 * k_vb, ac + hb1 * k_seal_aux_bytes, 1,
+                                                 slot, lut, lane, v1);
+            store_bf16x4(dst_k + 4 * lane, k0);
+            store_bf16x4(dst_k + 128 + 4 * lane, k1);
+            store_bf16x4(dst_v + 4 * lane, v0);
+            store_bf16x4(dst_v + 128 + 4 * lane, v1);
+        }
+    }
 }
 
 __device__ __forceinline__ void gqa_attend_tile(const float (&q0)[4], const float (&q1)[4],
@@ -200,10 +278,47 @@ __device__ __forceinline__ void gqa_attend_tile(const float (&q0)[4], const floa
     }
 }
 
+__device__ __forceinline__ int32_t gqa_f32x4_to_i8x4(float a, float b, float c, float d,
+                                                     float inv_d) {
+    const uint32_t q0 =
+        static_cast<uint32_t>(max(-127, min(127, __float2int_rn(a * inv_d)))) & 0xFFu;
+    const uint32_t q1 =
+        static_cast<uint32_t>(max(-127, min(127, __float2int_rn(b * inv_d)))) & 0xFFu;
+    const uint32_t q2 =
+        static_cast<uint32_t>(max(-127, min(127, __float2int_rn(c * inv_d)))) & 0xFFu;
+    const uint32_t q3 =
+        static_cast<uint32_t>(max(-127, min(127, __float2int_rn(d * inv_d)))) & 0xFFu;
+    return static_cast<int32_t>(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+}
+
+__device__ __forceinline__ void gqa_emit_q8_block4(const float (&v)[4], int lane, int blk_idx,
+                                                   int32_t* __restrict__ q8_qs,
+                                                   float* __restrict__ q8_ds) {
+    float b[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) b[e] = __bfloat162float(__float2bfloat16_rn(v[e]));
+    float amax = fmaxf(fmaxf(fabsf(b[0]), fabsf(b[1])), fmaxf(fabsf(b[2]), fabsf(b[3])));
+    const uint32_t gmask = 0xFFu << (lane & ~7);
+    amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 1));
+    const float d = amax * (1.0f / 127.0f);
+    const float inv_d = amax > 0.0f ? (127.0f * __frcp_rn(amax)) : 0.0f;
+    q8_qs[static_cast<std::size_t>(blk_idx) * 8 + (lane & 7)] =
+        gqa_f32x4_to_i8x4(b[0], b[1], b[2], b[3], inv_d);
+    if ((lane & 7) == 0) {
+        q8_ds[static_cast<std::size_t>(blk_idx) * 2] = d;
+        q8_ds[static_cast<std::size_t>(blk_idx) * 2 + 1] = 0.0f;
+    }
+}
+
 template <bool IsSeal>
 __device__ __forceinline__ void gqa_store_out(float (&o0)[4], float (&o1)[4], float inv_l,
                                               const uint16_t* __restrict__ gate_ptr,
-                                              uint16_t* __restrict__ out_ptr, int lane) {
+                                              uint16_t* __restrict__ out_ptr, int lane,
+                                              int32_t* __restrict__ q8_qs = nullptr,
+                                              float* __restrict__ q8_ds = nullptr,
+                                              int item = 0) {
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
         o0[e] *= inv_l;
@@ -225,6 +340,11 @@ __device__ __forceinline__ void gqa_store_out(float (&o0)[4], float (&o1)[4], fl
     }
     store_bf16x4(out_ptr + 4 * lane, o0);
     store_bf16x4(out_ptr + 128 + 4 * lane, o1);
+    if (q8_qs != nullptr && q8_ds != nullptr) {
+        const int blk_base = item * 8 + (lane >> 3);
+        gqa_emit_q8_block4(o0, lane, blk_base, q8_qs, q8_ds);
+        gqa_emit_q8_block4(o1, lane, blk_base + 4, q8_qs, q8_ds);
+    }
 }
 
 template <class Fn>

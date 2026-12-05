@@ -180,6 +180,8 @@ struct GqaDecode {
     std::size_t scratch_bytes = 0;
     void* out = nullptr;
     GqaShape shape{};
+    int32_t* out_q8_qs = nullptr;
+    float* out_q8_ds = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<GqaDecode>);
 static_assert(!std::is_polymorphic_v<GqaDecode>);

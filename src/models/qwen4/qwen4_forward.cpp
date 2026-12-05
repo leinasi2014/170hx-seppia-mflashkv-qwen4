@@ -131,6 +131,10 @@ bool hc_down_is_dp4a(const HcWeights& hc, int tokens) noexcept {
 }
 
 bool can_prefill_int8_sm86(const weights::Dense& w, int m) noexcept {
+    if (w.format == weights::DenseFormat::int8) {
+        return m >= 256 && w.rows >= 256 && w.cols >= 2048 && (w.cols % 16) == 0 &&
+               w.scales != nullptr && w.row_map == nullptr;
+    }
     return m >= 256 && w.rows >= 512 && w.cols >= 2048 && can_prefill_quant_dense(w, m);
 }
 
@@ -287,22 +291,36 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
                              !prefill_act->is_fp8 && prefill_act->rows == x.rows &&
                              prefill_act->cols == w.cols;
         auto w_i8 = c.alloc<int8_t>(n_pad, w.cols);
-        auto w_scales = c.alloc<float>(n_pad, 1);
+        const bool direct_i8 = (w.format == weights::DenseFormat::int8 && w.row_map == nullptr);
+        const bool direct_q8 = (w.format == weights::DenseFormat::q8_0 && w.scales != nullptr &&
+                                (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
+        nn::Tensor<float> w_scales_buf{};
+        if (!direct_i8) w_scales_buf = c.alloc<float>(n_pad, 1);
         nn::Tensor<int8_t> x_i8_local{};
         nn::Tensor<float> x_scales_local{};
         if (!reuse_x) {
             x_i8_local = c.alloc<int8_t>(m_pad, w.cols);
             x_scales_local = c.alloc<float>(m_pad, 1);
         }
-        {
+        if (direct_i8) {
+            if (!c.is_measuring()) {
+                kernels::dense::unpack_int8_rows(w, w_i8.data, n_pad, c.stream);
+            }
+        } else if (direct_q8) {
+            if (!c.is_measuring()) {
+                kernels::dense::dequant_int8_rows(w, w_i8.data, w_scales_buf.data, n_pad, c.stream);
+            }
+        } else {
             auto dq_sc = c.scope();
             auto w_bf16 = c.alloc<__nv_bfloat16>(w.rows, w.cols);
             if (!c.is_measuring()) {
                 kernels::dense::dequant_rows(w, w_bf16.data, c.stream);
                 kernels::dense::quantize_act_int8(w_bf16.data, 1, w.rows, n_pad, w.cols, w_i8.data,
-                                                  w_scales.data, c.stream);
+                                                  w_scales_buf.data, c.stream);
             }
         }
+        const float* const w_scales_ptr =
+            direct_i8 ? static_cast<const float*>(w.scales) : w_scales_buf.data;
         constexpr std::size_t k_max_i32_tile_bytes = std::size_t{48} << 20;
         const std::size_t row_i32_bytes = static_cast<std::size_t>(n_pad) * sizeof(int32_t);
         int m_tile = m_pad;
@@ -332,10 +350,10 @@ void Qwen4Runtime::run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
             auto* dst_row = out.data + static_cast<std::size_t>(r0) * w.rows;
             if (n_pad == w.rows && (w.rows % 8) == 0) {
                 kernels::dense::scale_i32_to_bf16(y_i32.data, n_pad, dst_row, w.rows, x_s_ptr + r0,
-                                                  w_scales.data, r_rows, w.rows, c.stream);
+                                                  w_scales_ptr, r_rows, w.rows, c.stream);
             } else {
                 kernels_q4::scale_i32_to_bf16_unpad(y_i32.data, n_pad, dst_row, w.rows,
-                                                    x_s_ptr + r0, w_scales.data, r_rows, w.rows,
+                                                    x_s_ptr + r0, w_scales_ptr, r_rows, w.rows,
                                                     c.stream);
             }
         }
@@ -530,7 +548,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
                                                    nn::Tensor<const __nv_bfloat16> pre_normed,
                                                    float* inject_out, bool xn_q8_ready,
                                                    bool emit_x_q8, uint16_t* taps, int num_taps,
-                                                   int tap_slot, bool& x_q8_ready) const {
+                                                   int tap_slot, bool& x_q8_ready,
+                                                   const StageState* st) const {
     const int tokens = hc_state.rows;
     const int hidden = model_.hidden;
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
@@ -557,38 +576,69 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
     const kernels::dense::Q8Scratch q8 =
         (want_lo_q8 || (emit_x_q8 && !c.is_measuring())) ? kernels::dense::q8_1_scratch()
                                                          : kernels::dense::Q8Scratch{};
-    if (hc.has_merged_down_inject()) {
-        auto raw = run_linear_bf16_prepared(c, hc.down_inject, xn, q8_xn);
-        if (!c.is_measuring()) {
-            lo_q8 = kernels_q4::hc_silu_div_and_inject(
-                raw.data, nullptr, lo.data, inject_out, tokens, hc_lowrank, hc_count, true,
-                c.stream, want_lo_q8 ? q8.qs : nullptr, want_lo_q8 ? q8.ds : nullptr);
+    const bool evict_first =
+        (cfg_.profile.precision.paths.l2_hints == gpu::L2HintMode::evict_first) &&
+        cfg_.facts.has_l2_evict_first;
+
+    float* const hc_partial = st ? st->hc_split_partial : nullptr;
+    uint32_t* const hc_done = st ? st->hc_split_done : nullptr;
+    bool fused_down = false;
+    if (!c.is_measuring() && !want_lo_q8 && tokens <= k_max_decode_m) {
+        if (hc.has_merged_down_inject()) {
+            fused_down = kernels_q4::hc_down_inject_silu_int8(
+                hc.down_inject, xn.data, lo.data, inject_out, tokens, hc_lowrank, hc_count, true,
+                evict_first, hc_partial, hc_done, c.stream);
+        } else if (inject_out == nullptr) {
+            fused_down = kernels_q4::hc_down_inject_silu_int8(
+                hc.down, xn.data, lo.data, nullptr, tokens, hc_lowrank, hc_count, false,
+                evict_first, hc_partial, hc_done, c.stream);
         }
-    } else {
-        if (!q8_xn && inject_out != nullptr && hc.inject.data != nullptr) {
-            q8_xn = prepare_shared_x(c, xn, {&hc.down, &hc.inject});
-        }
-        const QuantAct qx_hc =
-            (inject_out != nullptr && hc.inject.data != nullptr)
-                ? prepare_prefill_act(c, xn, {&hc.down, &hc.inject})
-                : QuantAct{};
-        auto raw_lo = run_linear_bf16_prepared(c, hc.down, xn, q8_xn, &qx_hc);
-        nn::Tensor<__nv_bfloat16> raw_inj{};
-        if (inject_out != nullptr && hc.inject.data != nullptr) {
-            raw_inj = run_linear_bf16_prepared(c, hc.inject, xn, q8_xn, &qx_hc);
-        }
-        if (!c.is_measuring()) {
-            lo_q8 = kernels_q4::hc_silu_div_and_inject(
-                raw_lo.data, raw_inj.data, lo.data, inject_out, tokens, hc_lowrank, hc_count, false,
-                c.stream, want_lo_q8 ? q8.qs : nullptr, want_lo_q8 ? q8.ds : nullptr);
+    }
+    if (!fused_down) {
+        if (hc.has_merged_down_inject()) {
+            auto raw = run_linear_bf16_prepared(c, hc.down_inject, xn, q8_xn);
+            if (!c.is_measuring()) {
+                lo_q8 = kernels_q4::hc_silu_div_and_inject(
+                    raw.data, nullptr, lo.data, inject_out, tokens, hc_lowrank, hc_count, true,
+                    c.stream, want_lo_q8 ? q8.qs : nullptr, want_lo_q8 ? q8.ds : nullptr);
+            }
+        } else {
+            if (!q8_xn && inject_out != nullptr && hc.inject.data != nullptr) {
+                q8_xn = prepare_shared_x(c, xn, {&hc.down, &hc.inject});
+            }
+            const QuantAct qx_hc =
+                (inject_out != nullptr && hc.inject.data != nullptr)
+                    ? prepare_prefill_act(c, xn, {&hc.down, &hc.inject})
+                    : QuantAct{};
+            auto raw_lo = run_linear_bf16_prepared(c, hc.down, xn, q8_xn, &qx_hc);
+            nn::Tensor<__nv_bfloat16> raw_inj{};
+            if (inject_out != nullptr && hc.inject.data != nullptr) {
+                raw_inj = run_linear_bf16_prepared(c, hc.inject, xn, q8_xn, &qx_hc);
+            }
+            if (!c.is_measuring()) {
+                lo_q8 = kernels_q4::hc_silu_div_and_inject(
+                    raw_lo.data, raw_inj.data, lo.data, inject_out, tokens, hc_lowrank, hc_count,
+                    false, c.stream, want_lo_q8 ? q8.qs : nullptr, want_lo_q8 ? q8.ds : nullptr);
+            }
         }
     }
 
-    auto gate = run_linear_bf16_prepared(c, hc.up, lo, lo_q8);
-    if (!c.is_measuring()) {
-        x_q8_ready = kernels_q4::hc_pre_mix(
-            xn.data, gate.data, mixed.data, tokens, hidden, hc_count, c.stream, taps, num_taps,
-            tap_slot, emit_x_q8 ? q8.qs : nullptr, emit_x_q8 ? q8.ds : nullptr);
+    bool fused_up = false;
+    if (!c.is_measuring() && tokens <= k_max_decode_m) {
+        const bool want_q8 = emit_x_q8 && ((hidden & 255) == 0) && (q8.qs != nullptr) &&
+                             (q8.ds != nullptr);
+        fused_up = kernels_q4::hc_up_pre_mix_int8(
+            hc.up, lo.data, xn.data, mixed.data, tokens, hidden, hc_count, evict_first, c.stream,
+            taps, num_taps, tap_slot, want_q8 ? q8.qs : nullptr, want_q8 ? q8.ds : nullptr);
+        if (fused_up) x_q8_ready = want_q8;
+    }
+    if (!fused_up) {
+        auto gate = run_linear_bf16_prepared(c, hc.up, lo, lo_q8);
+        if (!c.is_measuring()) {
+            x_q8_ready = kernels_q4::hc_pre_mix(
+                xn.data, gate.data, mixed.data, tokens, hidden, hc_count, c.stream, taps, num_taps,
+                tap_slot, emit_x_q8 ? q8.qs : nullptr, emit_x_q8 ? q8.ds : nullptr);
+        }
     }
     return mixed;
 }
@@ -739,23 +789,15 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const StageSta
     const __nv_bfloat16* const v_ptr = qkv_conv.data ? (qkv_conv.data + 2 * key_dim) : nullptr;
 
     if (!is_prefill) {
-        if (merged_ba && tokens > 1) {
-            auto g_buf = c.alloc<float>(tokens, shape.v_heads);
-            auto beta_buf = c.alloc<float>(tokens, shape.v_heads);
-            if (!c.is_measuring()) {
-                kernels_q4::gdn_compute_gates_strided(ba.data, 2 * shape.v_heads, lw.gdn.a_log,
-                                                      lw.gdn.dt_bias, tokens, shape.v_heads,
-                                                      g_buf.data, beta_buf.data, c.stream,
-                                                      lw.gdn.a_is_neg_exp);
-                kernels::gdn::recurrent_step(shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim,
-                                             g_buf.data, beta_buf.data, rec_s, rec_s, core_out.data,
-                                             tokens, c.stream, rec_snap, -1);
-            }
-        } else if (!c.is_measuring()) {
+        if (!c.is_measuring()) {
+            const __nv_bfloat16* const a_ptr =
+                (merged_ba && tokens > 1) ? (ba.data + shape.v_heads) : a.data;
+            const __nv_bfloat16* const b_ptr = (merged_ba && tokens > 1) ? ba.data : b.data;
+            const int ba_stride = (merged_ba && tokens > 1) ? (2 * shape.v_heads) : shape.v_heads;
             kernels::gdn::recurrent_step_fused(shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim,
-                                               qkv_dim, a.data, b.data, lw.gdn.a_log,
-                                               lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, rec_s,
-                                               core_out.data, tokens, c.stream, rec_snap, -1);
+                                               qkv_dim, a_ptr, b_ptr, lw.gdn.a_log, lw.gdn.dt_bias,
+                                               lw.gdn.a_is_neg_exp, rec_s, rec_s, core_out.data,
+                                               tokens, c.stream, rec_snap, -1, ba_stride);
         }
     } else {
         auto g_buf = c.alloc<float>(tokens, shape.v_heads);
@@ -1035,6 +1077,10 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const StageSta
     const int gate_hs = 2 * head_dim;
     const int gate_rs = qg_row_stride;
 
+    const bool qsa_o_q8 =
+        !is_prefill && kernels::dense::can_prepare_q8_1(lw.qsa.o, tokens) &&
+        !kernels::dense::q8_1_needs_sum(lw.qsa.o.format);
+
     if (!is_prefill) {
         nn::Tensor<int32_t> sel_blocks{};
         nn::Tensor<int32_t> sel_counts{};
@@ -1092,6 +1138,11 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const StageSta
             dec.scratch_bytes = dec_ws.bytes;
             dec.out = attn_out.data;
             dec.shape = shape;
+            if (qsa_o_q8) {
+                const kernels::dense::Q8Scratch q8 = kernels::dense::q8_1_scratch();
+                dec.out_q8_qs = q8.qs;
+                dec.out_q8_ds = q8.ds;
+            }
             kernels::attn::gqa_decode(dec, c.stream);
         }
     } else {
@@ -1173,7 +1224,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const StageSta
         }
     }
 
-    run_linear_bf16(c, lw.qsa.o, attn_out, out);
+    run_linear_bf16_prepared(c, lw.qsa.o, attn_out, out, qsa_o_q8);
     return out;
 }
 
@@ -1200,14 +1251,15 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const StageState& st, const L
 
     auto shared_out = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_down.rows);
     auto shared_gate = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate_inp.rows);
+    nn::Tensor<__nv_bfloat16> gate_buf{};
+    bool q8_x_for_moe = false;
     {
-        auto sh_sc = c.scope();
         const bool q8_x =
             x_q8_ready ||
             prepare_shared_x(c, x,
                              {&lw.moe.shared_gate, &lw.moe.shared_up,
                               piggyback_gate ? nullptr : &lw.moe.shared_gate_inp});
-        nn::Tensor<__nv_bfloat16> gate_buf{};
+        q8_x_for_moe = q8_x;
         if (q8_x &&
             kernels::dense::supports_gemv_swiglu(lw.moe.shared_gate, lw.moe.shared_up, tokens)) {
             gate_buf = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate.rows);
@@ -1217,21 +1269,33 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const StageState& st, const L
                     cfg_.facts, cfg_.profile.precision.paths, c.stream);
             }
         } else {
+            auto sh_sc = c.scope();
             const QuantAct qx_sh =
                 is_prefill ? prepare_prefill_act(c, x, {&lw.moe.shared_gate, &lw.moe.shared_up})
                            : QuantAct{};
-            gate_buf = run_linear_bf16_prepared(c, lw.moe.shared_gate, x, q8_x, &qx_sh);
+            auto gb = run_linear_bf16_prepared(c, lw.moe.shared_gate, x, q8_x, &qx_sh);
             auto up_sc = c.scope();
             auto up_buf = run_linear_bf16_prepared(c, lw.moe.shared_up, x, q8_x, &qx_sh);
             if (!c.is_measuring()) {
-                kernels_q4::swiglu_split_bf16(gate_buf.data, up_buf.data, gate_buf.data,
-                                              gate_buf.numel(), c.stream);
+                kernels_q4::swiglu_split_bf16(gb.data, up_buf.data, gb.data, gb.numel(), c.stream);
+            }
+            if (!piggyback_gate) {
+                run_linear_bf16_prepared(c, lw.moe.shared_gate_inp, x, shared_gate, q8_x);
+            }
+            run_linear_bf16(c, lw.moe.shared_down, gb, shared_out);
+            gate_buf = {};
+        }
+        if (gate_buf.data != nullptr || (c.is_measuring() && q8_x &&
+                                         kernels::dense::supports_gemv_swiglu(
+                                             lw.moe.shared_gate, lw.moe.shared_up, tokens))) {
+            if (!piggyback_gate) {
+                run_linear_bf16_prepared(c, lw.moe.shared_gate_inp, x, shared_gate, q8_x);
+            }
+            if (is_prefill) {
+                run_linear_bf16(c, lw.moe.shared_down, gate_buf, shared_out);
+                gate_buf = {};
             }
         }
-        if (!piggyback_gate) {
-            run_linear_bf16_prepared(c, lw.moe.shared_gate_inp, x, shared_gate, q8_x);
-        }
-        run_linear_bf16(c, lw.moe.shared_down, gate_buf, shared_out);
     }
 
     if (!is_prefill) {
@@ -1262,16 +1326,34 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const StageState& st, const L
             }
             kernels::dense::router(rcall, cfg_.facts, cfg_.profile.precision.paths, c.stream);
 
+            const kernels::dense::Q8Scratch x_q8 =
+                q8_x_for_moe ? kernels::dense::q8_1_scratch() : kernels::dense::Q8Scratch{};
+            const std::size_t q8_act_bytes =
+                static_cast<std::size_t>(tokens) * shape.top_k *
+                static_cast<std::size_t>(shape.inter / 32) * 48u;
+            const bool fuse_q8_act = tokens == 1 && q8_x_for_moe && x_q8.qs != nullptr &&
+                                     x_q8.ds != nullptr &&
+                                     kernels::moe::supports_q8_fused_up_down(lw.moe.experts, shape) &&
+                                     st.moe_scratch != nullptr &&
+                                     st.moe_scratch_bytes >= q8_act_bytes;
+
             const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
             auto* act_u16 = reinterpret_cast<uint16_t*>(act.data);
             kernels::moe::up(x_u16, tokens, idx.data, lw.moe.experts, act_u16, cfg_.facts,
-                             cfg_.profile.precision.paths, c.stream, shape);
+                             cfg_.profile.precision.paths, c.stream, shape,
+                             q8_x_for_moe ? x_q8.qs : nullptr, q8_x_for_moe ? x_q8.ds : nullptr,
+                             fuse_q8_act ? st.moe_scratch : nullptr);
 
             kernels::moe::Workspace mws{st.moe_scratch, st.moe_scratch_bytes, st.moe_counters,
                                         st.moe_counter_bytes};
             kernels::moe::down(act_u16, tokens, idx.data, wts.data, lw.moe.experts, nullptr,
                                nullptr, moe_f32.data, nullptr, mws, cfg_.facts,
-                               cfg_.profile.precision.paths, c.stream, shape);
+                               cfg_.profile.precision.paths, c.stream, shape, fuse_q8_act);
+        }
+        if (gate_buf.rows > 0) {
+            run_linear_bf16(c, lw.moe.shared_down, gate_buf, shared_out);
+        }
+        if (!c.is_measuring()) {
             const bool emit_q8 = want_next_hc_q8 && next_norm_w != nullptr &&
                                  hc_norm_out.data != nullptr;
             const kernels::dense::Q8Scratch q8 =
@@ -1403,7 +1485,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, const StageState& st, int layer_idx,
                             hc_norm_valid ? nn::Tensor<const __nv_bfloat16>(hc_norm)
                                           : nn::Tensor<const __nv_bfloat16>{},
                             inj.data, hc_q8_valid, want_attn_q8, attn_taps, num_taps_, prev_slot,
-                            x_q8_ready);
+                            x_q8_ready, &st);
         auto attn_out =
             lw.full_attn
                 ? run_qsa_layer(c, st, lw, full_attn_index(layer_idx, full_iv), x, x_q8_ready, pos0,
@@ -1434,7 +1516,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, const StageState& st, int layer_idx,
             !is_prefill && any_dp4a_weight(tokens, {&lw.moe.shared_gate, &lw.moe.shared_up});
         bool x_q8_ready = false;
         auto x = run_hc_mix(c, lw.hc_mlp, hc_state, hc_norm, inj.data, hc_q8_valid, want_mlp_q8,
-                            nullptr, 0, -1, x_q8_ready);
+                            nullptr, 0, -1, x_q8_ready, &st);
         bool next_q8 = false;
         run_moe_and_combine(c, st, lw, x, x_q8_ready, hc_state, inj.data, next_norm_w,
                             next_norm_w ? hc_norm : nn::Tensor<__nv_bfloat16>{}, want_next_hc_q8,
@@ -1514,7 +1596,7 @@ void Qwen4Runtime::emit_decode_segment(nn::Ctx& c, const StageState& st, const D
                               hc_norm_valid ? nn::Tensor<const __nv_bfloat16>(hc_norm)
                                             : nn::Tensor<const __nv_bfloat16>{},
                               nullptr, hc_q8_valid, false, head_taps, num_taps_, last_slot,
-                              dummy_q8);
+                              dummy_q8, &st);
     make_lm_head().forward(c, final_h, {state_->dev_logits, m, model_.vocab_size});
 }
 
@@ -1933,8 +2015,8 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                 const int last_slot = tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)];
                 if (record_taps && last_slot >= 0) {
                     bool dummy_q8 = false;
-                    (void)run_hc_mix(c0, weights_->hc_head, hc_state0, {}, nullptr, false, false,
-                                     taps0.data, num_taps_, last_slot, dummy_q8);
+                    (void)run_hc_mix(c0, weights_->hc_head, hc_state0, {}, nullptr, false,
+                                     false, taps0.data, num_taps_, last_slot, dummy_q8, &st0);
                 }
 
                 if (done + n == total) {
@@ -1942,8 +2024,8 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                     kernels_q4::select_row_bf16(hc_state0.data, n - 1, hc_dim, last_hc.data,
                                                 c0.stream);
                     bool dummy_q8 = false;
-                    auto final_h = run_hc_mix(c0, weights_->hc_head, last_hc, {}, nullptr, false,
-                                              false, nullptr, 0, -1, dummy_q8);
+                    auto final_h = run_hc_mix(c0, weights_->hc_head, last_hc, {}, nullptr,
+                                              false, false, nullptr, 0, -1, dummy_q8, &st0);
                     make_lm_head().forward(c0, final_h, {state_->dev_logits, 1, model_.vocab_size});
                 }
 
@@ -2038,8 +2120,8 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                     const int last_slot = tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)];
                     if (record_taps && last_slot >= 0) {
                         bool dummy_q8 = false;
-                        (void)run_hc_mix(c, weights_->hc_head, hc_state, {}, nullptr, false, false,
-                                         taps.data, num_taps_, last_slot, dummy_q8);
+                        (void)run_hc_mix(c, weights_->hc_head, hc_state, {}, nullptr, false,
+                                         false, taps.data, num_taps_, last_slot, dummy_q8, &st);
                     }
 
                     if (done + n == total) {
@@ -2047,8 +2129,8 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                         kernels_q4::select_row_bf16(hc_state.data, n - 1, hc_dim, last_hc.data,
                                                     c.stream);
                         bool dummy_q8 = false;
-                        auto final_h = run_hc_mix(c, weights_->hc_head, last_hc, {}, nullptr, false,
-                                                  false, nullptr, 0, -1, dummy_q8);
+                        auto final_h = run_hc_mix(c, weights_->hc_head, last_hc, {}, nullptr,
+                                                  false, false, nullptr, 0, -1, dummy_q8, &st);
                         make_lm_head().forward(c, final_h,
                                                {state_->dev_logits, 1, model_.vocab_size});
                     }

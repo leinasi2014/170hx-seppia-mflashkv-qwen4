@@ -21,6 +21,17 @@ bool hc_silu_div_and_inject(const __nv_bfloat16* src, const __nv_bfloat16* raw_i
                             int hc_count, bool merged_inject, cudaStream_t stream,
                             int32_t* q8_qs = nullptr, float* q8_ds = nullptr);
 
+bool hc_down_inject_silu_int8(const weights::Dense& w, const __nv_bfloat16* xn,
+                              __nv_bfloat16* lo_out, float* inject_out, int tokens, int lo_dim,
+                              int hc_count, bool merged_inject, bool evict_first,
+                              float* split_partial, uint32_t* split_done, cudaStream_t stream);
+
+bool hc_up_pre_mix_int8(const weights::Dense& w_up, const __nv_bfloat16* lo,
+                        const __nv_bfloat16* xn, __nv_bfloat16* mixed, int tokens, int hidden,
+                        int hc_count, bool evict_first, cudaStream_t stream,
+                        uint16_t* taps = nullptr, int num_taps = 0, int tap_slot = -1,
+                        int32_t* q8_qs = nullptr, float* q8_ds = nullptr);
+
 bool hc_pre_mix(const __nv_bfloat16* xn, const __nv_bfloat16* gate, __nv_bfloat16* mixed,
                 int tokens, int hidden, int hc_count, cudaStream_t stream,
                 uint16_t* taps = nullptr, int num_taps = 0, int tap_slot = -1,

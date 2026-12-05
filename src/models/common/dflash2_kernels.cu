@@ -592,6 +592,12 @@ q6k_topk_mma_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restric
     }
 }
 
+__device__ __forceinline__ float fast_tanh_f32(float x) {
+    const float ax = fabsf(x);
+    const float e = expf(-2.0f * ax);
+    return copysignf((1.0f - e) / (1.0f + e), x);
+}
+
 __global__ void __launch_bounds__(256)
 grouped_conv_add_norm_kernel(const __nv_bfloat16* __restrict__ x,
                              const __nv_bfloat16* __restrict__ delta,
@@ -610,6 +616,90 @@ grouped_conv_add_norm_kernel(const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* d_row =
         delta + static_cast<std::size_t>(row) * static_cast<std::size_t>(delta_row_stride) +
         delta_side_offset;
+
+    __shared__ float sm_red[8];
+
+    if (hidden <= 2048 && (hidden & 7) == 0 && (group_size & 7) == 0 &&
+        ((reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(base) |
+          reinterpret_cast<std::uintptr_t>(norm_w) | reinterpret_cast<std::uintptr_t>(residual) |
+          reinterpret_cast<std::uintptr_t>(h_out)) &
+         15u) == 0u) {
+        const int col0 = tid * 8;
+        float rf[8];
+        float ss = 0.0f;
+        if (col0 < hidden) {
+            const int g = col0 / group_size;
+            const auto unpack8 = [](uint4 u, float (&f)[8]) {
+                const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+                const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.z));
+                const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.w));
+                f[0] = f0.x; f[1] = f0.y; f[2] = f1.x; f[3] = f1.y;
+                f[4] = f2.x; f[5] = f2.y; f[6] = f3.x; f[7] = f3.y;
+            };
+            float bv[8], xv[8], acc[8];
+            unpack8(*reinterpret_cast<const uint4*>(base + col0), bv);
+            unpack8(*reinterpret_cast<const uint4*>(x + row_off + col0), xv);
+            const float d0 = __bfloat162float(d_row[g]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] = (bv[i] + d0) * xv[i];
+            for (int tap = 1; tap < taps; ++tap) {
+                if (pos_in_block >= tap) {
+                    const std::size_t prev_off =
+                        static_cast<std::size_t>(row - tap) * static_cast<std::size_t>(hidden);
+                    unpack8(*reinterpret_cast<const uint4*>(
+                                base + static_cast<std::size_t>(tap) * static_cast<std::size_t>(hidden) +
+                                col0),
+                            bv);
+                    unpack8(*reinterpret_cast<const uint4*>(x + prev_off + col0), xv);
+                    const float dt = __bfloat162float(d_row[tap * num_groups + g]);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) acc[i] = fmaf(bv[i] + dt, xv[i], acc[i]);
+                }
+            }
+            float cur[8];
+            unpack8(*reinterpret_cast<const uint4*>(residual + row_off + col0), cur);
+            __nv_bfloat162 out_p[4];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float fin = __bfloat162float(__float2bfloat16_rn(acc[i]));
+                const __nv_bfloat16 upd = __float2bfloat16_rn(cur[i] + fin);
+                rf[i] = __bfloat162float(upd);
+                ss = fmaf(rf[i], rf[i], ss);
+            }
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                out_p[p] = __floats2bfloat162_rn(rf[2 * p], rf[2 * p + 1]);
+            }
+            *reinterpret_cast<uint4*>(residual + row_off + col0) =
+                *reinterpret_cast<const uint4*>(out_p);
+        }
+        ss = warp_sum(ss);
+        if (lane == 0) sm_red[warp] = ss;
+        __syncthreads();
+        if (warp == 0) {
+            float tot = (lane < 8) ? sm_red[lane] : 0.0f;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, off);
+            if (lane == 0) sm_red[0] = rsqrtf(tot / static_cast<float>(hidden) + rms_norm_eps);
+        }
+        __syncthreads();
+        const float inv = sm_red[0];
+        if (col0 < hidden) {
+            const uint4 nwu = *reinterpret_cast<const uint4*>(norm_w + col0);
+            const float2 nw0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nwu.x));
+            const float2 nw1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nwu.y));
+            const float2 nw2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nwu.z));
+            const float2 nw3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nwu.w));
+            __nv_bfloat162 hp[4];
+            hp[0] = __floats2bfloat162_rn(rf[0] * inv * nw0.x, rf[1] * inv * nw0.y);
+            hp[1] = __floats2bfloat162_rn(rf[2] * inv * nw1.x, rf[3] * inv * nw1.y);
+            hp[2] = __floats2bfloat162_rn(rf[4] * inv * nw2.x, rf[5] * inv * nw2.y);
+            hp[3] = __floats2bfloat162_rn(rf[6] * inv * nw3.x, rf[7] * inv * nw3.y);
+            *reinterpret_cast<uint4*>(h_out + row_off + col0) = *reinterpret_cast<const uint4*>(hp);
+        }
+        return;
+    }
 
     float ss = 0.0f;
     for (int col = tid; col < hidden; col += 256) {
@@ -635,7 +725,6 @@ grouped_conv_add_norm_kernel(const __nv_bfloat16* __restrict__ x,
         ss = fmaf(rf, rf, ss);
     }
 
-    __shared__ float sm_red[8];
     ss = warp_sum(ss);
     if (lane == 0) sm_red[warp] = ss;
     __syncthreads();
@@ -1416,14 +1505,97 @@ void launch_block_attention_mma(const __nv_bfloat16* q, const __nv_bfloat16* k_b
             ws.ws_o, ws.ws_ml, num_splits, block_size, q_heads, kv_heads, out);
 }
 
-__device__ void merge_smem_tile(bool pass, float v, int32_t id, int tid, int top_k, float* sm_vals,
-                                int32_t* sm_ids, float* sm_cvals, int32_t* sm_cids, int* sm_count,
-                                float* sm_kth_val, int32_t* sm_kth_id) {
-    if (!__syncthreads_or(pass)) return;
-    if (pass) {
-        const int slot = atomicAdd(sm_count, 1);
-        sm_cvals[slot] = v;
-        sm_cids[slot] = id;
+template <int U>
+__device__ __forceinline__ void warp_extract_topk(float (&vals)[U], int32_t (&ids)[U], int top_k,
+                                                  int lane, float* dst_vals, int32_t* dst_ids) {
+    for (int r = 0; r < top_k; ++r) {
+        float my_v = vals[0];
+        int32_t my_i = ids[0];
+        int best_u = 0;
+#pragma unroll
+        for (int u = 1; u < U; ++u) {
+            if (seppia::kernels::common::topk_better(vals[u], ids[u], my_v, my_i)) {
+                my_v = vals[u];
+                my_i = ids[u];
+                best_u = u;
+            }
+        }
+        float bv = my_v;
+        int32_t bi = my_i;
+        seppia::kernels::common::warp_argmax_id(bv, bi);
+        if (lane == 0) {
+            dst_vals[r] = bv;
+            dst_ids[r] = bi;
+        }
+        const uint32_t match =
+            __ballot_sync(0xFFFFFFFFu, bi != 0x7FFFFFFF && my_i == bi && my_v == bv);
+        if (match != 0u && (__ffs(match) - 1) == lane) {
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                if (u == best_u) {
+                    vals[u] = -INFINITY;
+                    ids[u] = 0x7FFFFFFF;
+                }
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void block_seed_topk_1024(float (&vals)[4], int32_t (&ids)[4], int tid,
+                                                     int top_k, float* sm_vals, int32_t* sm_ids,
+                                                     float* sm_wvals, int32_t* sm_wids,
+                                                     float* sm_kth_val, int32_t* sm_kth_id) {
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    warp_extract_topk<4>(vals, ids, top_k, lane, sm_wvals + warp * top_k, sm_wids + warp * top_k);
+    __syncthreads();
+    if (warp == 0) {
+        const int n_cand = 8 * top_k;
+        if (n_cand <= 128) {
+            float cv[4];
+            int32_t ci[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int p = u * 32 + lane;
+                cv[u] = (p < n_cand) ? sm_wvals[p] : -INFINITY;
+                ci[u] = (p < n_cand) ? sm_wids[p] : 0x7FFFFFFF;
+            }
+            warp_extract_topk<4>(cv, ci, top_k, lane, sm_vals, sm_ids);
+        } else {
+            float cv[8];
+            int32_t ci[8];
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const int p = u * 32 + lane;
+                cv[u] = (p < n_cand) ? sm_wvals[p] : -INFINITY;
+                ci[u] = (p < n_cand) ? sm_wids[p] : 0x7FFFFFFF;
+            }
+            warp_extract_topk<8>(cv, ci, top_k, lane, sm_vals, sm_ids);
+        }
+        if (lane == 0) {
+            *sm_kth_val = sm_vals[top_k - 1];
+            *sm_kth_id = sm_ids[top_k - 1];
+        }
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ void merge_smem_tile4(const float (&vals)[4], const int32_t (&ids)[4],
+                                                 const bool (&pass)[4], int local_cnt, int tid,
+                                                 int top_k, float* sm_vals, int32_t* sm_ids,
+                                                 float* sm_cvals, int32_t* sm_cids, int* sm_count,
+                                                 float* sm_kth_val, int32_t* sm_kth_id) {
+    if (!__syncthreads_or(local_cnt > 0)) return;
+    if (local_cnt > 0) {
+        int slot = atomicAdd(sm_count, local_cnt);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            if (pass[u]) {
+                sm_cvals[slot] = vals[u];
+                sm_cids[slot] = ids[u];
+                ++slot;
+            }
+        }
     }
     __syncthreads();
     if (tid == 0) {
@@ -1452,32 +1624,47 @@ topk_stage1_kernel(const float* __restrict__ logits, int valid_vocab, int row_st
 
     __shared__ float sm_vals[k_max_top_k];
     __shared__ int32_t sm_ids[k_max_top_k];
-    __shared__ float sm_cvals[256];
-    __shared__ int32_t sm_cids[256];
+    __shared__ float sm_cvals[1024];
+    __shared__ int32_t sm_cids[1024];
     __shared__ int sm_count;
     __shared__ float sm_kth_val;
     __shared__ int32_t sm_kth_id;
 
-    if (tid < top_k) {
-        sm_vals[tid] = -INFINITY;
-        sm_ids[tid] = 0x7FFFFFFF;
-    }
-    if (tid == 0) {
-        sm_count = 0;
-        sm_kth_val = -INFINITY;
-        sm_kth_id = 0x7FFFFFFF;
-    }
-    __syncthreads();
+    if (tid == 0) sm_count = 0;
 
     const float* row_ptr = logits + static_cast<std::size_t>(row) * static_cast<std::size_t>(row_stride);
-    for (int base = begin; base < end; base += 256) {
-        const int idx = base + tid;
-        const bool in_bounds = idx < end;
-        const float v = in_bounds ? row_ptr[idx] : -INFINITY;
-        const bool pass =
-            in_bounds && seppia::kernels::common::topk_better(v, idx, sm_kth_val, sm_kth_id);
-        merge_smem_tile(pass, v, idx, tid, top_k, sm_vals, sm_ids, sm_cvals, sm_cids, &sm_count,
-                        &sm_kth_val, &sm_kth_id);
+    float svals[4];
+    int32_t sids[4];
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int idx = begin + u * 256 + tid;
+        const bool in_bounds = (idx < end);
+        svals[u] = in_bounds ? __ldg(row_ptr + idx) : -INFINITY;
+        sids[u] = in_bounds ? idx : 0x7FFFFFFF;
+    }
+    block_seed_topk_1024(svals, sids, tid, top_k, sm_vals, sm_ids, sm_cvals, sm_cids, &sm_kth_val,
+                         &sm_kth_id);
+
+    for (int base = begin + 1024; base < end; base += 1024) {
+        const float kth_v = sm_kth_val;
+        const int32_t kth_i = sm_kth_id;
+        float vals[4];
+        int32_t ids[4];
+        bool pass[4];
+        int local_cnt = 0;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int idx = base + u * 256 + tid;
+            const bool in_bounds = idx < end;
+            const float v = in_bounds ? __ldg(row_ptr + idx) : -INFINITY;
+            const bool p = in_bounds && seppia::kernels::common::topk_better(v, idx, kth_v, kth_i);
+            vals[u] = v;
+            ids[u] = idx;
+            pass[u] = p;
+            local_cnt += p ? 1 : 0;
+        }
+        merge_smem_tile4(vals, ids, pass, local_cnt, tid, top_k, sm_vals, sm_ids, sm_cvals,
+                         sm_cids, &sm_count, &sm_kth_val, &sm_kth_id);
     }
 
     if (tid < top_k) {
@@ -1500,38 +1687,59 @@ topk_stage2_kernel(const float* __restrict__ stage_vals, const int32_t* __restri
 
     __shared__ float sm_vals[k_max_top_k];
     __shared__ int32_t sm_ids[k_max_top_k];
-    __shared__ float sm_cvals[256];
-    __shared__ int32_t sm_cids[256];
+    __shared__ float sm_cvals[1024];
+    __shared__ int32_t sm_cids[1024];
     __shared__ int sm_count;
     __shared__ float sm_kth_val;
     __shared__ int32_t sm_kth_id;
 
-    if (tid < top_k) {
-        sm_vals[tid] = -INFINITY;
-        sm_ids[tid] = 0x7FFFFFFF;
-    }
-    if (tid == 0) {
-        sm_count = 0;
-        sm_kth_val = -INFINITY;
-        sm_kth_id = 0x7FFFFFFF;
-    }
-    __syncthreads();
+    if (tid == 0) sm_count = 0;
 
     const std::size_t row_off = static_cast<std::size_t>(row) * static_cast<std::size_t>(total);
-    for (int base = 0; base < total; base += 256) {
-        const int i = base + tid;
-        const bool in_bounds = i < total;
-        const float v = in_bounds ? stage_vals[row_off + static_cast<std::size_t>(i)] : -INFINITY;
-        const int32_t id = in_bounds ? stage_ids[row_off + static_cast<std::size_t>(i)] : 0x7FFFFFFF;
-        const bool pass = in_bounds && (id != 0x7FFFFFFF) &&
-                          seppia::kernels::common::topk_better(v, id, sm_kth_val, sm_kth_id);
-        merge_smem_tile(pass, v, id, tid, top_k, sm_vals, sm_ids, sm_cvals, sm_cids, &sm_count,
-                        &sm_kth_val, &sm_kth_id);
+    float svals[4];
+    int32_t sids[4];
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int i = u * 256 + tid;
+        const bool in_bounds = (i < total);
+        const int32_t id = in_bounds ? __ldg(stage_ids + row_off + static_cast<std::size_t>(i))
+                                     : 0x7FFFFFFF;
+        const bool valid = in_bounds && (id != 0x7FFFFFFF);
+        svals[u] = valid ? __ldg(stage_vals + row_off + static_cast<std::size_t>(i)) : -INFINITY;
+        sids[u] = valid ? id : 0x7FFFFFFF;
+    }
+    block_seed_topk_1024(svals, sids, tid, top_k, sm_vals, sm_ids, sm_cvals, sm_cids, &sm_kth_val,
+                         &sm_kth_id);
+
+    for (int base = 1024; base < total; base += 1024) {
+        const float kth_v = sm_kth_val;
+        const int32_t kth_i = sm_kth_id;
+        float vals[4];
+        int32_t ids[4];
+        bool pass[4];
+        int local_cnt = 0;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int i = base + u * 256 + tid;
+            const bool in_bounds = i < total;
+            const int32_t id = in_bounds ? __ldg(stage_ids + row_off + static_cast<std::size_t>(i))
+                                         : 0x7FFFFFFF;
+            const bool valid = in_bounds && (id != 0x7FFFFFFF);
+            const float v =
+                valid ? __ldg(stage_vals + row_off + static_cast<std::size_t>(i)) : -INFINITY;
+            const bool p = valid && seppia::kernels::common::topk_better(v, id, kth_v, kth_i);
+            vals[u] = v;
+            ids[u] = id;
+            pass[u] = p;
+            local_cnt += p ? 1 : 0;
+        }
+        merge_smem_tile4(vals, ids, pass, local_cnt, tid, top_k, sm_vals, sm_ids, sm_cvals,
+                         sm_cids, &sm_count, &sm_kth_val, &sm_kth_id);
     }
 
     if (tid < top_k) {
         float v = sm_vals[tid] * output_multiplier;
-        if (pre_softcap > 0.0f) v = pre_softcap * tanhf(v / pre_softcap);
+        if (pre_softcap > 0.0f) v = pre_softcap * fast_tanh_f32(v / pre_softcap);
         const std::size_t out_idx =
             static_cast<std::size_t>(row) * static_cast<std::size_t>(top_k) +
             static_cast<std::size_t>(tid);

@@ -275,6 +275,101 @@ dequant_tile_fp8_rows_kernel(weights::Dense w, uint8_t* __restrict__ out,
     }
 }
 
+__device__ __forceinline__ int i8x4_max_abs(uint32_t w) {
+    const int a0 = abs(static_cast<int>(static_cast<int8_t>(w & 0xFFu)));
+    const int a1 = abs(static_cast<int>(static_cast<int8_t>((w >> 8) & 0xFFu)));
+    const int a2 = abs(static_cast<int>(static_cast<int8_t>((w >> 16) & 0xFFu)));
+    const int a3 = abs(static_cast<int>(static_cast<int8_t>((w >> 24) & 0xFFu)));
+    return max(max(a0, a1), max(a2, a3));
+}
+
+__device__ __forceinline__ uint32_t rescale_i8x4(uint32_t w, float ratio) {
+    auto q = [&](int8_t v) -> uint32_t {
+        const int r = max(-127, min(127, __float2int_rn(static_cast<float>(v) * ratio)));
+        return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(r)));
+    };
+    const uint32_t b0 = q(static_cast<int8_t>(w & 0xFFu));
+    const uint32_t b1 = q(static_cast<int8_t>((w >> 8) & 0xFFu));
+    const uint32_t b2 = q(static_cast<int8_t>((w >> 16) & 0xFFu));
+    const uint32_t b3 = q(static_cast<int8_t>((w >> 24) & 0xFFu));
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+template <int kCachedChunks>
+__global__ void __launch_bounds__(256)
+dequant_q8_0_split_int8_kernel(const uint4* __restrict__ w_qs, const uint16_t* __restrict__ w_ds,
+                               const int32_t* __restrict__ row_map, int rows, int pad_rows,
+                               int cols, uint4* __restrict__ out_i8,
+                               float* __restrict__ out_scales) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) >> 5;
+    if (row >= pad_rows) return;
+
+    const int cols16 = cols >> 4;
+    const int nblocks = cols >> 5;
+    uint4* dst = out_i8 + static_cast<std::size_t>(row) * static_cast<std::size_t>(cols16);
+    if (row >= rows) {
+        if (lane == 0) out_scales[row] = 0.0f;
+        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        for (int i = lane; i < cols16; i += 32) dst[i] = z;
+        return;
+    }
+
+    const int phys_row = row_map ? __ldg(row_map + row) : row;
+    const uint4* src_q = w_qs + static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(cols16);
+    const uint16_t* src_d =
+        w_ds + static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(nblocks);
+    const uint64_t pol = l2::policy<l2::Evict::first>();
+
+    if constexpr (kCachedChunks > 0) {
+        uint4 qv[kCachedChunks];
+        float dv[kCachedChunks];
+        float amax = 0.0f;
+#pragma unroll
+        for (int c = 0; c < kCachedChunks; ++c) {
+            const int idx16 = c * 32 + lane;
+            const uint4 v = l2::ld_stream<l2::Evict::first>(src_q + idx16, pol);
+            const float d = quant_f16_to_f32(__ldg(src_d + (idx16 >> 1)));
+            qv[c] = v;
+            dv[c] = d;
+            const int m = max(max(i8x4_max_abs(v.x), i8x4_max_abs(v.y)),
+                              max(i8x4_max_abs(v.z), i8x4_max_abs(v.w)));
+            amax = fmaxf(amax, fabsf(d) * static_cast<float>(m));
+        }
+        amax = warp_reduce_max(amax);
+        const float scale = amax * (1.0f / 127.0f);
+        const float inv_s = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        if (lane == 0) out_scales[row] = scale;
+#pragma unroll
+        for (int c = 0; c < kCachedChunks; ++c) {
+            const float ratio = dv[c] * inv_s;
+            dst[c * 32 + lane] = make_uint4(rescale_i8x4(qv[c].x, ratio),
+                                            rescale_i8x4(qv[c].y, ratio),
+                                            rescale_i8x4(qv[c].z, ratio),
+                                            rescale_i8x4(qv[c].w, ratio));
+        }
+    } else {
+        float amax = 0.0f;
+        for (int idx16 = lane; idx16 < cols16; idx16 += 32) {
+            const uint4 v = __ldg(src_q + idx16);
+            const float d = quant_f16_to_f32(__ldg(src_d + (idx16 >> 1)));
+            const int m = max(max(i8x4_max_abs(v.x), i8x4_max_abs(v.y)),
+                              max(i8x4_max_abs(v.z), i8x4_max_abs(v.w)));
+            amax = fmaxf(amax, fabsf(d) * static_cast<float>(m));
+        }
+        amax = warp_reduce_max(amax);
+        const float scale = amax * (1.0f / 127.0f);
+        const float inv_s = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        if (lane == 0) out_scales[row] = scale;
+        for (int idx16 = lane; idx16 < cols16; idx16 += 32) {
+            const uint4 v = __ldg(src_q + idx16);
+            const float ratio = quant_f16_to_f32(__ldg(src_d + (idx16 >> 1))) * inv_s;
+            dst[idx16] = make_uint4(rescale_i8x4(v.x, ratio), rescale_i8x4(v.y, ratio),
+                                    rescale_i8x4(v.z, ratio), rescale_i8x4(v.w, ratio));
+        }
+    }
+}
+
 }  // namespace
 
 void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream) {
@@ -407,6 +502,33 @@ void dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales,
         }
         dequant_tile_fp8_rows_kernel<k_fmt><<<grid, 256, 0, stream>>>(w, dst, out_scales);
     });
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dequant_int8_rows(const weights::Dense& w, int8_t* out_i8, float* out_scales, int pad_rows,
+                       Stream stream) {
+    const char* err = "dense::dequant_int8_rows: invalid arguments";
+    SEPPIA_CHECK(w.format == weights::DenseFormat::q8_0 && w.scales != nullptr && w.rows >= 0 &&
+                     pad_rows >= w.rows && w.cols > 0 && (w.cols % 32) == 0 &&
+                     (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u &&
+                     (reinterpret_cast<std::uintptr_t>(out_i8) & 15u) == 0u,
+                 err);
+    if (pad_rows == 0) return;
+    SEPPIA_CHECK(w.data != nullptr && out_i8 != nullptr && out_scales != nullptr, err);
+    const unsigned grid = static_cast<unsigned>((pad_rows + 7) / 8);
+    const auto* qs = static_cast<const uint4*>(w.data);
+    const auto* ds = static_cast<const uint16_t*>(w.scales);
+    auto* dst = reinterpret_cast<uint4*>(out_i8);
+    if (w.cols == 2048) {
+        dequant_q8_0_split_int8_kernel<4><<<grid, 256, 0, stream>>>(
+            qs, ds, w.row_map, w.rows, pad_rows, w.cols, dst, out_scales);
+    } else if (w.cols == 4096) {
+        dequant_q8_0_split_int8_kernel<8><<<grid, 256, 0, stream>>>(
+            qs, ds, w.row_map, w.rows, pad_rows, w.cols, dst, out_scales);
+    } else {
+        dequant_q8_0_split_int8_kernel<0><<<grid, 256, 0, stream>>>(
+            qs, ds, w.row_map, w.rows, pad_rows, w.cols, dst, out_scales);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

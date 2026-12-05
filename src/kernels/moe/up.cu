@@ -110,7 +110,8 @@ void launch_up_compact(const uint16_t* x, int m, const int32_t* idx, const weigh
 
 template <int kH, int kI, int kExperts, bool k_softcap>
 void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert& expert,
-             uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
+             uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+             const int32_t* x_q8_qs, const float* x_q8_ds, void* out_q8_act) {
     using D = MoeDims<kH, kI, kExperts>;
     SEPPIA_CHECK(m >= 1 && m <= k_max_m, "moe::up: m must be in 1..8");
     SEPPIA_CHECK(x_bf16 != nullptr && idx != nullptr && expert.w13 != nullptr && out_bf16 != nullptr,
@@ -191,11 +192,31 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
             if (is_q8_0_split_aligned(expert.w13, expert.w13_scale, 4)) {
                 const auto* w_qs = static_cast<const uint8_t*>(expert.w13);
                 const auto* w_ds = static_cast<const uint16_t*>(expert.w13_scale);
+                const bool use_preq = (x_q8_qs != nullptr && x_q8_ds != nullptr);
+                auto* out_q8 = static_cast<Q8Block*>(out_q8_act);
                 dispatch_bool(split, [&](auto split_c) {
                     dispatch_evict(evict_first, [&](auto evict_c) {
                         constexpr bool k_sp = std::decay_t<decltype(split_c)>::value;
                         constexpr l2::Evict k_e = std::decay_t<decltype(evict_c)>::value;
-                        if (m == 1) {
+                        if (use_preq) {
+                            if (m == 1) {
+                                CUDA_CHECK(pdl_launch(
+                                    moe_up_q8_split_m1_preq_kernel<kH, kI, k_sp, k_softcap, k_e>,
+                                    dim3(kI / 32, k_topk), dim3(256), 0, stream, enable_pdl,
+                                    x_q8_qs, x_q8_ds, idx, w_qs, w_ds, out_bf16, out_q8));
+                            } else {
+                                auto* fn =
+                                    moe_up_q8_split_multi_preq_kernel<kH, kI, kExperts, 2, k_sp,
+                                                                      k_softcap, k_e>;
+                                static const cudaError_t attr = cudaFuncSetAttribute(
+                                    fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared);
+                                CUDA_CHECK(attr);
+                                CUDA_CHECK(pdl_launch(fn, dim3(kI / 16, m * k_topk), dim3(256), 0,
+                                                      stream, enable_pdl, x_q8_qs, x_q8_ds, idx,
+                                                      w_qs, w_ds, m, out_bf16));
+                            }
+                        } else if (m == 1) {
                             constexpr int k_pairs = kI == 512 ? 2 : 1;
                             CUDA_CHECK(pdl_launch(
                                 moe_up_q8_split_m1_kernel<kH, kI, 4, k_pairs, k_sp, k_softcap, k_e>,
@@ -337,33 +358,33 @@ __global__ void dequant_chunk32_kernel(const uint8_t* __restrict__ codes,
 
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert& expert,
         uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
-        const Shape& shape) {
+        const Shape& shape, const int32_t* x_q8_qs, const float* x_q8_ds, void* out_q8_act) {
     switch (shape.tile_spec()) {
         case TileSpec::h2304_i1152_e128:
             if (shape.softcap_act) {
                 up_impl<2304, 1152, 128, true>(x_bf16, m, idx, expert, out_bf16, facts, paths,
-                                               stream);
+                                               stream, x_q8_qs, x_q8_ds, out_q8_act);
             } else {
                 up_impl<2304, 1152, 128, false>(x_bf16, m, idx, expert, out_bf16, facts, paths,
-                                                stream);
+                                                stream, x_q8_qs, x_q8_ds, out_q8_act);
             }
             return;
         case TileSpec::h2048_i512_e256:
             if (shape.softcap_act) {
                 up_impl<2048, 512, 256, true>(x_bf16, m, idx, expert, out_bf16, facts, paths,
-                                              stream);
+                                              stream, x_q8_qs, x_q8_ds, out_q8_act);
             } else {
                 up_impl<2048, 512, 256, false>(x_bf16, m, idx, expert, out_bf16, facts, paths,
-                                               stream);
+                                               stream, x_q8_qs, x_q8_ds, out_q8_act);
             }
             return;
         case TileSpec::h2048_i256_e256:
             if (shape.softcap_act) {
                 up_impl<2048, 256, 256, true>(x_bf16, m, idx, expert, out_bf16, facts, paths,
-                                              stream);
+                                              stream, x_q8_qs, x_q8_ds, out_q8_act);
             } else {
                 up_impl<2048, 256, 256, false>(x_bf16, m, idx, expert, out_bf16, facts, paths,
-                                               stream);
+                                               stream, x_q8_qs, x_q8_ds, out_q8_act);
             }
             return;
         case TileSpec::unsupported:

@@ -88,12 +88,21 @@ inline void dispatch_seal_format(kv::Format fmt, Fn&& fn) {
 
 template <int LutMode>
 __device__ __forceinline__ constexpr int seal_lut_bytes() {
+    if constexpr (LutMode == 2) return 32 * 32 * 2 * 2;
     return LutMode == 1 ? (512 * 32 * 2 * 2) : (1024 * 2);
 }
 
 template <int LutMode>
 __device__ __forceinline__ void fill_seal_lut(uint16_t* lut, int tid, int nt) {
-    if constexpr (LutMode == 1) {
+    if constexpr (LutMode == 2) {
+        auto* const lut32 = reinterpret_cast<uint32_t*>(lut);
+        for (int i = tid; i < 32 * 32; i += nt) {
+            const uint32_t p = static_cast<uint32_t>(i >> 5);
+            const uint32_t pair = static_cast<uint32_t>(k_cptc10_tab64_f16_c[2u * p]) |
+                                  (static_cast<uint32_t>(k_cptc10_tab64_f16_c[2u * p + 1u]) << 16);
+            lut32[i] = pair;
+        }
+    } else if constexpr (LutMode == 1) {
         auto* const lut32 = reinterpret_cast<uint32_t*>(lut);
         for (int i = tid; i < 512 * 32; i += nt) {
             const uint32_t p = static_cast<uint32_t>(i >> 5);
@@ -110,7 +119,14 @@ __device__ __forceinline__ void fill_seal_lut(uint16_t* lut, int tid, int nt) {
 
 template <int LutMode>
 __device__ __forceinline__ uint16_t read_seal_lut(const uint16_t* lut, uint32_t w, int lane) {
-    if constexpr (LutMode == 1) {
+    if constexpr (LutMode == 2) {
+        const uint32_t x0 = ((0x39C0u * w) & 0xFFFFu) >> 10;
+        const uint32_t x1 = ((0x4E00u * w) & 0xFFFFu) >> 10;
+        const uint32_t h = x0 + x1;
+        const uint32_t idx = (h < 64u) ? h : (126u - h);
+        const uint16_t mag = lut[((idx >> 1) << 6) | (static_cast<uint32_t>(lane) << 1) | (idx & 1u)];
+        return (h < 64u) ? mag : static_cast<uint16_t>(mag | 0x8000u);
+    } else if constexpr (LutMode == 1) {
         // Bank (addr/4)%32 == lane with pairs packed per 4B bank word -> 0% bank conflicts.
         return lut[((w >> 1) << 6) | (static_cast<uint32_t>(lane) << 1) | (w & 1u)];
     } else {
@@ -523,20 +539,34 @@ __device__ __forceinline__ void seal_viterbi_warp(const float (&z_lane)[4], uint
             float best_c = 1e30f;
             uint32_t best_p = 0u;
 #pragma unroll
-            for (int p2 = 0; p2 < k_nb / 2; ++p2) {
-                const int q = (k * (k_nb / 2)) + p2;
-                const float2 c2 = unpack_f16x2(cb[q]);
-                const float d0 = zd - c2.x;
-                const float d1 = zd - c2.y;
-                const float cand0 = fmaf(d0, d0, cur_c[base + 2 * p2]);
-                const float cand1 = fmaf(d1, d1, cur_c[base + 2 * p2 + 1]);
+            for (int p4 = 0; p4 < k_nb / 4; ++p4) {
+                const float4 cv = *reinterpret_cast<const float4*>(cur_c + base + 4 * p4);
+                const int q0 = (k * (k_nb / 2)) + 2 * p4;
+                const float2 c01 = unpack_f16x2(cb[q0]);
+                const float2 c23 = unpack_f16x2(cb[q0 + 1]);
+                const float d0 = zd - c01.x;
+                const float d1 = zd - c01.y;
+                const float d2 = zd - c23.x;
+                const float d3 = zd - c23.y;
+                const float cand0 = fmaf(d0, d0, cv.x);
+                const float cand1 = fmaf(d1, d1, cv.y);
+                const float cand2 = fmaf(d2, d2, cv.z);
+                const float cand3 = fmaf(d3, d3, cv.w);
                 if (cand0 < best_c) {
                     best_c = cand0;
-                    best_p = static_cast<uint32_t>(2 * p2);
+                    best_p = static_cast<uint32_t>(4 * p4);
                 }
                 if (cand1 < best_c) {
                     best_c = cand1;
-                    best_p = static_cast<uint32_t>(2 * p2 + 1);
+                    best_p = static_cast<uint32_t>(4 * p4 + 1);
+                }
+                if (cand2 < best_c) {
+                    best_c = cand2;
+                    best_p = static_cast<uint32_t>(4 * p4 + 2);
+                }
+                if (cand3 < best_c) {
+                    best_c = cand3;
+                    best_p = static_cast<uint32_t>(4 * p4 + 3);
                 }
             }
             nxt_c[sp] = best_c;
