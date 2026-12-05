@@ -4,10 +4,11 @@
 
 #include <cstdint>
 
-// Requires CUDA 13.4+ ptxas (13.1 left cache_hint operands uninitialized on some fills).
+// Verified clean on CUDA 12.4 and 13.4+ ptxas (13.0-13.3 left cache_hint operands uninitialized).
 #ifndef SEPPIA_L2_HINTS
 #if defined(__CUDACC_VER_MAJOR__) && \
-    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
+    ((__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ == 4) || \
+     __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
 #define SEPPIA_L2_HINTS 1
 #else
 #define SEPPIA_L2_HINTS 0

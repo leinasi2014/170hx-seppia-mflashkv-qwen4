@@ -1,7 +1,9 @@
 #include "models/common/dflash2.h"
 
 #include "core/cuda/check.h"
+#include "core/cuda/memory.h"
 #include "core/host/check.h"
+#include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
 #include "kernels/common/quant_blocks.cuh"
@@ -12,9 +14,13 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
 
 namespace seppia::dflash2::kernels {
@@ -68,76 +74,6 @@ __device__ __forceinline__ void apply_neox_rope_pair(float x0, float x1, int pai
     out0 = __float2bfloat16_rn(fmaf(x0, c, -x1 * s));
     out1 = __float2bfloat16_rn(fmaf(x0, s, x1 * c));
 }
-
-template <int HeadDim>
-struct HeadVecTraits;
-
-template <>
-struct HeadVecTraits<128> {
-    using Vec = float4;
-    static constexpr int k_elems = 4;
-
-    static __device__ __forceinline__ Vec zero() { return make_float4(0.0f, 0.0f, 0.0f, 0.0f); }
-    static __device__ __forceinline__ Vec load(const __nv_bfloat16* ptr) {
-        const uint2 raw = *reinterpret_cast<const uint2*>(ptr);
-        const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
-        const __nv_bfloat162 hi = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);
-        const float2 f0 = __bfloat1622float2(lo);
-        const float2 f1 = __bfloat1622float2(hi);
-        return make_float4(f0.x, f0.y, f1.x, f1.y);
-    }
-    static __device__ __forceinline__ void store(__nv_bfloat16* ptr, Vec v) {
-        const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
-        const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
-        uint2 raw;
-        raw.x = *reinterpret_cast<const uint32_t*>(&lo);
-        raw.y = *reinterpret_cast<const uint32_t*>(&hi);
-        *reinterpret_cast<uint2*>(ptr) = raw;
-    }
-    static __device__ __forceinline__ Vec scale(Vec v, float s) {
-        return make_float4(v.x * s, v.y * s, v.z * s, v.w * s);
-    }
-    static __device__ __forceinline__ float dot(Vec a, Vec b) {
-        return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
-    }
-    static __device__ __forceinline__ Vec blend(Vec acc, float alpha, float p, Vec v) {
-        return make_float4(fmaf(acc.x, alpha, p * v.x), fmaf(acc.y, alpha, p * v.y),
-                           fmaf(acc.z, alpha, p * v.z), fmaf(acc.w, alpha, p * v.w));
-    }
-    static __device__ __forceinline__ Vec add_scaled(Vec tot, Vec a, float ws) {
-        return make_float4(fmaf(a.x, ws, tot.x), fmaf(a.y, ws, tot.y), fmaf(a.z, ws, tot.z),
-                           fmaf(a.w, ws, tot.w));
-    }
-};
-
-template <>
-struct HeadVecTraits<64> {
-    using Vec = float2;
-    static constexpr int k_elems = 2;
-
-    static __device__ __forceinline__ Vec zero() { return make_float2(0.0f, 0.0f); }
-    static __device__ __forceinline__ Vec load(const __nv_bfloat16* ptr) {
-        const uint32_t raw = *reinterpret_cast<const uint32_t*>(ptr);
-        const __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162*>(&raw);
-        return __bfloat1622float2(v);
-    }
-    static __device__ __forceinline__ void store(__nv_bfloat16* ptr, Vec v) {
-        const __nv_bfloat162 p = __floats2bfloat162_rn(v.x, v.y);
-        *reinterpret_cast<uint32_t*>(ptr) = *reinterpret_cast<const uint32_t*>(&p);
-    }
-    static __device__ __forceinline__ Vec scale(Vec v, float s) {
-        return make_float2(v.x * s, v.y * s);
-    }
-    static __device__ __forceinline__ float dot(Vec a, Vec b) {
-        return fmaf(a.x, b.x, a.y * b.y);
-    }
-    static __device__ __forceinline__ Vec blend(Vec acc, float alpha, float p, Vec v) {
-        return make_float2(fmaf(acc.x, alpha, p * v.x), fmaf(acc.y, alpha, p * v.y));
-    }
-    static __device__ __forceinline__ Vec add_scaled(Vec tot, Vec a, float ws) {
-        return make_float2(fmaf(a.x, ws, tot.x), fmaf(a.y, ws, tot.y));
-    }
-};
 
 __global__ void __launch_bounds__(32)
 set_params_kernel(DeviceParams* __restrict__ params, int32_t anchor_token,
@@ -931,109 +867,553 @@ store_ring_kv_kernel(const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* _
     v_ring[dst] = v[src];
 }
 
-template <int HeadDim>
-__global__ void __launch_bounds__(128)
-block_attention_kernel(const __nv_bfloat16* __restrict__ q,
-                       const __nv_bfloat16* __restrict__ k_blk,
-                       const __nv_bfloat16* __restrict__ v_blk,
-                       const __nv_bfloat16* __restrict__ k_ring,
-                       const __nv_bfloat16* __restrict__ v_ring, __nv_bfloat16* __restrict__ out,
-                       int block_size, int q_heads, int kv_heads,
-                       const int64_t* __restrict__ prefix_len_dev, int64_t prefix_len_scalar,
-                       int ring_slots, int sliding_window, bool is_causal) {
-    using Traits = HeadVecTraits<HeadDim>;
-    using Vec = typename Traits::Vec;
-    constexpr int k_warps = 4;
+constexpr int k_attn_tile = 16;
+constexpr int k_attn_max_splits = 64;
+constexpr int k_attn_max_partial_slots = 8192;
 
-    const int qh = static_cast<int>(blockIdx.x);
-    const int qi = static_cast<int>(blockIdx.y);
+struct AttnScratchDev {
+    float* ws_o = nullptr;
+    float* ws_ml = nullptr;
+};
+
+int current_device_sms() {
+    thread_local int cache[16] = {};
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    if (dev >= 0 && dev < 16 && cache[dev] > 0) return cache[dev];
+    int sms = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    if (dev >= 0 && dev < 16) cache[dev] = sms;
+    return sms;
+}
+
+AttnScratchDev attn_scratch_for_current_device() {
+    constexpr std::size_t k_o_bytes =
+        static_cast<std::size_t>(k_attn_max_partial_slots) * 128u * sizeof(float);
+    constexpr std::size_t k_ml_bytes =
+        static_cast<std::size_t>(k_attn_max_partial_slots) * 2u * sizeof(float);
+    static std::mutex mu;
+    static std::array<cuda::DeviceBuffer, 16> bufs;
+    static std::array<std::atomic<std::byte*>, 16> ptrs{};
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    SEPPIA_CHECK(dev >= 0 && dev < static_cast<int>(bufs.size()), "dflash2: invalid CUDA device");
+    const auto d = static_cast<std::size_t>(dev);
+    std::byte* base = ptrs[d].load(std::memory_order_acquire);
+    if (base == nullptr) {
+        std::lock_guard<std::mutex> lock(mu);
+        base = ptrs[d].load(std::memory_order_relaxed);
+        if (base == nullptr) {
+            cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+            const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
+            struct RestoreCaptureMode {
+                cudaStreamCaptureMode mode;
+                bool active;
+                ~RestoreCaptureMode() noexcept {
+                    if (active) (void)cudaThreadExchangeStreamCaptureMode(&mode);
+                }
+            } restore{prev_mode, swapped};
+            bufs[d] = cuda::DeviceBuffer(k_o_bytes + k_ml_bytes);
+            base = static_cast<std::byte*>(bufs[d].data());
+            ptrs[d].store(base, std::memory_order_release);
+        }
+    }
+    return AttnScratchDev{reinterpret_cast<float*>(base),
+                          reinterpret_cast<float*>(base + k_o_bytes)};
+}
+
+template <int HeadDim, int Warps, bool DirectOut>
+__global__ void __launch_bounds__(Warps * 32)
+block_attention_mma_kernel(const __nv_bfloat16* __restrict__ q,
+                           const __nv_bfloat16* __restrict__ k_blk,
+                           const __nv_bfloat16* __restrict__ v_blk,
+                           const __nv_bfloat16* __restrict__ k_ring,
+                           const __nv_bfloat16* __restrict__ v_ring,
+                           __nv_bfloat16* __restrict__ out, float* __restrict__ ws_o,
+                           float* __restrict__ ws_ml, int block_size, int q_heads, int kv_heads,
+                           const int64_t* __restrict__ prefix_len_dev, int64_t prefix_len_scalar,
+                           int ring_slots, int sliding_window, bool is_causal) {
+    static_assert(HeadDim == 64 || HeadDim == 128);
+    static_assert(Warps == 4 || Warps == 8);
+    constexpr int k_threads = Warps * 32;
+    constexpr int k_q_tile = Warps * 8;
+    constexpr int k_chunks8 = HeadDim / 8;
+    constexpr int k_d16 = HeadDim / 16;
+    constexpr int k_kv_u4 = k_attn_tile * k_chunks8;
+    constexpr float k_scale_log2e = (HeadDim == 128) ? (0.08838834764831845f * 1.4426950408889634f)
+                                                     : (0.125f * 1.4426950408889634f);
+
+    union AttnSmem {
+        uint16_t qs[k_q_tile * HeadDim];
+        struct {
+            uint16_t kt[2][k_attn_tile * HeadDim];
+            uint16_t vt[2][k_attn_tile * HeadDim];
+        } kv;
+    };
+    __shared__ __align__(16) AttnSmem sm;
+
+    const int split = static_cast<int>(blockIdx.x);
+    const int num_splits = static_cast<int>(gridDim.x);
+    const int kv_q_idx = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-
     const int gqa = q_heads / kv_heads;
-    const int kvh = qh / gqa;
-    const int q_dim = q_heads * HeadDim;
+    const int queries_per_kv = gqa * block_size;
+    const int q_tiles = (queries_per_kv + k_q_tile - 1) / k_q_tile;
+    const int kvh = kv_q_idx / q_tiles;
+    const int qt = kv_q_idx - kvh * q_tiles;
+    const int q_local_base = qt * k_q_tile;
+    const int total_queries = q_heads * block_size;
     const int kv_dim = kv_heads * HeadDim;
 
     const int64_t prefix_len = prefix_len_dev != nullptr ? *prefix_len_dev : prefix_len_scalar;
-    const int64_t q_pos = prefix_len + static_cast<int64_t>(qi);
-    int64_t k_min = 0;
+    int64_t k_min_base = 0;
     if (sliding_window > 0) {
-        const int64_t w_lo = q_pos - static_cast<int64_t>(sliding_window - 1);
-        if (w_lo > k_min) k_min = w_lo;
+        const int64_t w_lo0 = prefix_len - static_cast<int64_t>(sliding_window - 1);
+        if (w_lo0 > k_min_base) k_min_base = w_lo0;
     }
     const int64_t r_lo = prefix_len - static_cast<int64_t>(ring_slots);
-    if (r_lo > k_min) k_min = r_lo;
-    const int64_t ctx_count = (prefix_len > k_min) ? (prefix_len - k_min) : 0;
-    const int64_t blk_k =
-        is_causal ? static_cast<int64_t>(qi + 1) : static_cast<int64_t>(block_size);
-    const int64_t total_k = ctx_count + blk_k;
+    if (r_lo > k_min_base) k_min_base = r_lo;
+    const int64_t ctx_count = (prefix_len > k_min_base) ? (prefix_len - k_min_base) : 0;
+    const int64_t total_union_k = ctx_count + static_cast<int64_t>(block_size);
 
-    const std::size_t q_off = static_cast<std::size_t>(qi) * static_cast<std::size_t>(q_dim) +
-                              static_cast<std::size_t>(qh) * HeadDim +
-                              static_cast<std::size_t>(lane * Traits::k_elems);
-    const Vec qv = Traits::scale(Traits::load(q + q_off), rsqrtf(static_cast<float>(HeadDim)));
+    const int64_t tiles_total = (total_union_k + k_attn_tile - 1) / k_attn_tile;
+    const int64_t base_t = tiles_total / num_splits;
+    const int64_t rem_t = tiles_total - base_t * num_splits;
+    const int64_t tile_begin =
+        static_cast<int64_t>(split) * base_t + min(static_cast<int64_t>(split), rem_t);
+    const int64_t tile_end = tile_begin + base_t + (split < rem_t ? 1 : 0);
+    const int64_t split_lo = tile_begin * k_attn_tile;
+    const int64_t split_hi = min(tile_end * k_attn_tile, total_union_k);
 
-    float m_i = -INFINITY;
-    float l_i = 0.0f;
-    Vec acc = Traits::zero();
-
-    const std::size_t head_lane_off =
-        static_cast<std::size_t>(kvh) * HeadDim + static_cast<std::size_t>(lane * Traits::k_elems);
-
-    for (int64_t t = warp; t < total_k; t += k_warps) {
-        const __nv_bfloat16* k_ptr = nullptr;
-        const __nv_bfloat16* v_ptr = nullptr;
-        if (t < ctx_count) {
-            const int64_t slot = (k_min + t) % static_cast<int64_t>(ring_slots);
-            const std::size_t row_off =
-                static_cast<std::size_t>(slot) * static_cast<std::size_t>(kv_dim) + head_lane_off;
-            k_ptr = k_ring + row_off;
-            v_ptr = v_ring + row_off;
-        } else {
-            const int64_t bi = t - ctx_count;
-            const std::size_t row_off =
-                static_cast<std::size_t>(bi) * static_cast<std::size_t>(kv_dim) + head_lane_off;
-            k_ptr = k_blk + row_off;
-            v_ptr = v_blk + row_off;
-        }
-        const float score = warp_sum(Traits::dot(qv, Traits::load(k_ptr)));
-        const float m_new = fmaxf(m_i, score);
-        const float alpha = (l_i > 0.0f) ? expf(m_i - m_new) : 0.0f;
-        const float p = expf(score - m_new);
-        l_i = fmaf(l_i, alpha, p);
-        m_i = m_new;
-        acc = Traits::blend(acc, alpha, p, Traits::load(v_ptr));
-    }
-
-    __shared__ float sm_m[k_warps];
-    __shared__ float sm_l[k_warps];
-    __shared__ Vec sm_acc[k_warps * 32];
-
-    if (lane == 0) {
-        sm_m[warp] = m_i;
-        sm_l[warp] = l_i;
-    }
-    sm_acc[warp * 32 + lane] = acc;
-    __syncthreads();
-
-    if (warp == 0) {
-        const float m_all = fmaxf(fmaxf(sm_m[0], sm_m[1]), fmaxf(sm_m[2], sm_m[3]));
-        float l_all = 0.0f;
-        Vec tot = Traits::zero();
-#pragma unroll
-        for (int w = 0; w < k_warps; ++w) {
-            const float lw = sm_l[w];
-            if (lw > 0.0f) {
-                const float ws = expf(sm_m[w] - m_all);
-                l_all = fmaf(lw, ws, l_all);
-                tot = Traits::add_scaled(tot, sm_acc[w * 32 + lane], ws);
+    if (split_lo >= split_hi) {
+        if constexpr (!DirectOut) {
+            if (tid < k_q_tile) {
+                const int q_idx = q_local_base + tid;
+                if (q_idx < queries_per_kv) {
+                    const int q_global = kvh * queries_per_kv + q_idx;
+                    const std::size_t slot_idx =
+                        static_cast<std::size_t>(split) * static_cast<std::size_t>(total_queries) +
+                        static_cast<std::size_t>(q_global);
+                    *reinterpret_cast<float2*>(ws_ml + slot_idx * 2u) = make_float2(-INFINITY, 0.0f);
+                }
             }
         }
-        const float inv = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
-        Traits::store(out + q_off, Traits::scale(tot, inv));
+        return;
     }
+
+    constexpr int k_q_iters = (k_q_tile * k_chunks8) / k_threads;
+    {
+        uint4 qv[k_q_iters];
+#pragma unroll
+        for (int j = 0; j < k_q_iters; ++j) {
+            const int idx = tid + k_threads * j;
+            const int r = idx / k_chunks8;
+            const int piece = idx - r * k_chunks8;
+            const int q_idx = q_local_base + r;
+            if (q_idx < queries_per_kv) {
+                const int qh = kvh * gqa + (q_idx / block_size);
+                const int qi = q_idx - (q_idx / block_size) * block_size;
+                const std::size_t q_off =
+                    (static_cast<std::size_t>(qi) * static_cast<std::size_t>(q_heads) +
+                     static_cast<std::size_t>(qh)) *
+                        HeadDim +
+                    static_cast<std::size_t>(piece) * 8u;
+                qv[j] = *reinterpret_cast<const uint4*>(q + q_off);
+            } else {
+                qv[j] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < k_q_iters; ++j) {
+            const int idx = tid + k_threads * j;
+            const int r = idx / k_chunks8;
+            const int piece = idx - r * k_chunks8;
+            *reinterpret_cast<uint4*>(
+                &sm.qs[seppia::kernels::swizzle_chunk<k_chunks8>(r, piece)]) = qv[j];
+        }
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gl = lane >> 2;
+    const int t = lane & 3;
+    const int lm = lane >> 3;
+    const int lr = lane & 7;
+
+    uint32_t qb[k_d16][2];
+#pragma unroll
+    for (int s = 0; s < k_d16; ++s) {
+        seppia::kernels::ldmatrix_x2(
+            qb[s], &sm.qs[seppia::kernels::swizzle_chunk<k_chunks8>(warp * 8 + lr,
+                                                                    2 * s + (lm & 1))]);
+    }
+    __syncthreads();
+
+    int rel_lo[2];
+    int rel_hi[2];
+    bool q_valid[2];
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+        const int q_idx = q_local_base + warp * 8 + 2 * t + e;
+        q_valid[e] = (q_idx < queries_per_kv);
+        if (q_valid[e]) {
+            const int qi = q_idx - (q_idx / block_size) * block_size;
+            int64_t k_min_q = k_min_base;
+            if (sliding_window > 0) {
+                const int64_t w_lo = prefix_len + static_cast<int64_t>(qi) -
+                                     static_cast<int64_t>(sliding_window - 1);
+                if (w_lo > k_min_q) k_min_q = w_lo;
+            }
+            const int64_t t_lo = min(ctx_count, k_min_q - k_min_base);
+            const int64_t t_hi =
+                ctx_count +
+                (is_causal ? static_cast<int64_t>(qi + 1) : static_cast<int64_t>(block_size));
+            const int64_t qlo = max(t_lo, split_lo);
+            const int64_t qhi = min(t_hi, split_hi);
+            if (qlo < qhi) {
+                rel_lo[e] = static_cast<int>(qlo - split_lo);
+                rel_hi[e] = static_cast<int>(qhi - split_lo);
+            } else {
+                rel_lo[e] = 1;
+                rel_hi[e] = 0;
+            }
+        } else {
+            rel_lo[e] = 1;
+            rel_hi[e] = 0;
+        }
+    }
+
+    float m_run[2] = {-INFINITY, -INFINITY};
+    float l_run[2] = {0.0f, 0.0f};
+    float oacc[k_d16][4];
+#pragma unroll
+    for (int d = 0; d < k_d16; ++d) {
+        oacc[d][0] = 0.0f;
+        oacc[d][1] = 0.0f;
+        oacc[d][2] = 0.0f;
+        oacc[d][3] = 0.0f;
+    }
+
+    auto wrap_slot = [&](int s) {
+        while (s >= ring_slots) s -= ring_slots;
+        return s;
+    };
+
+    auto issue_kv = [&](int stage, int64_t t0, int slot_t0) {
+        if constexpr (k_threads <= k_kv_u4) {
+            constexpr int k_iters = k_kv_u4 / k_threads;
+#pragma unroll
+            for (int j = 0; j < k_iters; ++j) {
+                const int idx = tid + k_threads * j;
+                const int key_local = idx / k_chunks8;
+                const int piece = idx - key_local * k_chunks8;
+                const int64_t key = t0 + key_local;
+                const bool live = key < split_hi;
+                const __nv_bfloat16* k_src = k_blk;
+                const __nv_bfloat16* v_src = v_blk;
+                if (live) {
+                    if (key < ctx_count) {
+                        const int slot = wrap_slot(slot_t0 + key_local);
+                        const std::size_t off =
+                            static_cast<std::size_t>(slot) * static_cast<std::size_t>(kv_dim) +
+                            static_cast<std::size_t>(kvh) * HeadDim +
+                            static_cast<std::size_t>(piece) * 8u;
+                        k_src = k_ring + off;
+                        v_src = v_ring + off;
+                    } else {
+                        const std::size_t bi = static_cast<std::size_t>(key - ctx_count);
+                        const std::size_t off = bi * static_cast<std::size_t>(kv_dim) +
+                                                static_cast<std::size_t>(kvh) * HeadDim +
+                                                static_cast<std::size_t>(piece) * 8u;
+                        k_src = k_blk + off;
+                        v_src = v_blk + off;
+                    }
+                }
+                const int sm_idx = seppia::kernels::swizzle_chunk<k_chunks8>(key_local, piece);
+                seppia::kernels::cp_async16(&sm.kv.kt[stage][sm_idx], k_src, live ? 16 : 0);
+                seppia::kernels::cp_async16(&sm.kv.vt[stage][sm_idx], v_src, live ? 16 : 0);
+            }
+        } else {
+            const bool is_v = tid >= k_kv_u4;
+            const int idx = is_v ? (tid - k_kv_u4) : tid;
+            const int key_local = idx / k_chunks8;
+            const int piece = idx - key_local * k_chunks8;
+            const int64_t key = t0 + key_local;
+            const bool live = key < split_hi;
+            const __nv_bfloat16* src = is_v ? v_blk : k_blk;
+            if (live) {
+                if (key < ctx_count) {
+                    const int slot = wrap_slot(slot_t0 + key_local);
+                    const std::size_t off =
+                        static_cast<std::size_t>(slot) * static_cast<std::size_t>(kv_dim) +
+                        static_cast<std::size_t>(kvh) * HeadDim +
+                        static_cast<std::size_t>(piece) * 8u;
+                    src = (is_v ? v_ring : k_ring) + off;
+                } else {
+                    const std::size_t bi = static_cast<std::size_t>(key - ctx_count);
+                    const std::size_t off = bi * static_cast<std::size_t>(kv_dim) +
+                                            static_cast<std::size_t>(kvh) * HeadDim +
+                                            static_cast<std::size_t>(piece) * 8u;
+                    src = (is_v ? v_blk : k_blk) + off;
+                }
+            }
+            const int sm_idx = seppia::kernels::swizzle_chunk<k_chunks8>(key_local, piece);
+            uint16_t* dst = is_v ? &sm.kv.vt[stage][sm_idx] : &sm.kv.kt[stage][sm_idx];
+            seppia::kernels::cp_async16(dst, src, live ? 16 : 0);
+        }
+        seppia::kernels::cp_async_commit();
+    };
+
+    auto compute_tile = [&](int buf, int tile_rel) {
+        float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int s = 0; s < k_d16; ++s) {
+            uint32_t a[4];
+            seppia::kernels::ldmatrix_x4(
+                a, &sm.kv.kt[buf][seppia::kernels::swizzle_chunk<k_chunks8>(8 * (lm & 1) + lr,
+                                                                            2 * s + (lm >> 1))]);
+            seppia::kernels::mma_m16n8k16_bf16(sc, a, qb[s]);
+        }
+
+        float alpha[2];
+        uint16_t pb16[2][2];
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int k0 = tile_rel + gl;
+            const int k1 = k0 + 8;
+            const bool v0 = (k0 >= rel_lo[e]) && (k0 < rel_hi[e]);
+            const bool v1 = (k1 >= rel_lo[e]) && (k1 < rel_hi[e]);
+            const float x0 = v0 ? (sc[e] * k_scale_log2e) : -INFINITY;
+            const float x1 = v1 ? (sc[2 + e] * k_scale_log2e) : -INFINITY;
+            float mt = fmaxf(x0, x1);
+#pragma unroll
+            for (int sh = 4; sh < 32; sh <<= 1) {
+                mt = fmaxf(mt, __shfl_xor_sync(0xFFFFFFFFu, mt, sh));
+            }
+            const float m_new = fmaxf(m_run[e], mt);
+            alpha[e] = (m_new == m_run[e])
+                           ? 1.0f
+                           : ((m_run[e] == -INFINITY)
+                                  ? 0.0f
+                                  : seppia::kernels::ex2_approx_ftz(m_run[e] - m_new));
+            pb16[e][0] = seppia::kernels::f32_to_bf16_bits(
+                v0 ? seppia::kernels::ex2_approx_ftz(x0 - m_new) : 0.0f);
+            pb16[e][1] = seppia::kernels::f32_to_bf16_bits(
+                v1 ? seppia::kernels::ex2_approx_ftz(x1 - m_new) : 0.0f);
+            float ps = seppia::kernels::bf16_bits_to_f32(pb16[e][0]) +
+                       seppia::kernels::bf16_bits_to_f32(pb16[e][1]);
+#pragma unroll
+            for (int sh = 4; sh < 32; sh <<= 1) {
+                ps += __shfl_xor_sync(0xFFFFFFFFu, ps, sh);
+            }
+            l_run[e] = fmaf(l_run[e], alpha[e], ps);
+            m_run[e] = m_new;
+        }
+
+        const uint32_t p0 =
+            static_cast<uint32_t>(pb16[0][0]) | (static_cast<uint32_t>(pb16[1][0]) << 16);
+        const uint32_t p1 =
+            static_cast<uint32_t>(pb16[0][1]) | (static_cast<uint32_t>(pb16[1][1]) << 16);
+        const uint32_t pf[2] = {seppia::kernels::movmatrix_x1(p0),
+                                seppia::kernels::movmatrix_x1(p1)};
+
+        const bool rescale = __any_sync(0xFFFFFFFFu, alpha[0] != 1.0f || alpha[1] != 1.0f);
+#pragma unroll
+        for (int d = 0; d < k_d16; ++d) {
+            if (rescale) {
+                oacc[d][0] *= alpha[0];
+                oacc[d][1] *= alpha[1];
+                oacc[d][2] *= alpha[0];
+                oacc[d][3] *= alpha[1];
+            }
+            uint32_t a[4];
+            seppia::kernels::ldmatrix_x4_trans(
+                a, &sm.kv.vt[buf][seppia::kernels::swizzle_chunk<k_chunks8>(8 * (lm >> 1) + lr,
+                                                                            2 * d + (lm & 1))]);
+            seppia::kernels::mma_m16n8k16_bf16(oacc[d], a, pf);
+        }
+    };
+
+    int slot_t0 = static_cast<int>((k_min_base + split_lo) % static_cast<int64_t>(ring_slots));
+    issue_kv(0, split_lo, slot_t0);
+    int step = 0;
+    for (int64_t t0 = split_lo; t0 < split_hi; t0 += k_attn_tile, ++step) {
+        const int cur = step & 1;
+        const bool has_next = (t0 + k_attn_tile) < split_hi;
+        if (has_next) {
+            slot_t0 = wrap_slot(slot_t0 + k_attn_tile);
+            issue_kv(cur ^ 1, t0 + k_attn_tile, slot_t0);
+            seppia::kernels::cp_async_wait<1>();
+        } else {
+            seppia::kernels::cp_async_wait<0>();
+        }
+        __syncthreads();
+        compute_tile(cur, static_cast<int>(t0 - split_lo));
+        if (has_next) __syncthreads();
+    }
+
+    auto emit_query = [&](int e, bool valid, float m_val, float l_val) {
+        if (!valid) return;
+        const int q_idx = q_local_base + warp * 8 + 2 * t + e;
+        if constexpr (DirectOut) {
+            const int qh = kvh * gqa + (q_idx / block_size);
+            const int qi = q_idx - (q_idx / block_size) * block_size;
+            const float inv = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+            __nv_bfloat16* dst =
+                out + (static_cast<std::size_t>(qi) * static_cast<std::size_t>(q_heads) +
+                       static_cast<std::size_t>(qh)) *
+                          HeadDim;
+#pragma unroll
+            for (int d = 0; d < k_d16; ++d) {
+                const float v0 = (e == 0) ? oacc[d][0] : oacc[d][1];
+                const float v1 = (e == 0) ? oacc[d][2] : oacc[d][3];
+                dst[16 * d + gl] = __float2bfloat16_rn(v0 * inv);
+                dst[16 * d + gl + 8] = __float2bfloat16_rn(v1 * inv);
+            }
+        } else {
+            const int q_global = kvh * queries_per_kv + q_idx;
+            const std::size_t slot_idx =
+                static_cast<std::size_t>(split) * static_cast<std::size_t>(total_queries) +
+                static_cast<std::size_t>(q_global);
+            if (m_val != -INFINITY) {
+                float* dst_o = ws_o + slot_idx * HeadDim;
+#pragma unroll
+                for (int d = 0; d < k_d16; ++d) {
+                    dst_o[16 * d + gl] = (e == 0) ? oacc[d][0] : oacc[d][1];
+                    dst_o[16 * d + gl + 8] = (e == 0) ? oacc[d][2] : oacc[d][3];
+                }
+            }
+            if (gl == 0) {
+                *reinterpret_cast<float2*>(ws_ml + slot_idx * 2u) = make_float2(m_val, l_val);
+            }
+        }
+    };
+    emit_query(0, q_valid[0], m_run[0], l_run[0]);
+    emit_query(1, q_valid[1], m_run[1], l_run[1]);
+}
+
+template <int HeadDim>
+__global__ void __launch_bounds__(HeadDim)
+block_attention_combine_kernel(const float* __restrict__ ws_o, const float* __restrict__ ws_ml,
+                               int num_splits, int block_size, int q_heads, int kv_heads,
+                               __nv_bfloat16* __restrict__ out) {
+    __shared__ float sh_m[2];
+    __shared__ float sh_l[2];
+    __shared__ float sh_f[k_attn_max_splits];
+
+    const int q_global = static_cast<int>(blockIdx.x);
+    const int d = static_cast<int>(threadIdx.x);
+    const int warp = d >> 5;
+    const int lane = d & 31;
+    const int total_queries = q_heads * block_size;
+
+    float mc = -INFINITY;
+    float lc = 0.0f;
+    if (d < num_splits) {
+        const std::size_t idx =
+            static_cast<std::size_t>(d) * static_cast<std::size_t>(total_queries) +
+            static_cast<std::size_t>(q_global);
+        const float2 ml = *reinterpret_cast<const float2*>(ws_ml + idx * 2u);
+        mc = ml.x;
+        lc = ml.y;
+    }
+    if (warp < 2) {
+        const float wm = warp_max(mc);
+        if (lane == 0) sh_m[warp] = wm;
+    }
+    __syncthreads();
+    const float m_all = fmaxf(sh_m[0], sh_m[1]);
+    if (warp < 2) {
+        const float fc = (d < num_splits && mc != -INFINITY && lc > 0.0f)
+                             ? seppia::kernels::ex2_approx_ftz(mc - m_all)
+                             : 0.0f;
+        if (d < k_attn_max_splits) sh_f[d] = fc;
+        const float wl = warp_sum(lc * fc);
+        if (lane == 0) sh_l[warp] = wl;
+    }
+    __syncthreads();
+    const float l_all = sh_l[0] + sh_l[1];
+
+    float o = 0.0f;
+    for (int c = 0; c < num_splits; ++c) {
+        const float w = sh_f[c];
+        if (w != 0.0f) {
+            const std::size_t idx =
+                static_cast<std::size_t>(c) * static_cast<std::size_t>(total_queries) +
+                static_cast<std::size_t>(q_global);
+            o = fmaf(ws_o[idx * HeadDim + d], w, o);
+        }
+    }
+    const int gqa = q_heads / kv_heads;
+    const int queries_per_kv = gqa * block_size;
+    const int kvh = q_global / queries_per_kv;
+    const int q_in_kv = q_global - kvh * queries_per_kv;
+    const int qh = kvh * gqa + (q_in_kv / block_size);
+    const int qi = q_in_kv - (q_in_kv / block_size) * block_size;
+    const std::size_t out_off =
+        (static_cast<std::size_t>(qi) * static_cast<std::size_t>(q_heads) +
+         static_cast<std::size_t>(qh)) *
+            HeadDim +
+        static_cast<std::size_t>(d);
+    out[out_off] = __float2bfloat16_rn(l_all > 0.0f ? (o / l_all) : 0.0f);
+}
+
+template <int HeadDim>
+void launch_block_attention_mma(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
+                                const __nv_bfloat16* v_blk, const __nv_bfloat16* k_ring,
+                                const __nv_bfloat16* v_ring, __nv_bfloat16* out, int block_size,
+                                int q_heads, int kv_heads, const int64_t* prefix_len_dev,
+                                int64_t prefix_len, int ring_slots, int sliding_window,
+                                bool is_causal, Stream stream) {
+    const int gqa = q_heads / kv_heads;
+    const int queries_per_kv = gqa * block_size;
+    const bool use_8_warps = queries_per_kv > 32;
+    const int q_tile = use_8_warps ? 64 : 32;
+    const int q_tiles = (queries_per_kv + q_tile - 1) / q_tile;
+    const int base_ctas = kv_heads * q_tiles;
+    const int total_queries = q_heads * block_size;
+
+    int max_ctx = (sliding_window > 0 && sliding_window < ring_slots) ? sliding_window : ring_slots;
+    if (prefix_len_dev == nullptr && prefix_len < max_ctx) {
+        max_ctx = static_cast<int>(prefix_len);
+    }
+    const int max_k = max_ctx + block_size;
+    const int sms = current_device_sms();
+    const int target_ctas = sms > 0 ? sms : 74;
+    const int want_splits = std::max(1, (target_ctas + base_ctas - 1) / base_ctas);
+    const int max_by_k = std::max(1, (max_k + 47) / 48);
+    const int max_by_buf = std::max(1, k_attn_max_partial_slots / total_queries);
+    const int num_splits = std::min({want_splits, max_by_k, max_by_buf, k_attn_max_splits});
+
+    const dim3 grid(static_cast<unsigned>(num_splits), static_cast<unsigned>(base_ctas));
+    if (num_splits == 1) {
+        if (use_8_warps) {
+            block_attention_mma_kernel<HeadDim, 8, true><<<grid, 256, 0, stream>>>(
+                q, k_blk, v_blk, k_ring, v_ring, out, nullptr, nullptr, block_size, q_heads,
+                kv_heads, prefix_len_dev, prefix_len, ring_slots, sliding_window, is_causal);
+        } else {
+            block_attention_mma_kernel<HeadDim, 4, true><<<grid, 128, 0, stream>>>(
+                q, k_blk, v_blk, k_ring, v_ring, out, nullptr, nullptr, block_size, q_heads,
+                kv_heads, prefix_len_dev, prefix_len, ring_slots, sliding_window, is_causal);
+        }
+        return;
+    }
+
+    const AttnScratchDev ws = attn_scratch_for_current_device();
+    if (use_8_warps) {
+        block_attention_mma_kernel<HeadDim, 8, false><<<grid, 256, 0, stream>>>(
+            q, k_blk, v_blk, k_ring, v_ring, out, ws.ws_o, ws.ws_ml, block_size, q_heads, kv_heads,
+            prefix_len_dev, prefix_len, ring_slots, sliding_window, is_causal);
+    } else {
+        block_attention_mma_kernel<HeadDim, 4, false><<<grid, 128, 0, stream>>>(
+            q, k_blk, v_blk, k_ring, v_ring, out, ws.ws_o, ws.ws_ml, block_size, q_heads, kv_heads,
+            prefix_len_dev, prefix_len, ring_slots, sliding_window, is_causal);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    block_attention_combine_kernel<HeadDim>
+        <<<static_cast<unsigned>(total_queries), HeadDim, 0, stream>>>(
+            ws.ws_o, ws.ws_ml, num_splits, block_size, q_heads, kv_heads, out);
 }
 
 __device__ void merge_smem_tile(bool pass, float v, int32_t id, int tid, int top_k, float* sm_vals,
@@ -1570,15 +1950,20 @@ void block_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
     SEPPIA_CHECK(block_size > 0 && q_heads > 0 && kv_heads > 0 && (q_heads % kv_heads) == 0 &&
                      ring_slots > 0,
                  "dflash2::block_attention: invalid shape");
-    const dim3 grid(static_cast<unsigned>(q_heads), static_cast<unsigned>(block_size));
+    SEPPIA_CHECK(((reinterpret_cast<std::uintptr_t>(q) & 15u) == 0u) &&
+                     ((reinterpret_cast<std::uintptr_t>(k_blk) & 15u) == 0u) &&
+                     ((reinterpret_cast<std::uintptr_t>(v_blk) & 15u) == 0u) &&
+                     ((reinterpret_cast<std::uintptr_t>(k_ring) & 15u) == 0u) &&
+                     ((reinterpret_cast<std::uintptr_t>(v_ring) & 15u) == 0u),
+                 "dflash2::block_attention: Q/K/V pointers must be 16B-aligned");
     if (head_dim == 128) {
-        block_attention_kernel<128><<<grid, 128, 0, stream>>>(
-            q, k_blk, v_blk, k_ring, v_ring, out, block_size, q_heads, kv_heads, prefix_len_dev,
-            prefix_len, ring_slots, sliding_window, is_causal);
+        launch_block_attention_mma<128>(q, k_blk, v_blk, k_ring, v_ring, out, block_size, q_heads,
+                                        kv_heads, prefix_len_dev, prefix_len, ring_slots,
+                                        sliding_window, is_causal, stream);
     } else if (head_dim == 64) {
-        block_attention_kernel<64><<<grid, 128, 0, stream>>>(
-            q, k_blk, v_blk, k_ring, v_ring, out, block_size, q_heads, kv_heads, prefix_len_dev,
-            prefix_len, ring_slots, sliding_window, is_causal);
+        launch_block_attention_mma<64>(q, k_blk, v_blk, k_ring, v_ring, out, block_size, q_heads,
+                                       kv_heads, prefix_len_dev, prefix_len, ring_slots,
+                                       sliding_window, is_causal, stream);
     } else {
         throw std::invalid_argument("dflash2::block_attention: unsupported head_dim");
     }
