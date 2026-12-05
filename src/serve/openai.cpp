@@ -1,6 +1,7 @@
 #include "serve/openai.h"
 #include "serve/telemetry.h"
 
+#include "core/host/gguf.h"
 #include "core/host/log.h"
 #include "seppia/draft.h"
 #include "seppia/edit.h"
@@ -10,6 +11,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <span>
@@ -272,6 +274,85 @@ bool truthy(const Json& value) {
     }
 }
 
+Sampling sampling_defaults_from_model(const std::filesystem::path& model_path) {
+    Sampling s;
+    if (std::filesystem::is_regular_file(model_path)) {
+        try {
+            const gguf::File file(model_path);
+            if (const auto t = file.kv_f64("general.sampling.temp");
+                t && std::isfinite(*t) && *t >= 0.0 && *t <= 2.0) {
+                s.temperature = static_cast<float>(*t);
+            }
+            if (const auto tp = file.kv_f64("general.sampling.top_p");
+                tp && std::isfinite(*tp) && *tp > 0.0 && *tp <= 1.0) {
+                s.top_p = static_cast<float>(*tp);
+            }
+            if (const auto tk = file.kv_i64("general.sampling.top_k")) {
+                if (*tk > 0) s.top_k = clamp_int(*tk);
+                else s.top_k = std::nullopt;
+            } else if (const auto tku = file.kv_u64("general.sampling.top_k")) {
+                if (*tku > 0) s.top_k = clamp_int(static_cast<int64_t>(std::min<uint64_t>(*tku, INT_MAX)));
+                else s.top_k = std::nullopt;
+            }
+            if (const auto mp = file.kv_f64("general.sampling.min_p");
+                mp && std::isfinite(*mp) && *mp >= 0.0 && *mp <= 1.0) {
+                s.min_p = static_cast<float>(*mp);
+            }
+            if (const auto rp = file.kv_f64("general.sampling.penalty_repeat");
+                rp && std::isfinite(*rp) && *rp > 0.0) {
+                s.repetition_penalty = static_cast<float>(*rp);
+            }
+            if (const auto pp = file.kv_f64("general.sampling.penalty_present");
+                pp && std::isfinite(*pp) && *pp >= -2.0 && *pp <= 2.0) {
+                s.presence_penalty = static_cast<float>(*pp);
+            }
+            if (const auto fp = file.kv_f64("general.sampling.penalty_freq");
+                fp && std::isfinite(*fp) && *fp >= -2.0 && *fp <= 2.0) {
+                s.frequency_penalty = static_cast<float>(*fp);
+            }
+        } catch (const std::exception&) {
+        }
+        return s;
+    }
+    if (!std::filesystem::is_directory(model_path)) return s;
+    std::ifstream in(model_path / "generation_config.json");
+    if (!in) return s;
+    try {
+        const auto cfg = nlohmann::json::parse(in);
+        if (const auto it = cfg.find("temperature"); it != cfg.end() && it->is_number()) {
+            const double v = it->get<double>();
+            if (std::isfinite(v) && v >= 0.0 && v <= 2.0) s.temperature = static_cast<float>(v);
+        }
+        if (const auto it = cfg.find("top_p"); it != cfg.end() && it->is_number()) {
+            const double v = it->get<double>();
+            if (std::isfinite(v) && v > 0.0 && v <= 1.0) s.top_p = static_cast<float>(v);
+        }
+        if (const auto it = cfg.find("top_k"); it != cfg.end() && it->is_number_integer()) {
+            const int k = it->get<int>();
+            if (k > 0) s.top_k = k;
+            else s.top_k = std::nullopt;
+        }
+        if (const auto it = cfg.find("min_p"); it != cfg.end() && it->is_number()) {
+            const double v = it->get<double>();
+            if (std::isfinite(v) && v >= 0.0 && v <= 1.0) s.min_p = static_cast<float>(v);
+        }
+        if (const auto it = cfg.find("repetition_penalty"); it != cfg.end() && it->is_number()) {
+            const double v = it->get<double>();
+            if (std::isfinite(v) && v > 0.0) s.repetition_penalty = static_cast<float>(v);
+        }
+        if (const auto it = cfg.find("presence_penalty"); it != cfg.end() && it->is_number()) {
+            const double v = it->get<double>();
+            if (std::isfinite(v) && v >= -2.0 && v <= 2.0) s.presence_penalty = static_cast<float>(v);
+        }
+        if (const auto it = cfg.find("frequency_penalty"); it != cfg.end() && it->is_number()) {
+            const double v = it->get<double>();
+            if (std::isfinite(v) && v >= -2.0 && v <= 2.0) s.frequency_penalty = static_cast<float>(v);
+        }
+    } catch (const nlohmann::json::exception&) {
+    }
+    return s;
+}
+
 ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
                           const Sampling& defaults, const ImageOptions& image_options) {
     if (parse_int_field(body, "n", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
@@ -293,17 +374,38 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     const Json* et = find_non_null(kwargs, "enable_thinking");
     if (!et) et = find_non_null(body, "enable_thinking");
     bool enable_thinking = true;
+    bool enable_thinking_explicit = false;
     if (et) {
         if (!et->is_boolean()) {
             throw BadRequest("'enable_thinking' must be a boolean", "enable_thinking");
         }
         enable_thinking = et->get<bool>();
+        enable_thinking_explicit = true;
     }
     kwargs.erase("enable_thinking");
+
+    if (const Json* thinking = find_non_null(body, "thinking")) {
+        if (!thinking->is_object()) {
+            throw BadRequest("'thinking' must be an object with 'type' equal to 'enabled' or 'disabled'",
+                             "thinking");
+        }
+        const Json* ttype = find_non_null(*thinking, "type");
+        if (!ttype || !ttype->is_string() || (*ttype != "enabled" && *ttype != "disabled")) {
+            throw BadRequest("'thinking.type' must be 'enabled' or 'disabled'", "thinking");
+        }
+        if (!enable_thinking_explicit) {
+            enable_thinking = (*ttype == "enabled");
+            enable_thinking_explicit = true;
+        }
+    }
 
     text::ChatOptions chat_opts;
     chat_opts.reasoning_effort = std::move(effort);
     chat_opts.enable_thinking = enable_thinking;
+    chat_opts.enable_thinking_explicit = enable_thinking_explicit;
+    if (const auto tc = body.find("tool_choice"); tc != body.end() && !tc->is_null()) {
+        chat_opts.tool_choice = *tc;
+    }
     chat_opts.template_kwargs = std::move(kwargs);
 
     const auto messages = body.find("messages");
@@ -362,6 +464,23 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     } else {
         req.sampling.top_k = defaults.top_k;
     }
+    req.sampling.min_p = static_cast<float>(
+        parse_float_field(body, "min_p", Bound{0.0, "0.0"}, Bound{1.0, "1.0"})
+            .value_or(defaults.min_p));
+    req.sampling.presence_penalty = static_cast<float>(
+        parse_float_field(body, "presence_penalty", Bound{-2.0, "-2.0"}, Bound{2.0, "2.0"})
+            .value_or(defaults.presence_penalty));
+    req.sampling.frequency_penalty = static_cast<float>(
+        parse_float_field(body, "frequency_penalty", Bound{-2.0, "-2.0"}, Bound{2.0, "2.0"})
+            .value_or(defaults.frequency_penalty));
+    if (const auto rp = parse_float_field(body, "repetition_penalty", std::nullopt, std::nullopt)) {
+        if (*rp <= 0.0) {
+            throw BadRequest("'repetition_penalty' must be > 0", "repetition_penalty");
+        }
+        req.sampling.repetition_penalty = static_cast<float>(*rp);
+    } else {
+        req.sampling.repetition_penalty = defaults.repetition_penalty;
+    }
     if (const auto seed = parse_int_field(body, "seed")) {
         req.sampling.seed = static_cast<uint64_t>(*seed);
     }
@@ -389,6 +508,7 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     req.max_new_tokens = static_cast<int>(std::min(max_tokens.value_or(room), room));
     req.prompt_ids = std::move(rendered.ids);
     req.prefill_ids = std::move(rendered.prefill_ids);
+    req.tool_param_types = text::extract_tool_param_types(tools_ref);
     return req;
 }
 
@@ -396,6 +516,7 @@ Json error_body(int status, std::string_view message, const std::optional<std::s
     const char* kind = status == 400 ? "invalid_request_error"
                        : status == 404 ? "not_found_error"
                        : status == 503 ? "server_busy"
+                       : status == 504 ? "timeout_error"
                                        : "server_error";
     return Json{{"error",
                  {{"message", message},
@@ -489,7 +610,7 @@ Json opt_json(const std::optional<T>& v) {
 
 Json stats_json(const LiveStats& s, const SchedulerStats& q) {
     const GenerateStats& lr = s.last_request;
-    const telemetry::Snapshot tel = telemetry::sample();
+    const telemetry::Snapshot tel = telemetry::sample(s.gpu_pci_bus_id);
     const int prefilled = std::max(0, lr.prompt_tokens - lr.reused_tokens);
     const double prefill_tok_s = lr.prefill_s > 0.0 ? static_cast<double>(prefilled) / lr.prefill_s : 0.0;
     const double decode_tok_s =

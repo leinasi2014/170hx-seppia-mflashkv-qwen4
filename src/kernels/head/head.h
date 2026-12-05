@@ -38,6 +38,17 @@ struct SamplingParams {
     int top_k = 0;
     float top_p = 1.0f;
     float softcap = 0.0f;
+    float min_p = 0.0f;
+};
+
+struct PenaltyParams {
+    float presence = 0.0f;
+    float frequency = 0.0f;
+    float repetition = 1.0f;
+
+    constexpr bool active() const noexcept {
+        return presence != 0.0f || frequency != 0.0f || repetition != 1.0f;
+    }
 };
 
 struct AcceptResult {
@@ -56,6 +67,7 @@ static_assert(std::is_trivially_copyable_v<WorkspaceBytes>);
 static_assert(std::is_trivially_copyable_v<Workspace>);
 static_assert(std::is_trivially_copyable_v<SamplerRng>);
 static_assert(std::is_trivially_copyable_v<SamplingParams>);
+static_assert(std::is_trivially_copyable_v<PenaltyParams>);
 static_assert(std::is_trivially_copyable_v<AcceptResult>);
 static_assert(std::is_trivially_copyable_v<VerifyScratch>);
 
@@ -138,5 +150,15 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
 
 void verify_accept_greedy(const int32_t* target_argmax, int m, const draft::Proposal& proposal,
                           AcceptResult* out, Stream stream);
+
+void mark_prompt_tokens(uint32_t* penalty_state, int vocab, const int32_t* tokens_dev, int count,
+                        Stream stream);
+
+void add_generated_tokens(uint32_t* penalty_state, int vocab, const int32_t* tokens_dev, int count,
+                          Stream stream);
+
+void apply_penalties(float* logits, int rows, int vocab, int64_t logits_stride_elems,
+                     const uint32_t* penalty_state, const int32_t* draft_tokens,
+                     const PenaltyParams& params, Stream stream);
 
 }  // namespace seppia::kernels::head

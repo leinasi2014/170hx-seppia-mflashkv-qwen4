@@ -221,7 +221,9 @@ struct NvmlUtilization {
 };
 
 struct NvmlApi {
-    void* device = nullptr;
+    int (*by_pci)(const char*, void**) = nullptr;
+    int (*by_index)(unsigned int, void**) = nullptr;
+    int (*by_uuid)(const char*, void**) = nullptr;
     int (*get_util)(void*, NvmlUtilization*) = nullptr;
     int (*get_power)(void*, unsigned int*) = nullptr;
     int (*get_power_limit)(void*, unsigned int*) = nullptr;
@@ -242,32 +244,14 @@ const NvmlApi& nvml_api() noexcept {
         if (!load(init, "nvmlInit_v2") && !load(init, "nvmlInit")) return out;
         if (init() != 0) return out;
 
-        int (*by_index)(unsigned int, void**) = nullptr;
-        int (*by_uuid)(const char*, void**) = nullptr;
-        if (!load(by_index, "nvmlDeviceGetHandleByIndex_v2") &&
-            !load(by_index, "nvmlDeviceGetHandleByIndex")) {
-            return out;
+        if (!load(out.by_pci, "nvmlDeviceGetHandleByPciBusId_v2")) {
+            (void)load(out.by_pci, "nvmlDeviceGetHandleByPciBusId");
         }
-        (void)load(by_uuid, "nvmlDeviceGetHandleByUUID");
-
-        const std::string visible = seppia::env::str("CUDA_VISIBLE_DEVICES");
-        const std::string_view first =
-            visible.empty() ? std::string_view{} : std::string_view(visible).substr(0, visible.find(','));
-        bool bound = false;
-        if (!first.empty() && by_uuid && (first.starts_with("GPU-") || first.starts_with("MIG-"))) {
-            const std::string uuid(first);
-            bound = by_uuid(uuid.c_str(), &out.device) == 0 && out.device != nullptr;
-        } else if (!first.empty()) {
-            unsigned int idx = 0;
-            const auto res = std::from_chars(first.data(), first.data() + first.size(), idx);
-            if (res.ec == std::errc{} && res.ptr == first.data() + first.size()) {
-                bound = by_index(idx, &out.device) == 0 && out.device != nullptr;
-            }
+        if (!load(out.by_index, "nvmlDeviceGetHandleByIndex_v2")) {
+            (void)load(out.by_index, "nvmlDeviceGetHandleByIndex");
         }
-        if (!bound) {
-            bound = by_index(0, &out.device) == 0 && out.device != nullptr;
-        }
-        if (!bound) return out;
+        (void)load(out.by_uuid, "nvmlDeviceGetHandleByUUID");
+        if (!out.by_pci && !out.by_index && !out.by_uuid) return out;
 
         (void)load(out.get_util, "nvmlDeviceGetUtilizationRates");
         (void)load(out.get_power, "nvmlDeviceGetPowerUsage");
@@ -281,25 +265,69 @@ const NvmlApi& nvml_api() noexcept {
     return api;
 }
 
-GpuMetrics sample_gpu() noexcept {
+void* resolve_nvml_device(const NvmlApi& nvml, std::string_view pci_bus_id) noexcept {
+    static std::mutex mu;
+    static std::string cached_pci;
+    static void* cached_pci_dev = nullptr;
+    static bool fallback_resolved = false;
+    static void* fallback_dev = nullptr;
+
+    std::lock_guard lk(mu);
+    if (!pci_bus_id.empty() && nvml.by_pci != nullptr) {
+        if (cached_pci_dev != nullptr && cached_pci == pci_bus_id) return cached_pci_dev;
+        void* dev = nullptr;
+        const std::string bus_id(pci_bus_id);
+        if (nvml.by_pci(bus_id.c_str(), &dev) == 0 && dev != nullptr) {
+            cached_pci = bus_id;
+            cached_pci_dev = dev;
+            return dev;
+        }
+    }
+    if (!fallback_resolved) {
+        fallback_resolved = true;
+        const std::string visible = seppia::env::str("CUDA_VISIBLE_DEVICES");
+        const std::string_view first =
+            visible.empty() ? std::string_view{} : std::string_view(visible).substr(0, visible.find(','));
+        bool bound = false;
+        if (!first.empty() && nvml.by_uuid != nullptr &&
+            (first.starts_with("GPU-") || first.starts_with("MIG-"))) {
+            const std::string uuid(first);
+            bound = nvml.by_uuid(uuid.c_str(), &fallback_dev) == 0 && fallback_dev != nullptr;
+        } else if (!first.empty() && nvml.by_index != nullptr) {
+            unsigned int idx = 0;
+            const auto res = std::from_chars(first.data(), first.data() + first.size(), idx);
+            if (res.ec == std::errc{} && res.ptr == first.data() + first.size()) {
+                bound = nvml.by_index(idx, &fallback_dev) == 0 && fallback_dev != nullptr;
+            }
+        }
+        if (!bound && nvml.by_index != nullptr) {
+            (void)(nvml.by_index(0, &fallback_dev) == 0);
+        }
+    }
+    return fallback_dev;
+}
+
+GpuMetrics sample_gpu(std::string_view pci_bus_id) noexcept {
     GpuMetrics out{};
     const NvmlApi& nvml = nvml_api();
-    if (!nvml.ready || !nvml.device) return out;
+    if (!nvml.ready) return out;
+    void* device = resolve_nvml_device(nvml, pci_bus_id);
+    if (!device) return out;
     if (nvml.get_util) {
         NvmlUtilization u{};
-        if (nvml.get_util(nvml.device, &u) == 0) out.util_pct = static_cast<int>(std::min(u.gpu, 100U));
+        if (nvml.get_util(device, &u) == 0) out.util_pct = static_cast<int>(std::min(u.gpu, 100U));
     }
     if (nvml.get_power) {
         unsigned int mw = 0;
-        if (nvml.get_power(nvml.device, &mw) == 0) out.power_w = static_cast<double>(mw) / 1000.0;
+        if (nvml.get_power(device, &mw) == 0) out.power_w = static_cast<double>(mw) / 1000.0;
     }
     if (nvml.get_power_limit) {
         unsigned int mw = 0;
-        if (nvml.get_power_limit(nvml.device, &mw) == 0) out.power_limit_w = static_cast<double>(mw) / 1000.0;
+        if (nvml.get_power_limit(device, &mw) == 0) out.power_limit_w = static_cast<double>(mw) / 1000.0;
     }
     if (nvml.get_temp) {
         unsigned int temp = 0;
-        if (nvml.get_temp(nvml.device, 0, &temp) == 0) out.temp_c = static_cast<int>(temp);
+        if (nvml.get_temp(device, 0, &temp) == 0) out.temp_c = static_cast<int>(temp);
     }
     return out;
 }
@@ -323,8 +351,8 @@ SystemMetrics sample_system() {
 
 }  // namespace
 
-Snapshot sample() {
-    return Snapshot{sample_gpu(), sample_system()};
+Snapshot sample(std::string_view pci_bus_id) {
+    return Snapshot{sample_gpu(pci_bus_id), sample_system()};
 }
 
 }  // namespace seppia::serve::telemetry

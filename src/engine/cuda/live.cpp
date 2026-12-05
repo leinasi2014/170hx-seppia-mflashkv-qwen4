@@ -236,6 +236,11 @@ class LiveEngine final : public Engine {
         LiveStats st{};
         st.model_id = model_id_;
         st.gpu_name = std::string(facts.name.data());
+        char pci_buf[32]{};
+        if (cudaDeviceGetPCIBusId(pci_buf, static_cast<int>(sizeof(pci_buf)), head_device_) ==
+            cudaSuccess) {
+            st.gpu_pci_bus_id = pci_buf;
+        }
         st.gpu_cc = facts.cc();
         st.gpu_sms = facts.sms;
         st.vram_used_bytes = total_bytes - free_bytes;
@@ -270,6 +275,7 @@ class LiveEngine final : public Engine {
     int max_ctx_tokens() const noexcept override { return runtime_->max_ctx_tokens(); }
     bool has_vision() const noexcept override { return runtime_->has_vision(); }
     int vision_tile_px() const noexcept override { return runtime_->vision_tile_px(); }
+    int head_device() const noexcept override { return head_device_; }
 
     LiveStats live_stats() const override {
         LiveStats out;
@@ -292,7 +298,7 @@ class LiveEngine final : public Engine {
             throw std::invalid_argument("LiveEngine::generate: max_new_tokens must be non-negative");
         }
         validate_prompt_images(prompt, runtime_->has_vision(), runtime_->vision_tile_px());
-        const cuda::ScopedDevice device_guard(head_device_);
+        CUDA_CHECK(cudaSetDevice(head_device_));
 
         const int prompt_tokens = static_cast<int>(prompt.ids.size());
         const int max_ctx = runtime_->max_ctx_tokens();
@@ -363,9 +369,9 @@ class LiveEngine final : public Engine {
             const models::SpecStats dec =
                 use_spec
                     ? runtime_->run_spec_decode(pre.last_logits_dev, prompt_tokens, budget, sampling,
-                                                stop_ids, *drafter_, emit_cb, cancel)
+                                                stop_ids, *drafter_, emit_cb, cancel, prompt.ids)
                     : runtime_->run_plain_decode(pre.last_logits_dev, prompt_tokens, budget, sampling,
-                                                 stop_ids, emit_cb, cancel);
+                                                 stop_ids, emit_cb, cancel, prompt.ids);
             cuda::sync_download(runtime_->stream());
 
             if (saw_first) {

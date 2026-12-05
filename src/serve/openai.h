@@ -8,6 +8,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -41,9 +42,12 @@ struct ChatRequest {
     int max_new_tokens = 0;
     Sampling sampling{};
     std::vector<std::string> stop;
+    text::ToolParamTypes tool_param_types;
     bool stream = false;
     bool include_usage = false;
 };
+
+Sampling sampling_defaults_from_model(const std::filesystem::path& model_path);
 
 ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
                           const Sampling& defaults = {}, const ImageOptions& image_options = {});

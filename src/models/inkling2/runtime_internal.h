@@ -116,7 +116,13 @@ inline kernels::head::SamplingParams make_sampling_params(const Sampling& sampli
     p.top_k = sampling.top_k.value_or(0);
     p.top_p = sampling.top_p;
     p.softcap = 0.0f;
+    p.min_p = sampling.min_p;
     return p;
+}
+
+inline kernels::head::PenaltyParams make_penalty_params(const Sampling& sampling) noexcept {
+    return kernels::head::PenaltyParams{sampling.presence_penalty, sampling.frequency_penalty,
+                                        sampling.repetition_penalty};
 }
 
 inline void hist_ptrs_for(const DecodeOut& out, const float* (&ptrs)[4]) noexcept {
@@ -175,13 +181,15 @@ class Inkling2Runtime final : public ModelRuntime {
     SpecStats run_plain_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                                const Sampling& sampling, std::span<const int32_t> stop_ids,
                                const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                               CancelToken cancel) override;
+                               CancelToken cancel,
+                               std::span<const int32_t> prompt_ids = {}) override;
 
     SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                               const Sampling& sampling, std::span<const int32_t> stop_ids,
                               draft::Drafter& drafter,
                               const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                              CancelToken cancel) override;
+                              CancelToken cancel,
+                              std::span<const int32_t> prompt_ids = {}) override;
 
     std::size_t checkpoint_bytes() const noexcept override;
     std::size_t full_rows_bytes(int tokens) const noexcept override;
@@ -255,7 +263,14 @@ class Inkling2Runtime final : public ModelRuntime {
                                       int max_new_tokens, const Sampling& sampling,
                                       std::span<const int32_t> stop_ids,
                                       const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                                      CancelToken cancel);
+                                      CancelToken cancel, std::span<const int32_t> prompt_ids);
+    void init_penalty_state(const kernels::head::PenaltyParams& pen,
+                            std::span<const int32_t> prompt_ids, MappedControlBlock* host_blk,
+                            MappedControlBlock* dev_blk, Stream s);
+    void record_penalty_tokens(std::span<const int32_t> toks, MappedControlBlock* host_blk,
+                               MappedControlBlock* dev_blk, Stream s);
+    const float* apply_single_row_penalty(const float* logits_dev,
+                                          const kernels::head::PenaltyParams& pen, Stream s);
 
     void emit_greedy_verify_branch(Stream cs, int m, const draft::Proposal& branch_prop,
                                    int32_t* argmax_dst, bool is_forced,

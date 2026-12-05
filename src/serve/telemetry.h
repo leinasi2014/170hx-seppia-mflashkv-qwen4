@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace seppia::serve::telemetry {
 
@@ -27,6 +28,6 @@ struct Snapshot {
     SystemMetrics system;
 };
 
-Snapshot sample();
+Snapshot sample(std::string_view pci_bus_id = {});
 
 }  // namespace seppia::serve::telemetry

@@ -8,8 +8,11 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -578,6 +581,309 @@ void test_adversarial_http_and_sse_boundaries() {
     server.stop();
 }
 
+text::ChatFormat make_qwen4_http_format() {
+    constexpr const char* k_regex =
+        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        "|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+    Json vocab = Json::object();
+    int next_cp = 256;
+    for (int b = 0; b < 256; ++b) {
+        const bool visible = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+        vocab[utf8_encode(visible ? b : next_cp++)] = b;
+    }
+    const std::vector<std::string> specials = {
+        "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<tool_call>", "</tool_call>",
+        "<tool_response>", "</tool_response>", "<think>", "</think>",
+    };
+    Json added = Json::array();
+    int id = 256;
+    for (const std::string& tok : specials) {
+        added.push_back(Json{{"id", id++}, {"content", tok}, {"special", true}});
+    }
+    Json root = {
+        {"version", "1.0"},
+        {"normalizer", nullptr},
+        {"pre_tokenizer",
+         {{"type", "Sequence"},
+          {"pretokenizers",
+           Json::array({
+               {{"type", "Split"}, {"pattern", {{"Regex", k_regex}}}, {"behavior", "Isolated"}, {"invert", false}},
+               {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}},
+           })}}},
+        {"decoder", {{"type", "ByteLevel"}}},
+        {"added_tokens", added},
+        {"model", {{"type", "BPE"}, {"ignore_merges", true}, {"byte_fallback", false}, {"dropout", nullptr}, {"vocab", vocab}, {"merges", Json::array()}}},
+    };
+    const std::string tmpl = R"JINJA({%- set enable_thinking = enable_thinking | default(none) -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}
+{%- endif -%}
+{%- if enable_thinking is none -%}
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- elif enable_thinking -%}
+{%- if reasoning_effort == 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- else -%}
+{%- if reasoning_effort is not none and reasoning_effort != 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}
+{%- set effort = 'off' -%}
+{%- endif -%}
+{{- '<|im_start|>system\nReasoning effort is set to ' + effort + '.' -}}
+{%- if tools -%}{{- '\n\n<tools>\n' -}}{%- for t in tools -%}{{- t | tojson -}}{{- '\n' -}}{%- endfor -%}{{- '</tools>' -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- for m in messages -%}
+{{- '<|im_start|>' + m.role + '\n' + (m.content or '') + '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n<think>' -}}{%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}{%- endif -%})JINJA";
+    return text::ChatFormat::from_parts(text::Tokenizer::from_json(root.dump()), tmpl);
+}
+
+void write_le32(std::ofstream& out, uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); }
+void write_le64(std::ofstream& out, uint64_t v) { out.write(reinterpret_cast<const char*>(&v), 8); }
+void write_f32(std::ofstream& out, float v) { out.write(reinterpret_cast<const char*>(&v), 4); }
+void write_gguf_str(std::ofstream& out, std::string_view s) {
+    write_le64(out, s.size());
+    out.write(s.data(), static_cast<std::streamsize>(s.size()));
+}
+
+void test_qwen4_openai_sampling_and_timeout() {
+    const text::ChatFormat fmt = make_qwen4_http_format();
+    FakeConfig cfg;
+    cfg.model_id = "qwen4-35b-a3b";
+    cfg.max_ctx_tokens = 32768;
+    cfg.has_vision = false;
+    cfg.responder = [&](const Prompt&) {
+        const std::string reply =
+            "Check Tokyo and Paris</think>\n\n"
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n"
+            "<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>\n"
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+            "<parameter=days>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>";
+        return fmt.tokenizer().encode(reply, true);
+    };
+
+    FakeEngine engine(std::move(cfg));
+    serve::ServerOptions opts;
+    opts.model_id = "qwen4-35b-a3b";
+    serve::Server server(engine, fmt, opts);
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+    httplib::Client cli("127.0.0.1", server.port());
+    cli.set_read_timeout(5, 0);
+
+    const Json tools = Json::array({
+        {{"type", "function"},
+         {"function",
+          {{"name", "get_weather"},
+           {"parameters",
+            {{"type", "object"},
+             {"properties", {{"city", {{"type", "string"}}}, {"days", {{"type", "integer"}}}}}}}}}},
+    });
+
+    {
+        const Json body = {
+            {"model", "qwen4-35b-a3b"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "Weather?"}}})},
+            {"tools", tools},
+            {"tool_choice", {{"type", "function"}, {"function", {{"name", "get_weather"}}}}},
+            {"temperature", 0.7},
+            {"top_p", 0.9},
+            {"top_k", 20},
+            {"min_p", 0.05},
+            {"presence_penalty", 1.5},
+            {"frequency_penalty", 0.25},
+            {"repetition_penalty", 1.1},
+            {"stream", false},
+        };
+        const auto res = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 200);
+        const Json j = Json::parse(res->body);
+        const Json& c0 = j.at("choices")[0];
+        SEPPIA_TEST_EQ(c0.at("finish_reason").get<std::string>(), std::string("tool_calls"));
+        const Json& msg = c0.at("message");
+        SEPPIA_TEST_CHECK(msg.at("content").is_null());
+        SEPPIA_TEST_EQ(msg.at("reasoning_content").get<std::string>(), std::string("Check Tokyo and Paris"));
+        SEPPIA_TEST_EQ(msg.at("tool_calls").size(), std::size_t{2});
+        SEPPIA_TEST_EQ(msg.at("tool_calls")[0].at("type").get<std::string>(), std::string("function"));
+        SEPPIA_TEST_EQ(msg.at("tool_calls")[0].at("function").at("name").get<std::string>(),
+                       std::string("get_weather"));
+        const Json a0 = Json::parse(msg.at("tool_calls")[0].at("function").at("arguments").get<std::string>());
+        const Json a1 = Json::parse(msg.at("tool_calls")[1].at("function").at("arguments").get<std::string>());
+        SEPPIA_TEST_EQ(a0.at("city").get<std::string>(), std::string("Tokyo"));
+        SEPPIA_TEST_EQ(a0.at("days").get<int>(), 3);
+        SEPPIA_TEST_EQ(a1.at("city").get<std::string>(), std::string("Paris"));
+        SEPPIA_TEST_EQ(a1.at("days").get<int>(), 1);
+
+        const auto calls = engine.calls();
+        SEPPIA_TEST_CHECK(!calls.empty());
+        const Sampling& s = calls.back().sampling;
+        SEPPIA_TEST_CHECK(std::fabs(s.min_p - 0.05f) < 1e-6f);
+        SEPPIA_TEST_CHECK(std::fabs(s.presence_penalty - 1.5f) < 1e-6f);
+        SEPPIA_TEST_CHECK(std::fabs(s.frequency_penalty - 0.25f) < 1e-6f);
+        SEPPIA_TEST_CHECK(std::fabs(s.repetition_penalty - 1.1f) < 1e-6f);
+    }
+
+    {
+        const Json body = {
+            {"model", "qwen4-35b-a3b"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "Stream tools"}}})},
+            {"tools", tools},
+            {"stream", true},
+            {"stream_options", {{"include_usage", true}}},
+        };
+        const auto res = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 200);
+        int saw_tc = 0;
+        bool saw_done = false;
+        bool saw_usage = false;
+        std::string finish;
+        std::size_t pos = 0;
+        while (pos < res->body.size()) {
+            const std::size_t nl = res->body.find('\n', pos);
+            const std::string line = res->body.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+            pos = nl == std::string::npos ? res->body.size() : nl + 1;
+            if (!line.starts_with("data: ")) continue;
+            const std::string payload = line.substr(6);
+            if (payload == "[DONE]") { saw_done = true; break; }
+            const Json chunk = Json::parse(payload);
+            if (chunk.contains("usage") && !chunk["usage"].is_null()) saw_usage = true;
+            if (chunk.at("choices").empty()) continue;
+            const Json& c0 = chunk.at("choices")[0];
+            if (!c0.at("finish_reason").is_null()) finish = c0.at("finish_reason").get<std::string>();
+            const Json& d = c0.at("delta");
+            if (d.contains("tool_calls")) {
+                for (const Json& tc : d["tool_calls"]) {
+                    SEPPIA_TEST_EQ(tc.at("index").get<int>(), saw_tc);
+                    SEPPIA_TEST_CHECK(tc.contains("id") && tc.at("type") == "function");
+                    const Json a = Json::parse(tc.at("function").at("arguments").get<std::string>());
+                    SEPPIA_TEST_CHECK(a.contains("city") && a.contains("days"));
+                    ++saw_tc;
+                }
+            }
+        }
+        SEPPIA_TEST_CHECK(saw_done && saw_usage);
+        SEPPIA_TEST_EQ(saw_tc, 2);
+        SEPPIA_TEST_EQ(finish, std::string("tool_calls"));
+    }
+
+    {
+        const Json req_thinking = {
+            {"model", "qwen4-35b-a3b"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "no think"}}})},
+            {"thinking", {{"type", "disabled"}}},
+        };
+        const auto res = cli.Post("/v1/chat/completions", req_thinking.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 200);
+        const std::string decoded = fmt.tokenizer().decode(engine.calls().back().prompt_ids);
+        SEPPIA_TEST_CHECK(decoded.find("Reasoning effort is set to off.") != std::string::npos);
+
+        const Json bad_cases[] = {
+            {{"messages", Json::array({{{"role", "user"}, {"content", "x"}}})}, {"tool_choice", "required"}},
+            {{"messages", Json::array({{{"role", "user"}, {"content", "x"}}})},
+             {"tools", tools},
+             {"tool_choice", {{"type", "function"}, {"function", {{"name", "no_such_fn"}}}}}},
+            {{"messages", Json::array({{{"role", "user"}, {"content", "x"}}})}, {"tool_choice", "invalid_mode"}},
+            {{"messages", Json::array({{{"role", "user"}, {"content", "x"}}})}, {"thinking", {{"type", "bogus"}}}},
+            {{"messages", Json::array({{{"role", "user"}, {"content", "x"}}})}, {"presence_penalty", 2.5}},
+            {{"messages", Json::array({{{"role", "user"}, {"content", "x"}}})}, {"frequency_penalty", -2.5}},
+            {{"messages", Json::array({{{"role", "user"}, {"content", "x"}}})}, {"repetition_penalty", 0.0}},
+            {{"messages", Json::array({{{"role", "user"}, {"content", "x"}}})}, {"min_p", 1.5}},
+        };
+        for (const Json& bad : bad_cases) {
+            const auto br = cli.Post("/v1/chat/completions", bad.dump(), "application/json");
+            SEPPIA_TEST_CHECK(br != nullptr);
+            SEPPIA_TEST_EQ(br->status, 400);
+        }
+    }
+
+    server.stop();
+
+    {
+        const auto gguf_path = std::filesystem::temp_directory_path() / "seppia_test_sampling_defaults.gguf";
+        {
+            std::ofstream out(gguf_path, std::ios::binary | std::ios::trunc);
+            out.write("GGUF", 4);
+            write_le32(out, 3);
+            write_le64(out, 0);
+            write_le64(out, 7);
+            auto kv_f32 = [&](std::string_view k, float v) {
+                write_gguf_str(out, k);
+                write_le32(out, 6);
+                write_f32(out, v);
+            };
+            auto kv_u32 = [&](std::string_view k, uint32_t v) {
+                write_gguf_str(out, k);
+                write_le32(out, 4);
+                write_le32(out, v);
+            };
+            kv_f32("general.sampling.temp", 0.7f);
+            kv_f32("general.sampling.top_p", 0.95f);
+            kv_u32("general.sampling.top_k", 20u);
+            kv_f32("general.sampling.min_p", 0.05f);
+            kv_f32("general.sampling.penalty_repeat", 1.15f);
+            kv_f32("general.sampling.penalty_present", 0.5f);
+            kv_f32("general.sampling.penalty_freq", 0.25f);
+            const std::streamoff pos = out.tellp();
+            const std::streamoff pad = (32 - (pos % 32)) % 32;
+            for (std::streamoff i = 0; i < pad; ++i) out.put('\0');
+        }
+        const Sampling loaded = serve::sampling_defaults_from_model(gguf_path);
+        std::error_code ec;
+        std::filesystem::remove(gguf_path, ec);
+        SEPPIA_TEST_CHECK(std::fabs(loaded.temperature - 0.7f) < 1e-5f);
+        SEPPIA_TEST_CHECK(std::fabs(loaded.top_p - 0.95f) < 1e-5f);
+        SEPPIA_TEST_CHECK(loaded.top_k.has_value() && *loaded.top_k == 20);
+        SEPPIA_TEST_CHECK(std::fabs(loaded.min_p - 0.05f) < 1e-5f);
+        SEPPIA_TEST_CHECK(std::fabs(loaded.repetition_penalty - 1.15f) < 1e-5f);
+        SEPPIA_TEST_CHECK(std::fabs(loaded.presence_penalty - 0.5f) < 1e-5f);
+        SEPPIA_TEST_CHECK(std::fabs(loaded.frequency_penalty - 0.25f) < 1e-5f);
+    }
+
+    {
+        FakeConfig slow_cfg;
+        slow_cfg.model_id = "qwen4-timeout";
+        slow_cfg.token_delay_s = 0.08;
+        slow_cfg.responder = [&](const Prompt&) {
+            return fmt.tokenizer().encode("abcdefghij<|im_end|>", true);
+        };
+        FakeEngine slow_engine(std::move(slow_cfg));
+        serve::ServerOptions topts;
+        topts.request_timeout_s = 0.15;
+        serve::Server tserver(slow_engine, fmt, topts);
+        SEPPIA_TEST_CHECK(tserver.bind("127.0.0.1", 0));
+        tserver.start();
+        httplib::Client tcli("127.0.0.1", tserver.port());
+        tcli.set_read_timeout(5, 0);
+
+        const Json req = {
+            {"model", "qwen4-timeout"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "slow"}}})},
+            {"stream", false},
+        };
+        const auto r504 = tcli.Post("/v1/chat/completions", req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(r504 != nullptr);
+        SEPPIA_TEST_EQ(r504->status, 504);
+        const Json ej = Json::parse(r504->body);
+        SEPPIA_TEST_EQ(ej.at("error").at("type").get<std::string>(), std::string("timeout_error"));
+
+        const Json sreq = {
+            {"model", "qwen4-timeout"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "slow stream"}}})},
+            {"stream", true},
+        };
+        const auto sr = tcli.Post("/v1/chat/completions", sreq.dump(), "application/json");
+        SEPPIA_TEST_CHECK(sr != nullptr);
+        SEPPIA_TEST_EQ(sr->status, 200);
+        SEPPIA_TEST_CHECK(sr->body.find("timeout_error") != std::string::npos);
+        SEPPIA_TEST_CHECK(sr->body.find("data: [DONE]") != std::string::npos);
+        tserver.stop();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -586,5 +892,6 @@ int main() {
         test_queue_full_503();
         test_max_images_truncation();
         test_adversarial_http_and_sse_boundaries();
+        test_qwen4_openai_sampling_and_timeout();
     });
 }

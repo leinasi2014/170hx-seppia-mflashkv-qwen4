@@ -466,6 +466,8 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
 
     const std::size_t ckpt_logits_bytes =
         math::align_up(static_cast<std::size_t>(k_logits_stride) * sizeof(float), k_align);
+    const std::size_t penalty_bytes =
+        math::align_up(static_cast<std::size_t>(k_vocab_unpadded) * sizeof(uint32_t), k_align);
 
     std::array<std::size_t, k_decode_widths.size()> dec_out_bytes{};
     for (int s = 0; s < static_cast<int>(k_decode_widths.size()); ++s) {
@@ -490,6 +492,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
         k_slot_ctrl,
         k_slot_ptrs,
         k_slot_ckpt_logits,
+        k_slot_penalty,
         k_slot_out0,
         k_slot_out1,
         k_slot_out2,
@@ -506,6 +509,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
     slots[k_slot_ctrl] = {ctrl_bytes, 0, k_life_inf, k_align};
     slots[k_slot_ptrs] = {ptr_pool_bytes, 0, k_life_inf, k_align};
     slots[k_slot_ckpt_logits] = {ckpt_logits_bytes, 0, k_life_inf, k_align};
+    slots[k_slot_penalty] = {penalty_bytes, 0, k_life_inf, k_align};
     slots[k_slot_out0] = {dec_out_bytes[0], 0, k_life_inf, k_align};
     slots[k_slot_out1] = {dec_out_bytes[1], 0, k_life_inf, k_align};
     slots[k_slot_out2] = {dec_out_bytes[2], 0, k_life_inf, k_align};
@@ -571,6 +575,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
 
     sc->checkpoint_logits_dev = static_cast<float*>(slot_ptr(k_slot_ckpt_logits));
     sc->block_ptr_pool_dev = static_cast<const float**>(slot_ptr(k_slot_ptrs));
+    sc->penalty_state_dev = static_cast<uint32_t*>(slot_ptr(k_slot_penalty));
     sc->prefill_base = slot_ptr(k_slot_prefill);
     sc->prefill_bytes = pf_bytes;
     sc->checkpoint_ptr = slot_ptr(k_slot_ckpt);

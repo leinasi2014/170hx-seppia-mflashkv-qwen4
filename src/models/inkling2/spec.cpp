@@ -61,7 +61,7 @@ void Inkling2Runtime::emit_greedy_verify_branch(Stream cs, int m,
             dense::head(out.xf, m, weights_->unembed, out.logits, cfg_.facts,
                         cfg_.profile.precision.paths, cs);
         }
-        const head::SamplingParams greedy_sp{0.0f, 0, 1.0f, 0.0f};
+        const head::SamplingParams greedy_sp{0.0f, 0, 1.0f, 0.0f, 0.0f};
         head::SamplerRng dummy_rng{};
         verify_logits(out.logits, m, branch_prop, greedy_sp, dummy_rng,
                       is_forced ? dev_blk->forced_window : nullptr, scratch_->accept_result_dev,
@@ -177,13 +177,14 @@ void Inkling2Runtime::prepare_spec_graphs(bool use_greedy_switch, bool use_tree_
 SpecStats Inkling2Runtime::run_spec_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids, draft::Drafter& drafter,
-    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel) {
+    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
+    std::span<const int32_t> prompt_ids) {
     SEPPIA_CHECK(first_logits_dev != nullptr, "inkling2::run_spec_decode: null logits");
     if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
 
     if (!cfg_.enable_spec || verify_widths_.empty()) {
         return run_plain_decode(first_logits_dev, start_pos, max_new_tokens, sampling, stop_ids,
-                                on_tokens, cancel);
+                                on_tokens, cancel, prompt_ids);
     }
 
     SpecStats stats{};
@@ -200,7 +201,10 @@ SpecStats Inkling2Runtime::run_spec_decode(
     auto* host_blk = static_cast<MappedControlBlock*>(chain_host_.data());
     auto* dev_blk = static_cast<MappedControlBlock*>(chain_host_.device_ptr());
     const head::SamplingParams sp = make_sampling_params(sampling);
+    const head::PenaltyParams pen = make_penalty_params(sampling);
+    const bool has_pen = pen.active();
     head::SamplerRng rng{sampling.seed.value_or(0x9e3779b97f4a7c15ULL), 0};
+    init_penalty_state(pen, prompt_ids, host_blk, dev_blk, s);
     auto next_draft_seed = [&]() noexcept {
         return math::splitmix64(rng.seed ^ math::splitmix64(rng.counter++));
     };
@@ -216,7 +220,8 @@ SpecStats Inkling2Runtime::run_spec_decode(
         chain_done_[0].sync();
         anchor = sampling.forced[0];
     } else {
-        anchor = sample_host_token(first_logits_dev, sp, rng, host_blk, dev_blk, chain_done_[0], s);
+        const float* eff_logits = apply_single_row_penalty(first_logits_dev, pen, s);
+        anchor = sample_host_token(eff_logits, sp, rng, host_blk, dev_blk, chain_done_[0], s);
     }
 
     ++stats.generated_tokens;
@@ -237,10 +242,13 @@ SpecStats Inkling2Runtime::run_spec_decode(
         stats.finish = FinishReason::ctx_limit;
         return stats;
     }
+    if (has_pen) {
+        record_penalty_tokens(std::span<const int32_t>(&anchor, 1), host_blk, dev_blk, s);
+    }
 
     const draft::Proposal fixed_prop = drafter.proposal_buffers();
-    const bool use_greedy_switch = has_verify_switch_ && greedy && (drafter_ == &drafter) &&
-                                   (fixed_prop.tokens_dev != nullptr);
+    const bool use_greedy_switch = has_verify_switch_ && greedy && !has_pen &&
+                                   (drafter_ == &drafter) && (fixed_prop.tokens_dev != nullptr);
     draft::DeviceDrafter* dspark =
         (use_greedy_switch && !forced) ? dynamic_cast<draft::DeviceDrafter*>(&drafter) : nullptr;
     const bool use_tree_spec = (dspark != nullptr) && tree_spec_.verify_ready &&
@@ -367,7 +375,8 @@ SpecStats Inkling2Runtime::run_spec_decode(
                     ctrl::verify_save(state_->control_ptrs(), scratch_->backup, scratch_->pos_dev,
                                       0, m, s);
                 }
-                if (greedy && !forced && pruned_unembed_.ready && !cfg_.use_cuda_graphs) {
+                if (greedy && !forced && !has_pen && pruned_unembed_.ready &&
+                    !cfg_.use_cuda_graphs) {
                     const int slot = width_slot(m);
                     const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
                     const DecodeOut& out_m = scratch_->out(m);
@@ -378,7 +387,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
                                          pruned_unembed_.index, scratch_->sampled_dev,
                                          pruned_unembed_.ws, s);
                     used_pruned = true;
-                } else if (greedy && !forced && pruned_unembed_.ready && m == 1) {
+                } else if (greedy && !forced && !has_pen && pruned_unembed_.ready && m == 1) {
                     run_greedy_step1();
                     used_pruned = true;
                 } else {
@@ -390,6 +399,10 @@ SpecStats Inkling2Runtime::run_spec_decode(
             if (m == 1) {
                 if (forced &&
                     static_cast<std::size_t>(stats.generated_tokens) < sampling.forced.size()) {
+                    if (has_pen) {
+                        chain_done_[0].record(s);
+                        chain_done_[0].sync();
+                    }
                     bonus = sampling.forced[static_cast<std::size_t>(stats.generated_tokens)];
                 } else if (used_pruned) {
                     CUDA_CHECK(cudaMemcpyAsync(&dev_blk->chain_tokens[0], scratch_->sampled_dev,
@@ -398,6 +411,10 @@ SpecStats Inkling2Runtime::run_spec_decode(
                     chain_done_[0].sync();
                     bonus = static_cast<const volatile int32_t*>(host_blk->chain_tokens)[0];
                 } else {
+                    if (has_pen) {
+                        head::apply_penalties(out_m.logits, 1, k_vocab_unpadded, k_logits_stride,
+                                              scratch_->penalty_state_dev, nullptr, pen, s);
+                    }
                     bonus =
                         sample_host_token(out_m.logits, sp, rng, host_blk, dev_blk, chain_done_[0],
                                           s);
@@ -409,6 +426,10 @@ SpecStats Inkling2Runtime::run_spec_decode(
                     head::verify_accept_greedy(scratch_->sampled_dev, m, prop,
                                                scratch_->accept_result_dev, s);
                 } else {
+                    if (has_pen && !forced) {
+                        head::apply_penalties(out_m.logits, m, k_vocab_unpadded, k_logits_stride,
+                                              scratch_->penalty_state_dev, prop.tokens_dev, pen, s);
+                    }
                     verify_logits(out_m.logits, m, prop, sp, rng,
                                   forced ? dev_blk->forced_window : nullptr,
                                   scratch_->accept_result_dev, s);
@@ -497,6 +518,12 @@ SpecStats Inkling2Runtime::run_spec_decode(
         }
 
         if (round_is_tree) compact_tree_path(acc + 1);
+
+        if (has_pen) {
+            record_penalty_tokens(
+                std::span<const int32_t>(round_tokens.data(), static_cast<std::size_t>(round_len)),
+                host_blk, dev_blk, s);
+        }
 
         if (overlap) {
             dspark->finish_overlapped(

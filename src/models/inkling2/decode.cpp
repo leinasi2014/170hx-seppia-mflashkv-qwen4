@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 
 namespace seppia::models::inkling2 {
@@ -67,16 +68,68 @@ const float* Inkling2Runtime::decode_logits(int32_t token, int position) {
     return run_step(1);
 }
 
+void Inkling2Runtime::init_penalty_state(const head::PenaltyParams& pen,
+                                         std::span<const int32_t> prompt_ids,
+                                         MappedControlBlock* host_blk, MappedControlBlock* dev_blk,
+                                         Stream s) {
+    if (!pen.active()) return;
+    CUDA_CHECK(cudaMemsetAsync(scratch_->penalty_state_dev, 0,
+                               static_cast<std::size_t>(k_vocab_unpadded) * sizeof(uint32_t), s));
+    if (pen.repetition == 1.0f || prompt_ids.empty()) return;
+    std::size_t off = 0;
+    while (off < prompt_ids.size()) {
+        const int n = static_cast<int>(
+            std::min<std::size_t>(prompt_ids.size() - off, MappedControlBlock::k_penalty_chunk));
+        if (off > 0) {
+            chain_done_[0].record(s);
+            chain_done_[0].sync();
+        }
+        std::memcpy(host_blk->penalty_tokens, prompt_ids.data() + off,
+                    static_cast<std::size_t>(n) * sizeof(int32_t));
+        head::mark_prompt_tokens(scratch_->penalty_state_dev, k_vocab_unpadded,
+                                 dev_blk->penalty_tokens, n, s);
+        off += static_cast<std::size_t>(n);
+    }
+}
+
+void Inkling2Runtime::record_penalty_tokens(std::span<const int32_t> toks,
+                                            MappedControlBlock* host_blk,
+                                            MappedControlBlock* dev_blk, Stream s) {
+    if (toks.empty()) return;
+    const int n =
+        static_cast<int>(std::min<std::size_t>(toks.size(), MappedControlBlock::k_penalty_chunk));
+    std::memcpy(host_blk->penalty_tokens, toks.data(), static_cast<std::size_t>(n) * sizeof(int32_t));
+    head::add_generated_tokens(scratch_->penalty_state_dev, k_vocab_unpadded,
+                               dev_blk->penalty_tokens, n, s);
+}
+
+const float* Inkling2Runtime::apply_single_row_penalty(const float* logits_dev,
+                                                       const head::PenaltyParams& pen, Stream s) {
+    if (!pen.active()) return logits_dev;
+    float* dst = scratch_->out(1).logits;
+    if (logits_dev != dst) {
+        CUDA_CHECK(cudaMemcpyAsync(dst, logits_dev,
+                                   static_cast<std::size_t>(k_vocab_unpadded) * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, s));
+    }
+    head::apply_penalties(dst, 1, k_vocab_unpadded, k_logits_stride, scratch_->penalty_state_dev,
+                          nullptr, pen, s);
+    return dst;
+}
+
 SpecStats Inkling2Runtime::run_plain_decode_forced(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids,
-    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel) {
+    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
+    std::span<const int32_t> prompt_ids) {
     SpecStats stats{};
     const Stream s = stream_.get();
     auto* host_blk = static_cast<MappedControlBlock*>(chain_host_.data());
     auto* dev_blk = static_cast<MappedControlBlock*>(chain_host_.device_ptr());
     const head::SamplingParams sp = make_sampling_params(sampling);
+    const head::PenaltyParams pen = make_penalty_params(sampling);
     head::SamplerRng rng{sampling.seed.value_or(0x9e3779b97f4a7c15ULL), 0};
+    init_penalty_state(pen, prompt_ids, host_blk, dev_blk, s);
 
     int pos = start_pos;
     const float* cur_logits = first_logits_dev;
@@ -87,13 +140,14 @@ SpecStats Inkling2Runtime::run_plain_decode_forced(
         }
         int32_t tok = 0;
         if (static_cast<std::size_t>(i) < sampling.forced.size()) {
-            if (i == 0) {
+            if (i == 0 || pen.active()) {
                 chain_done_[0].record(s);
                 chain_done_[0].sync();
             }
             tok = sampling.forced[static_cast<std::size_t>(i)];
         } else {
-            tok = sample_host_token(cur_logits, sp, rng, host_blk, dev_blk, chain_done_[0], s);
+            const float* eff_logits = apply_single_row_penalty(cur_logits, pen, s);
+            tok = sample_host_token(eff_logits, sp, rng, host_blk, dev_blk, chain_done_[0], s);
         }
         ++stats.generated_tokens;
         const bool keep_going = !on_tokens || on_tokens(std::span<const int32_t>(&tok, 1));
@@ -113,6 +167,9 @@ SpecStats Inkling2Runtime::run_plain_decode_forced(
             stats.finish = FinishReason::ctx_limit;
             break;
         }
+        if (pen.active()) {
+            record_penalty_tokens(std::span<const int32_t>(&tok, 1), host_blk, dev_blk, s);
+        }
         cur_logits = decode_logits(tok, pos);
         ++pos;
         state_->length = pos;
@@ -123,7 +180,8 @@ SpecStats Inkling2Runtime::run_plain_decode_forced(
 SpecStats Inkling2Runtime::run_plain_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids,
-    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel) {
+    const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
+    std::span<const int32_t> prompt_ids) {
     SEPPIA_CHECK(first_logits_dev != nullptr, "inkling2::run_plain_decode: null logits");
     if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
 
@@ -137,9 +195,9 @@ SpecStats Inkling2Runtime::run_plain_decode(
         return stats;
     }
 
-    if (!sampling.forced.empty()) {
+    if (!sampling.forced.empty() || make_penalty_params(sampling).active()) {
         return run_plain_decode_forced(first_logits_dev, start_pos, max_new_tokens, sampling,
-                                       stop_ids, on_tokens, cancel);
+                                       stop_ids, on_tokens, cancel, prompt_ids);
     }
 
     const Stream s = stream_.get();
@@ -525,7 +583,7 @@ std::size_t Inkling2Runtime::measure_decode_scratch(int max_m) {
     }
     {
         nn::Ctx m = nn::Ctx::measure();
-        nn::Sampler sampler{head::SamplingParams{1.0f, 0, 1.0f, 0.0f}};
+        nn::Sampler sampler{head::SamplingParams{1.0f, 0, 1.0f, 0.0f, 0.0f}};
         head::Workspace hws{};
         hws.counters = measure_counter_sentinel();
         hws.counter_bytes = 256;

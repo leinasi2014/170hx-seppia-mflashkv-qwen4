@@ -30,6 +30,10 @@ struct ClientDisconnected final : std::exception {
     const char* what() const noexcept override { return "client disconnected"; }
 };
 
+struct RequestTimedOut final : std::exception {
+    const char* what() const noexcept override { return "request timed out"; }
+};
+
 class SseTransport final {
   public:
     SseTransport(httplib::DataSink& sink, std::atomic<bool>& cancelled)
@@ -111,12 +115,21 @@ struct StreamState {
 };
 
 void pump(Exchange& x, const std::function<bool()>& is_gone,
-          const std::function<void(std::vector<text::Delta>&)>& emit) {
+          const std::function<void(std::vector<text::Delta>&)>& emit,
+          std::optional<Clock::time_point> deadline) {
     Clock::time_point last_check = Clock::now();
     std::vector<text::Delta> deltas;
     for (;;) {
-        JobBatch batch = x.job->take(k_poll_interval);
+        auto wait = k_poll_interval;
+        if (deadline.has_value()) {
+            const Clock::time_point now_before = Clock::now();
+            if (now_before >= *deadline) throw RequestTimedOut{};
+            const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now_before);
+            wait = std::min(wait, std::max(std::chrono::milliseconds(1), rem));
+        }
+        JobBatch batch = x.job->take(wait);
         const Clock::time_point now = Clock::now();
+        if (deadline.has_value() && now >= *deadline) throw RequestTimedOut{};
         if (now - last_check >= k_poll_interval) {
             last_check = now;
             if (is_gone()) throw ClientDisconnected{};
@@ -135,6 +148,13 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
         if (!deltas.empty()) emit(deltas);
         if (x.parser.finish_reason().has_value()) break;
     }
+}
+
+void log_timeout(const Exchange& x) {
+    char fields[192];
+    std::snprintf(fields, sizeof(fields), "id=%s tokens=%d reason=request_timeout",
+                  x.job->id.c_str(), x.parser.num_tokens());
+    log::emit("cancel", fields);
 }
 
 void log_completion(const Exchange& x) {
@@ -172,6 +192,7 @@ ChatService::ChatService(Engine& engine, const text::ChatFormat& fmt, ServerOpti
       max_model_len_(options.max_model_len > 0
                          ? std::min(options.max_model_len, engine.max_ctx_tokens())
                          : engine.max_ctx_tokens()),
+      request_timeout_s_(options.request_timeout_s > 0.0 ? options.request_timeout_s : 0.0),
       sampling_defaults_(options.sampling),
       image_options_([&] {
           ImageOptions img = options.images;
@@ -264,19 +285,36 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
     text::StreamOptions stream_opts;
     stream_opts.stop = std::move(request.stop);
     stream_opts.accumulate = !request.stream;
+    stream_opts.tool_param_types = std::move(request.tool_param_types);
     text::StreamParser parser = fmt_.parser(request.prefill_ids, std::move(stream_opts));
     auto x = std::make_shared<Exchange>(std::move(job), std::move(parser), request.stream,
                                         request.include_usage);
+    const std::optional<Clock::time_point> deadline =
+        request_timeout_s_ > 0.0
+            ? std::optional<Clock::time_point>(
+                  x->job->submitted_at +
+                  std::chrono::duration_cast<Clock::duration>(
+                      std::chrono::duration<double>(request_timeout_s_)))
+            : std::nullopt;
 
     if (!x->stream) {
         try {
-            pump(*x, [&req] { return req.is_connection_closed(); }, [](std::vector<text::Delta>&) {});
+            pump(*x, [&req] { return req.is_connection_closed(); }, [](std::vector<text::Delta>&) {},
+                 deadline);
         } catch (const ClientDisconnected&) {
             scheduler_.withdraw(x->job);
             log_disconnect(*x);
             res.set_header("Connection", "close");
             send_error(res, 500, "client disconnected");
             return;
+        } catch (const RequestTimedOut&) {
+            scheduler_.withdraw(x->job);
+            log_timeout(*x);
+            send_error(res, 504, "request timed out");
+            return;
+        } catch (...) {
+            scheduler_.withdraw(x->job);
+            throw;
         }
         log_completion(*x);
         if (x->failure.has_value()) {
@@ -294,7 +332,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
     res.set_header("Cache-Control", "no-cache");
     res.set_chunked_content_provider(
         "text/event-stream",
-        [this, state](std::size_t, httplib::DataSink& sink) -> bool {
+        [this, state, deadline](std::size_t, httplib::DataSink& sink) -> bool {
             try {
                 if (state->started.exchange(true, std::memory_order_acq_rel)) {
                     sink.done();
@@ -313,11 +351,23 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                                      ex.job->id, ex.created, model_id_, delta_json(d), std::nullopt,
                                      ex.include_usage, ex.parser.num_tokens()))));
                              }
-                         });
+                         },
+                         deadline);
                 } catch (const ClientDisconnected&) {
                     scheduler_.withdraw(ex.job);
                     log_disconnect(ex);
                     return false;
+                } catch (const RequestTimedOut&) {
+                    scheduler_.withdraw(ex.job);
+                    log_timeout(ex);
+                    try {
+                        transport.write(sse_frame(dump(error_body(504, "request timed out"))));
+                        transport.write(sse_frame("[DONE]"));
+                    } catch (const ClientDisconnected&) {
+                        return false;
+                    }
+                    sink.done();
+                    return true;
                 }
                 log_completion(ex);
                 try {

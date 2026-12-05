@@ -377,6 +377,536 @@ void test_long_stream_stability(const ChatFormat& fmt) {
   SEPPIA_TEST_CHECK(arg_bytes >= 50000);
 }
 
+constexpr const char* k_qwen4_gguf_template = R"JINJA({%- macro render_content(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is iterable and content is not mapping -%}
+        {%- for item in content -%}
+            {%- if item is string -%}
+                {{- item -}}
+            {%- elif item.get('type') == 'text' -%}
+                {{- item.get('text', '') | default('', true) -}}
+            {%- elif item.get('type') in ('image', 'image_url') -%}
+                {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
+            {%- elif item.get('type') in ('video', 'video_url') -%}
+                {{- '<|vision_start|><|video_pad|><|vision_end|>' -}}
+            {%- elif item.get('type') in ('audio', 'audio_url') -%}
+                {{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}
+            {%- else -%}
+                {{- raise_exception('Unexpected content part type ' ~ item.get('type') ~ '. Supported types are text, image, image_url, video, video_url, audio and audio_url.') -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif content is not none -%}
+        {{- content | tojson -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro render_reasoning(reasoning) -%}
+    {%- if reasoning is string -%}
+        {{- reasoning -}}
+    {%- elif reasoning is iterable and reasoning is not mapping -%}
+        {%- for item in reasoning -%}
+            {%- if item is string -%}
+                {{- item -}}
+            {%- elif item.get('type') in (none, 'text') -%}
+                {{- item.get('text', '') | default('', true) -}}
+            {%- else -%}
+                {{- item | tojson -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif reasoning is not none -%}
+        {{- reasoning | tojson -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro render_tools(tools) -%}
+    {{- '# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
+    {%- for tool in tools -%}
+        {%- if tool is not mapping -%}
+            {{- raise_exception('Unexpected tool spec ' ~ tool ~ '. Expected a function schema dict.') -}}
+        {%- elif tool.get('type') == 'function' and 'function' in tool -%}
+            {{- tool | tojson -}}
+        {%- elif 'function' in tool -%}
+            {{- ({'type': 'function', 'function': tool['function']}) | tojson -}}
+        {%- else -%}
+            {{- ({'type': 'function', 'function': tool}) | tojson -}}
+        {%- endif -%}
+        {{- '\n' -}}
+    {%- endfor -%}
+    {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n' -}}
+    {{- '<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>' -}}
+{%- endmacro -%}
+{%- macro render_tool_calls(tool_calls) -%}
+    {%- for tool_call in tool_calls -%}
+        {%- if tool_call.function is mapping -%}
+            {%- set name = tool_call.function.get('name', '') -%}
+            {%- set arguments = tool_call.function.get('arguments') -%}
+        {%- else -%}
+            {%- set name = tool_call.get('name', '') -%}
+            {%- set arguments = tool_call.get('arguments') -%}
+        {%- endif -%}
+        {{- '<tool_call>\n<function=' ~ name ~ '>\n' -}}
+        {%- if arguments is mapping -%}
+            {%- for arg_name, arg_value in arguments | items -%}
+                {{- '<parameter=' ~ (arg_name if arg_name is string else arg_name | tojson) ~ '>\n' -}}
+                {{- arg_value if arg_value is string else arg_value | tojson -}}
+                {{- '\n</parameter>\n' -}}
+            {%- endfor -%}
+        {%- elif arguments is not none and (arguments is not string or (arguments | trim) != '')  -%}
+            {{- raise_exception('Unexpected argument types. Expected dict.') -}}
+        {%- endif -%}
+        {{- '</function>\n</tool_call>' -}}
+    {%- endfor -%}
+{%- endmacro -%}
+{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- if enable_thinking is not none and enable_thinking is not boolean -%}
+    {{- raise_exception('Unexpected enable_thinking ' ~ enable_thinking ~ '. Expected true, false or none.') -}}
+{%- endif -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}
+{%- endif -%}
+{%- if enable_thinking is none -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- elif enable_thinking -%}
+    {%- if reasoning_effort == 'off' -%}
+        {{- raise_exception('Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.') -}}
+    {%- endif -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- else -%}
+    {%- if reasoning_effort is not none and reasoning_effort != 'off' -%}
+        {{- raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' ~ reasoning_effort ~ '.') -}}
+    {%- endif -%}
+    {%- set effort = 'off' -%}
+{%- endif -%}
+{%- set preserve_thinking = preserve_thinking | default(true) -%}
+{%- if preserve_thinking is not none and preserve_thinking is not boolean -%}
+    {{- raise_exception('Unexpected preserve_thinking ' ~ preserve_thinking ~ '. Expected true, false or none.') -}}
+{%- endif -%}
+{%- set preserve_thinking = true if preserve_thinking is none else preserve_thinking -%}
+{{- '<|im_start|>system\n' + 'Reasoning effort is set to ' + effort + '.' -}}
+{%- if tools -%}
+    {{- '\n\n' -}}
+    {{- render_tools(tools) -}}
+{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- set order = namespace(messages=[], call_ids=[], pending=[], unresolved=false) -%}
+{%- for message in messages + [none] -%}
+    {%- if message is none or message.get('role') != 'tool' -%}
+        {%- if not order.unresolved -%}
+            {%- set order.pending = order.pending | sort(attribute='position') -%}
+        {%- endif -%}
+        {%- for item in order.pending -%}
+            {%- set order.messages = order.messages + [item.message] -%}
+        {%- endfor -%}
+        {%- set order.pending = [] -%}
+        {%- set order.unresolved = false -%}
+        {%- if message is not none -%}
+            {%- if message.get('role') == 'assistant' -%}
+                {%- set order.call_ids = [] -%}
+                {%- for call in message.get('tool_calls') or [] -%}
+                    {%- if call is mapping and call.get('id') is not none -%}
+                        {%- set order.call_ids = order.call_ids + [call.id | string] -%}
+                    {%- endif -%}
+                {%- endfor -%}
+            {%- endif -%}
+            {%- set order.messages = order.messages + [message] -%}
+        {%- endif -%}
+    {%- else -%}
+        {%- set content = message.get('content') -%}
+        {%- if content is iterable and content is not string and content is not mapping -%}
+            {%- for part in content -%}
+                {%- if part is not string and (part is not mapping or part.get('type') != 'text') -%}
+                    {%- set order.unresolved = true -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- elif content is not none and content is not string -%}
+            {%- set order.unresolved = true -%}
+        {%- endif -%}
+        {%- set cid = message.get('tool_call_id') -%}
+        {%- set match = namespace(position=none) -%}
+        {%- for call_id in order.call_ids -%}
+            {%- if cid is not none and call_id == (cid | string) and match.position is none -%}
+                {%- set match.position = loop.index0 -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- if match.position is none -%}
+            {%- set order.unresolved = true -%}
+        {%- endif -%}
+        {%- set order.pending = order.pending + [{'position': match.position, 'message': message}] -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- set messages = order.messages -%}
+{%- set ns = namespace(last_user=-1) -%}
+{%- if not preserve_thinking -%}
+    {%- for message in messages -%}
+        {%- if message.get('role') == 'user' -%}
+            {%- set ns.last_user = loop.index0 -%}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}
+    {%- if role in ('system', 'user') -%}
+        {{- '<|im_start|>' + role + '\n' + render_content(message.get('content')) + '<|im_end|>\n' -}}
+    {%- elif role == 'assistant' -%}
+        {%- if not preserve_thinking and loop.index0 < ns.last_user -%}
+            {%- set reasoning = '' -%}
+        {%- elif 'reasoning_content' in message -%}
+            {%- set reasoning = render_reasoning(message['reasoning_content']) | trim -%}
+        {%- elif 'reasoning' in message -%}
+            {%- set reasoning = render_reasoning(message['reasoning']) | trim -%}
+        {%- else -%}
+            {%- set reasoning = '' -%}
+        {%- endif -%}
+        {%- set content = render_content(message.get('content')) | trim -%}
+        {{- '<|im_start|>assistant\n<think>' -}}
+        {%- if effort == 'off' and not reasoning -%}
+            {{- '</think>' -}}
+            {%- set think_completion = '' -%}
+        {%- else -%}
+            {%- set think_completion = reasoning + '</think>' -%}
+        {%- endif -%}
+        {%- generation -%}
+        {{- think_completion + content -}}
+        {%- if message.get('tool_calls') -%}
+            {{- render_tool_calls(message['tool_calls']) -}}
+        {%- endif -%}
+        {{- '<|im_end|>' -}}
+        {%- endgeneration -%}
+        {{- '\n' -}}
+    {%- elif role == 'tool' -%}
+        {{- '<|im_start|>tool\n' + render_content(message.get('content')) + '\n<|im_end|>\n' -}}
+    {%- else -%}
+        {{- raise_exception('Unexpected message role ' ~ message.get('role') ~ '. Supported roles are system, developer, user, assistant and tool.') -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+    {{- '<think>' -}}
+    {%- if effort == 'off' -%}
+        {{- '</think>' -}}
+    {%- endif -%}
+{%- endif -%}
+)JINJA";
+
+ChatFormat make_qwen4_format() {
+  Json vocab = Json::object();
+  std::int32_t next_cp = 256;
+  for (int b = 0; b < 256; ++b) {
+    const bool visible = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+    vocab[unicode::codepoint_to_utf8(visible ? b : next_cp++)] = b;
+  }
+  Json added = Json::array();
+  std::int32_t next_id = 256;
+  const auto add = [&](std::string_view content) {
+    added.push_back({{"id", next_id++},
+                     {"content", std::string(content)},
+                     {"single_word", false},
+                     {"lstrip", false},
+                     {"rstrip", false},
+                     {"normalized", false},
+                     {"special", true}});
+  };
+  add("<|endoftext|>");
+  add("<|im_start|>");
+  add("<|im_end|>");
+  add("<|vision_start|>");
+  add("<|vision_end|>");
+  add("<|image_pad|>");
+  add("<tool_call>");
+  add("</tool_call>");
+  add("<tool_response>");
+  add("</tool_response>");
+  add("<think>");
+  add("</think>");
+
+  Json root = {
+      {"normalizer", nullptr},
+      {"pre_tokenizer",
+       {{"type", "Sequence"},
+        {"pretokenizers",
+         Json::array({{{"type", "Split"},
+                       {"pattern", {{"Regex", std::string(k_split_pattern)}}},
+                       {"behavior", "Isolated"},
+                       {"invert", false}},
+                      {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}}})}}},
+      {"decoder", {{"type", "ByteLevel"}}},
+      {"added_tokens", added},
+      {"model",
+       {{"type", "BPE"},
+        {"ignore_merges", true},
+        {"byte_fallback", false},
+        {"dropout", nullptr},
+        {"vocab", vocab},
+        {"merges", Json::array()}}},
+  };
+  return ChatFormat::from_parts(Tokenizer::from_json(root.dump()), k_qwen4_gguf_template);
+}
+
+void test_qwen4_jinja_and_tool_choice() {
+  const ChatFormat fmt = make_qwen4_format();
+  const int32_t think_start = *fmt.tokenizer().token_id("<think>");
+  const int32_t think_end = *fmt.tokenizer().token_id("</think>");
+  using OJson = nlohmann::ordered_json;
+
+  const OJson tools = OJson::array({
+      {{"type", "function"},
+       {"function",
+        {{"name", "get_weather"},
+         {"description", "Get current weather"},
+         {"parameters",
+          {{"type", "object"},
+           {"properties",
+            {{"city", {{"type", "string"}}},
+             {"days", {{"type", "integer"}}},
+             {"zip_code", {{"type", "string"}}}}},
+           {"required", OJson::array({"city"})}}}}}},
+      {{"type", "function"},
+       {"function",
+        {{"name", "calc"},
+         {"description", "Evaluate math"},
+         {"parameters", {{"type", "object"}, {"properties", {{"expr", {{"type", "string"}}}}}}}}}},
+  });
+
+  {
+    const OJson msgs = OJson::array({{{"role", "user"}, {"content", "Weather in Tokyo?"}}});
+    ChatOptions opts;
+    const RenderedPrompt r = fmt.render(msgs, tools, opts);
+    SEPPIA_TEST_CHECK(r.text.find("Reasoning effort is set to high.") != std::string::npos);
+    SEPPIA_TEST_CHECK(r.text.find("<tools>\n") != std::string::npos);
+    SEPPIA_TEST_CHECK(r.text.find("\"get_weather\"") != std::string::npos);
+    SEPPIA_TEST_CHECK(r.text.find("\"calc\"") != std::string::npos);
+    SEPPIA_TEST_CHECK(r.text.find("<tool_call>\n<function={function-name}>") != std::string::npos);
+    SEPPIA_TEST_CHECK(r.text.ends_with("<|im_start|>assistant\n<think>"));
+    SEPPIA_TEST_EQ(r.prefill_ids.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(r.prefill_ids[0], think_start);
+  }
+
+  {
+    const OJson msgs = OJson::array({{{"role", "user"}, {"content", "hi"}}});
+    ChatOptions opts;
+    opts.reasoning_effort = "off";
+    const RenderedPrompt r = fmt.render(msgs, nullptr, opts);
+    SEPPIA_TEST_CHECK(r.text.find("Reasoning effort is set to off.") != std::string::npos);
+    SEPPIA_TEST_CHECK(r.text.ends_with("<|im_start|>assistant\n<think></think>"));
+    SEPPIA_TEST_EQ(r.prefill_ids.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(r.prefill_ids[0], think_start);
+    SEPPIA_TEST_EQ(r.prefill_ids[1], think_end);
+
+    opts.reasoning_effort = "low";
+    SEPPIA_TEST_CHECK(fmt.render(msgs, nullptr, opts).text.find("Reasoning effort is set to low.") !=
+                      std::string::npos);
+    opts.reasoning_effort = "max";
+    SEPPIA_TEST_CHECK(fmt.render(msgs, nullptr, opts).text.find("Reasoning effort is set to xhigh.") !=
+                      std::string::npos);
+
+    ChatOptions conflict;
+    conflict.enable_thinking = true;
+    conflict.enable_thinking_explicit = true;
+    conflict.reasoning_effort = "off";
+    bool threw = false;
+    try {
+      (void)fmt.render(msgs, nullptr, conflict);
+    } catch (const ChatError&) {
+      threw = true;
+    }
+    SEPPIA_TEST_CHECK(threw);
+  }
+
+  {
+    const OJson msgs = OJson::array({
+        {{"role", "user"}, {"content", "Check Tokyo and Paris"}},
+        {{"role", "assistant"},
+         {"content", nullptr},
+         {"reasoning_content", "Call both tools"},
+         {"tool_calls",
+          OJson::array({
+              {{"id", "c1"}, {"type", "function"}, {"function", {{"name", "get_weather"}, {"arguments", R"({"city":"Tokyo","days":2})"}}}},
+              {{"id", "c2"}, {"type", "function"}, {"function", {{"name", "get_weather"}, {"arguments", R"({"city":"Paris","days":1})"}}}},
+          })}},
+        {{"role", "tool"}, {"tool_call_id", "c2"}, {"content", "Paris: 18C"}},
+        {{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "Tokyo: 22C"}},
+    });
+    const RenderedPrompt r = fmt.render(msgs, tools, ChatOptions{});
+    SEPPIA_TEST_CHECK(r.text.find("<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call>") != std::string::npos);
+    SEPPIA_TEST_CHECK(r.text.find("<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n1\n</parameter>\n</function>\n</tool_call>") != std::string::npos);
+    const std::size_t pos_tokyo = r.text.find("<|im_start|>tool\nTokyo: 22C\n<|im_end|>\n");
+    const std::size_t pos_paris = r.text.find("<|im_start|>tool\nParis: 18C\n<|im_end|>\n");
+    SEPPIA_TEST_CHECK(pos_tokyo != std::string::npos && pos_paris != std::string::npos && pos_tokyo < pos_paris);
+  }
+
+  {
+    const OJson msgs = OJson::array({{{"role", "user"}, {"content", "hi"}}});
+    ChatOptions none_opts;
+    none_opts.tool_choice = "none";
+    const RenderedPrompt r_none = fmt.render(msgs, tools, none_opts);
+    SEPPIA_TEST_CHECK(r_none.text.find("<tools>") == std::string::npos);
+
+    ChatOptions req_opts;
+    req_opts.tool_choice = "required";
+    const RenderedPrompt r_req = fmt.render(msgs, tools, req_opts);
+    SEPPIA_TEST_CHECK(r_req.text.find("<tools>") != std::string::npos);
+    SEPPIA_TEST_CHECK(r_req.text.find("must call at least one") != std::string::npos);
+
+    bool threw_empty_req = false;
+    try {
+      (void)fmt.render(msgs, nullptr, req_opts);
+    } catch (const ChatError& e) {
+      threw_empty_req = (e.param == "tool_choice");
+    }
+    SEPPIA_TEST_CHECK(threw_empty_req);
+
+    ChatOptions fn_opts;
+    fn_opts.tool_choice = OJson{{"type", "function"}, {"function", {{"name", "get_weather"}}}};
+    const RenderedPrompt r_fn = fmt.render(msgs, tools, fn_opts);
+    SEPPIA_TEST_CHECK(r_fn.text.find("\"get_weather\"") != std::string::npos);
+    SEPPIA_TEST_CHECK(r_fn.text.find("\"calc\"") == std::string::npos);
+    SEPPIA_TEST_CHECK(r_fn.text.find("get_weather") != std::string::npos);
+
+    ChatOptions bad_fn;
+    bad_fn.tool_choice = OJson{{"type", "function"}, {"function", {{"name", "missing_tool"}}}};
+    bool threw_missing = false;
+    try {
+      (void)fmt.render(msgs, tools, bad_fn);
+    } catch (const ChatError& e) {
+      threw_missing = (e.param == "tool_choice");
+    }
+    SEPPIA_TEST_CHECK(threw_missing);
+
+    ChatOptions bad_type;
+    bad_type.tool_choice = 42;
+    bool threw_type = false;
+    try {
+      (void)fmt.render(msgs, tools, bad_type);
+    } catch (const ChatError& e) {
+      threw_type = (e.param == "tool_choice");
+    }
+    SEPPIA_TEST_CHECK(threw_type);
+  }
+}
+
+void test_qwen4_tool_call_parser() {
+  const ChatFormat fmt = make_qwen4_format();
+  const int32_t think_start = *fmt.tokenizer().token_id("<think>");
+  const int32_t think_end = *fmt.tokenizer().token_id("</think>");
+  const int32_t tc_open = *fmt.tokenizer().token_id("<tool_call>");
+  const int32_t tc_close = *fmt.tokenizer().token_id("</tool_call>");
+  const int32_t im_end = *fmt.tokenizer().token_id("<|im_end|>");
+
+  ToolParamTypes param_types;
+  param_types["write_code"]["zip_code"] = "string";
+  param_types["write_code"]["code"] = "string";
+  param_types["write_code"]["count"] = "integer";
+  param_types["write_code"]["ratio"] = "number";
+  param_types["write_code"]["dry_run"] = "boolean";
+  param_types["write_code"]["meta"] = "object";
+  param_types["write_code"]["tags"] = "array";
+
+  {
+    int n = 0;
+    StreamOptions opts;
+    opts.tool_param_types = param_types;
+    opts.id_factory = [&n] { return "call_q4_" + std::to_string(n++); };
+
+    std::vector<int32_t> ids;
+    append_ids(ids, raw_bytes_to_ids("Let's plan using "));
+    ids.push_back(tc_open);
+    append_ids(ids, raw_bytes_to_ids(" inside think"));
+    ids.push_back(tc_close);
+    ids.push_back(think_end);
+    append_ids(ids, raw_bytes_to_ids("\n\n"));
+    ids.push_back(tc_open);
+    append_ids(ids, raw_bytes_to_ids(
+                        "\n<function=write_code>\n"
+                        "<parameter=zip_code>\n01234\n</parameter>\n"
+                        "<parameter=code>\n  def f():\n      return \"a\\nb\" # </function>\n</parameter>\n"
+                        "<parameter=count>\n7\n</parameter>\n"
+                        "<parameter=ratio>\n0.25\n</parameter>\n"
+                        "<parameter=dry_run>\ntrue\n</parameter>\n"
+                        "<parameter=meta>\n{\"k\": [1, null, false]}\n</parameter>\n"
+                        "<parameter=tags>\n[\"x\", \"y\"]\n</parameter>\n"
+                        "</function>\n"));
+    ids.push_back(tc_close);
+    append_ids(ids, raw_bytes_to_ids("\n"));
+    ids.push_back(tc_open);
+    append_ids(ids, raw_bytes_to_ids("\n<function=get_time>\n</function>\n"));
+    ids.push_back(tc_close);
+    ids.push_back(im_end);
+
+    StreamParser p = fmt.parser(std::array<int32_t, 1>{think_start}, opts);
+    std::vector<Delta> deltas;
+    for (const int32_t id : ids) p.feed(id, deltas);
+    p.finish(deltas);
+    const Completion r = p.result();
+    SEPPIA_TEST_EQ(r.reasoning_content, "Let's plan using <tool_call> inside think</tool_call>");
+    SEPPIA_TEST_CHECK(r.content.empty());
+    SEPPIA_TEST_EQ(*r.finish_reason, "tool_calls");
+    SEPPIA_TEST_EQ(r.tool_calls.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(r.tool_calls[0].id, "call_q4_0");
+    SEPPIA_TEST_EQ(r.tool_calls[0].name, "write_code");
+    const Json parsed0 = Json::parse(r.tool_calls[0].arguments);
+    SEPPIA_TEST_EQ(parsed0.at("zip_code").get<std::string>(), std::string("01234"));
+    SEPPIA_TEST_EQ(parsed0.at("code").get<std::string>(),
+                   std::string("  def f():\n      return \"a\\nb\" # </function>"));
+    SEPPIA_TEST_EQ(parsed0.at("count").get<int>(), 7);
+    SEPPIA_TEST_CHECK(parsed0.at("ratio").get<double>() == 0.25);
+    SEPPIA_TEST_EQ(parsed0.at("dry_run").get<bool>(), true);
+    SEPPIA_TEST_EQ(parsed0.at("meta").at("k")[0].get<int>(), 1);
+    SEPPIA_TEST_CHECK(parsed0.at("meta").at("k")[1].is_null());
+    SEPPIA_TEST_EQ(parsed0.at("tags").size(), std::size_t{2});
+
+    SEPPIA_TEST_EQ(r.tool_calls[1].id, "call_q4_1");
+    SEPPIA_TEST_EQ(r.tool_calls[1].name, "get_time");
+    SEPPIA_TEST_EQ(r.tool_calls[1].arguments, "{}");
+
+    int tc_delta_count = 0;
+    for (const Delta& d : deltas) {
+      if (d.tool_call) {
+        SEPPIA_TEST_EQ(d.tool_call->index, tc_delta_count);
+        SEPPIA_TEST_CHECK(d.tool_call->id.has_value());
+        SEPPIA_TEST_CHECK(d.tool_call->name.has_value());
+        ++tc_delta_count;
+      }
+    }
+    SEPPIA_TEST_EQ(tc_delta_count, 2);
+  }
+
+  {
+    int n = 0;
+    StreamOptions opts;
+    opts.id_factory = [&n] { return "call_plain_" + std::to_string(n++); };
+    std::vector<int32_t> ids = raw_bytes_to_ids(
+        "Sure.\n<tool_call>\n<function=add>\n<parameter=a>\n10\n</parameter>\n"
+        "<parameter=b>\n20\n</parameter>\n</function>\n</tool_call>");
+    ids.push_back(im_end);
+    const Completion r = fmt.parse(ids, std::array<int32_t, 2>{think_start, think_end}, opts);
+    SEPPIA_TEST_EQ(r.content, "Sure.\n");
+    SEPPIA_TEST_EQ(*r.finish_reason, "tool_calls");
+    SEPPIA_TEST_EQ(r.tool_calls.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(r.tool_calls[0].name, "add");
+    const Json parsed = Json::parse(r.tool_calls[0].arguments);
+    SEPPIA_TEST_EQ(parsed.at("a").get<int>(), 10);
+    SEPPIA_TEST_EQ(parsed.at("b").get<int>(), 20);
+  }
+
+  {
+    int n = 0;
+    StreamOptions opts;
+    opts.id_factory = [&n] { return "call_json_" + std::to_string(n++); };
+    std::vector<int32_t> ids = {tc_open};
+    append_ids(ids, raw_bytes_to_ids(R"({"name":"calc","arguments":{"expr":"2+2","n":4}})"));
+    ids.push_back(tc_close);
+    ids.push_back(im_end);
+    const Completion r = fmt.parse(ids, std::array<int32_t, 2>{think_start, think_end}, opts);
+    SEPPIA_TEST_CHECK(r.content.empty());
+    SEPPIA_TEST_EQ(*r.finish_reason, "tool_calls");
+    SEPPIA_TEST_EQ(r.tool_calls.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(r.tool_calls[0].name, "calc");
+    const Json parsed = Json::parse(r.tool_calls[0].arguments);
+    SEPPIA_TEST_EQ(parsed.at("expr").get<std::string>(), std::string("2+2"));
+    SEPPIA_TEST_EQ(parsed.at("n").get<int>(), 4);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -388,5 +918,7 @@ int main() {
     test_tool_calls(fmt);
     test_stop_strings(fmt);
     test_long_stream_stability(fmt);
+    test_qwen4_jinja_and_tool_choice();
+    test_qwen4_tool_call_parser();
   });
 }

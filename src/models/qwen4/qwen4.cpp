@@ -598,6 +598,15 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
                 : 0;
         const std::size_t o_ptok =
             st.head ? b.add("prop_tok", k_max_decode_m * sizeof(int32_t), k_align) : 0;
+        const std::size_t o_pstate =
+            st.head ? b.add("pen_state",
+                            static_cast<std::size_t>(model_.vocab_size) * sizeof(uint32_t), k_align)
+                    : 0;
+        const std::size_t o_ptok_buf =
+            st.head
+                ? b.add("pen_tok", static_cast<std::size_t>(State::k_penalty_chunk) * sizeof(int32_t),
+                        k_align)
+                : 0;
         const std::size_t o_taps = taps_b > 0 ? b.add("taps", taps_b, k_align) : 0;
         const std::size_t o_mws =
             mwb.scratch_bytes > 0 ? b.add("moe_ws", mwb.scratch_bytes, k_align) : 0;
@@ -642,6 +651,9 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
             state_->verify_resid =
                 spec_enabled ? reinterpret_cast<float*>(st.fixed_io_arena.at(o_vr)) : nullptr;
             state_->dev_prop_tokens = reinterpret_cast<int32_t*>(st.fixed_io_arena.at(o_ptok));
+            state_->dev_penalty_state = reinterpret_cast<uint32_t*>(st.fixed_io_arena.at(o_pstate));
+            state_->dev_penalty_tokens =
+                reinterpret_cast<int32_t*>(st.fixed_io_arena.at(o_ptok_buf));
             state_->dev_taps =
                 taps_b > 0 ? reinterpret_cast<uint16_t*>(st.fixed_io_arena.at(o_taps)) : nullptr;
         }
@@ -659,8 +671,10 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
 
     {
         const cuda::ScopedDevice guard(state_->head().spec.device);
-        auto pinned = cuda::try_pin(4096);
-        state_->io_pinned = pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(4096);
+        constexpr std::size_t k_io_pinned_bytes = 8192;
+        auto pinned = cuda::try_pin(k_io_pinned_bytes);
+        state_->io_pinned =
+            pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(k_io_pinned_bytes);
         std::byte* p = state_->io_pinned.data();
         state_->host_tokens_pinned = reinterpret_cast<int32_t*>(p);
         state_->host_pos_pinned = reinterpret_cast<int64_t*>(p + 64);
@@ -668,6 +682,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->host_accept_pinned = reinterpret_cast<kernels::head::AcceptResult*>(p + 192);
         state_->host_draft_count_pinned = reinterpret_cast<int32_t*>(p + 256);
         state_->host_draft_tokens_pinned = reinterpret_cast<int32_t*>(p + 320);
+        state_->host_penalty_tokens_pinned = reinterpret_cast<int32_t*>(p + 4096);
     }
 
     if (state_->has_ple) {

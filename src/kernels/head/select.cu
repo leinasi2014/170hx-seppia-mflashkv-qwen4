@@ -228,6 +228,81 @@ residual_fallback_kernel(const float* __restrict__ p, int vocab, const float* __
     }
 }
 
+constexpr uint32_t k_pen_prompt_bit = 0x80000000u;
+constexpr uint32_t k_pen_count_mask = 0x7fffffffu;
+
+__global__ void __launch_bounds__(256)
+mark_prompt_tokens_kernel(uint32_t* __restrict__ state, int vocab,
+                          const int32_t* __restrict__ tokens, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const int32_t tok = tokens[i];
+    if (tok >= 0 && tok < vocab) atomicOr(&state[tok], k_pen_prompt_bit);
+}
+
+__global__ void __launch_bounds__(256)
+add_generated_tokens_kernel(uint32_t* __restrict__ state, int vocab,
+                            const int32_t* __restrict__ tokens, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const int32_t tok = tokens[i];
+    if (tok < 0 || tok >= vocab) return;
+    uint32_t prev = state[tok];
+    for (;;) {
+        const uint32_t c = prev & k_pen_count_mask;
+        if (c == k_pen_count_mask) break;
+        const uint32_t next = (prev & k_pen_prompt_bit) | (c + 1u);
+        const uint32_t old = atomicCAS(&state[tok], prev, next);
+        if (old == prev) break;
+        prev = old;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+apply_penalties_kernel(float* __restrict__ logits, int rows, int vocab, int64_t stride,
+                       const uint32_t* __restrict__ state,
+                       const int32_t* __restrict__ draft_tokens, PenaltyParams p) {
+    __shared__ int32_t s_draft[k_fast_max_rows];
+    if (threadIdx.x < k_fast_max_rows) {
+        s_draft[threadIdx.x] =
+            (draft_tokens != nullptr && static_cast<int>(threadIdx.x) < rows - 1)
+                ? draft_tokens[threadIdx.x]
+                : -1;
+    }
+    __syncthreads();
+
+    const int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= vocab) return;
+
+    const uint32_t st = state[v];
+    const bool in_prompt = (st & k_pen_prompt_bit) != 0u;
+    uint32_t gen_cnt = st & k_pen_count_mask;
+
+    bool in_draft = false;
+    if (draft_tokens != nullptr) {
+        for (int r = 1; r < rows; ++r) {
+            if (s_draft[r - 1] == v) in_draft = true;
+        }
+    }
+    if (!in_prompt && gen_cnt == 0u && !in_draft) return;
+
+    const bool has_rep = p.repetition != 1.0f;
+    const float inv_rep = has_rep ? (1.0f / p.repetition) : 1.0f;
+    for (int r = 0; r < rows; ++r) {
+        if (r > 0 && draft_tokens != nullptr && s_draft[r - 1] == v && gen_cnt < k_pen_count_mask) {
+            ++gen_cnt;
+        }
+        if (!in_prompt && gen_cnt == 0u) continue;
+        float* ptr = logits + static_cast<std::size_t>(r) * stride + v;
+        float x = *ptr;
+        if (has_rep) x = (x > 0.0f) ? (x * inv_rep) : (x * p.repetition);
+        if (gen_cnt > 0u) {
+            x -= p.presence + p.frequency * static_cast<float>(gen_cnt);
+        }
+        *ptr = x;
+    }
+}
+
 }  // namespace
 
 namespace detail {
@@ -367,6 +442,44 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
         <<<dim3(static_cast<unsigned>(k_fast_parts), 1u), k_fast, 0, stream>>>(
             scratch.resid_f32, vocab, vocab, k_fast_parts, 0.0f, 0.0f, 1.0f, rng.seed,
             rng.counter++, wv.select, wv.select_done, &out->next, nullptr);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void mark_prompt_tokens(uint32_t* penalty_state, int vocab, const int32_t* tokens_dev, int count,
+                        Stream stream) {
+    SEPPIA_CHECK(vocab > 0 && count >= 0, "head::mark_prompt_tokens: invalid dimensions");
+    if (count == 0) return;
+    SEPPIA_CHECK(penalty_state != nullptr && tokens_dev != nullptr,
+                 "head::mark_prompt_tokens: null pointer");
+    mark_prompt_tokens_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
+        penalty_state, vocab, tokens_dev, count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void add_generated_tokens(uint32_t* penalty_state, int vocab, const int32_t* tokens_dev, int count,
+                          Stream stream) {
+    SEPPIA_CHECK(vocab > 0 && count >= 0, "head::add_generated_tokens: invalid dimensions");
+    if (count == 0) return;
+    SEPPIA_CHECK(penalty_state != nullptr && tokens_dev != nullptr,
+                 "head::add_generated_tokens: null pointer");
+    add_generated_tokens_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
+        penalty_state, vocab, tokens_dev, count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void apply_penalties(float* logits, int rows, int vocab, int64_t logits_stride_elems,
+                     const uint32_t* penalty_state, const int32_t* draft_tokens,
+                     const PenaltyParams& params, Stream stream) {
+    SEPPIA_CHECK(rows >= 0 && vocab > 0 && logits_stride_elems >= vocab,
+                 "head::apply_penalties: invalid dimensions");
+    if (rows == 0 || !params.active()) return;
+    SEPPIA_CHECK(logits != nullptr && penalty_state != nullptr,
+                 "head::apply_penalties: null pointer");
+    SEPPIA_CHECK(draft_tokens == nullptr || rows <= k_fast_max_rows,
+                 "head::apply_penalties: draft_tokens requires rows <= k_fast_max_rows");
+    SEPPIA_CHECK(params.repetition > 0.0f, "head::apply_penalties: repetition must be > 0");
+    apply_penalties_kernel<<<static_cast<unsigned>((vocab + 255) / 256), 256, 0, stream>>>(
+        logits, rows, vocab, logits_stride_elems, penalty_state, draft_tokens, params);
     CUDA_CHECK(cudaGetLastError());
 }
 

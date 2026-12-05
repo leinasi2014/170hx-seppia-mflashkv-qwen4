@@ -37,6 +37,10 @@ struct Sampling {
     float temperature = 1.0f;
     float top_p = 1.0f;
     std::optional<int> top_k;
+    float min_p = 0.0f;
+    float presence_penalty = 0.0f;
+    float frequency_penalty = 0.0f;
+    float repetition_penalty = 1.0f;
     std::optional<uint64_t> seed;
     std::span<const int32_t> forced;
 };
@@ -101,6 +105,7 @@ struct GenerateStats {
 struct LiveStats {
     std::string model_id;
     std::string gpu_name;
+    std::string gpu_pci_bus_id;
     int gpu_cc = 0;
     int gpu_sms = 0;
     std::size_t vram_used_bytes = 0;
@@ -176,6 +181,7 @@ class Engine {
     virtual int max_ctx_tokens() const noexcept = 0;
     virtual bool has_vision() const noexcept = 0;
     virtual int vision_tile_px() const noexcept { return 40; }
+    virtual int head_device() const noexcept { return -1; }
     virtual LiveStats live_stats() const = 0;
 
     virtual GenerateStats generate(

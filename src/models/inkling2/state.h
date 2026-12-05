@@ -24,11 +24,13 @@
 namespace seppia::models::inkling2 {
 
 struct MappedControlBlock {
+    static constexpr int k_penalty_chunk = 1024;
     int32_t chain_tokens[2]{};
     int32_t selected_width = 0;
     kernels::control::VerifyRecord verify_record{};
     int32_t verified_tokens[8]{};
     int32_t forced_window[8]{};
+    int32_t penalty_tokens[k_penalty_chunk]{};
 };
 
 struct BlockTables {
@@ -198,6 +200,7 @@ struct ScratchArena {
     kernels::control::VerifyBackup backup{};
     float* checkpoint_logits_dev = nullptr;
     const float** block_ptr_pool_dev = nullptr;
+    uint32_t* penalty_state_dev = nullptr;
 
     std::array<DecodeOut, k_decode_widths.size()> decode_out{};
     std::array<BlockTables, k_decode_widths.size()> decode_tables{};

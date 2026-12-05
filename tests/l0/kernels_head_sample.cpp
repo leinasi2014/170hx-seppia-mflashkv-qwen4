@@ -43,10 +43,12 @@ std::vector<double> probs_oracle(const std::vector<float>& logits, int n,
     }
     double mx = -INFINITY;
     for (float v : z) mx = std::max(mx, static_cast<double>(v));
+    const double z_mp = (p.min_p > 0.0f) ? (mx + std::log(static_cast<double>(p.min_p))) : -INFINITY;
+    const double eff_kth = std::max(static_cast<double>(kth), z_mp);
     std::vector<double> pr(n, 0.0);
     double sum = 0.0;
     for (int i = 0; i < n; ++i) {
-        if (z[i] >= kth) {
+        if (static_cast<double>(z[i]) >= eff_kth) {
             pr[i] = std::exp(static_cast<double>(z[i]) - mx);
             sum += pr[i];
         }
@@ -110,10 +112,13 @@ bool test_probs_and_softcap(const GpuContext& ctx, Rng& rng) {
     bool ok = true;
 
     const head::SamplingParams cases[] = {
-        {.temperature = 1.0f, .top_k = 0, .top_p = 1.0f, .softcap = 0.0f},
-        {.temperature = 0.8f, .top_k = 50, .top_p = 1.0f, .softcap = 0.0f},
-        {.temperature = 1.0f, .top_k = 0, .top_p = 0.9f, .softcap = 30.0f},
-        {.temperature = 0.7f, .top_k = 40, .top_p = 0.85f, .softcap = 30.0f},
+        {.temperature = 1.0f, .top_k = 0, .top_p = 1.0f, .softcap = 0.0f, .min_p = 0.0f},
+        {.temperature = 0.8f, .top_k = 50, .top_p = 1.0f, .softcap = 0.0f, .min_p = 0.0f},
+        {.temperature = 1.0f, .top_k = 0, .top_p = 0.9f, .softcap = 30.0f, .min_p = 0.0f},
+        {.temperature = 0.7f, .top_k = 40, .top_p = 0.85f, .softcap = 30.0f, .min_p = 0.0f},
+        {.temperature = 1.0f, .top_k = 0, .top_p = 1.0f, .softcap = 0.0f, .min_p = 0.05f},
+        {.temperature = 0.8f, .top_k = 50, .top_p = 0.9f, .softcap = 0.0f, .min_p = 0.10f},
+        {.temperature = 0.7f, .top_k = 0, .top_p = 1.0f, .softcap = 0.0f, .min_p = 1.0f},
     };
     for (const auto& p : cases) {
         std::vector<float> l = randn(rng, k_vocab, 4.0);
@@ -131,8 +136,34 @@ bool test_probs_and_softcap(const GpuContext& ctx, Rng& rng) {
             support_diff += ((got[i] > 0.0f) != (ref[i] > 0.0));
         }
         const bool pass = (max_err < 1e-5 && std::fabs(sum - 1.0) < 1e-4 && support_diff == 0);
-        std::printf("%s sampling_probs T=%.2f k=%d p=%.2f cap=%.1f: max_err=%.2e sum=%.6f supp=%zu\n",
-                    pass ? "PASS" : "FAIL", p.temperature, p.top_k, p.top_p, p.softcap, max_err, sum, support_diff);
+        std::printf("%s sampling_probs T=%.2f k=%d p=%.2f cap=%.1f mp=%.2f: max_err=%.2e sum=%.6f supp=%zu\n",
+                    pass ? "PASS" : "FAIL", p.temperature, p.top_k, p.top_p, p.softcap, p.min_p,
+                    max_err, sum, support_diff);
+        ok &= pass;
+    }
+    {
+        const int rows = 9;
+        const head::SamplingParams p{0.8f, 40, 0.9f, 0.0f, 0.05f};
+        std::vector<float> l = randn(rng, static_cast<std::size_t>(rows) * k_vocab, 4.0);
+        DeviceArray<float> dl(l), dp(static_cast<std::size_t>(rows) * k_vocab);
+        head::sampling_probs(dl.get(), rows, k_vocab, k_vocab, p, dp.get(), ws, ctx.stream.get());
+        ctx.sync();
+        const auto got = dp.download();
+        double max_err = 0.0;
+        std::size_t supp_diff = 0;
+        for (int r = 0; r < rows; ++r) {
+            std::vector<float> row(l.begin() + static_cast<std::ptrdiff_t>(r) * k_vocab,
+                                   l.begin() + static_cast<std::ptrdiff_t>(r + 1) * k_vocab);
+            const auto ref = probs_oracle(row, k_vocab, p);
+            for (int i = 0; i < k_vocab; ++i) {
+                const float g = got[static_cast<std::size_t>(r) * k_vocab + i];
+                max_err = std::max(max_err, std::fabs(g - ref[i]));
+                supp_diff += ((g > 0.0f) != (ref[i] > 0.0));
+            }
+        }
+        const bool pass = (max_err < 1e-5 && supp_diff == 0);
+        std::printf("%s sampling_probs single-CTA rows=%d mp=%.2f: max_err=%.2e supp=%zu\n",
+                    pass ? "PASS" : "FAIL", rows, p.min_p, max_err, supp_diff);
         ok &= pass;
     }
     return ok;
@@ -149,10 +180,10 @@ bool test_sample_seed_and_uniform(const GpuContext& ctx, Rng& rng) {
     head::SamplerRng r1{7, 0}, r2{7, 0}, r3{7, 0};
 
     head::argmax(dl.get(), 2, k_vocab, k_vocab_stride, a.get(), ws, ctx.stream.get());
-    head::sample(dl.get(), 2, k_vocab, k_vocab_stride, {0.0f, 0, 1.0f, 30.0f}, r1, b.get(), ws, ctx.stream.get());
-    head::sample(dl.get(), 2, k_vocab, k_vocab_stride, {1.0f, 1, 1.0f, 30.0f}, r1, c.get(), ws, ctx.stream.get());
-    head::sample(dl.get(), 2, k_vocab, k_vocab_stride, {0.8f, 40, 0.9f, 30.0f}, r2, d.get(), ws, ctx.stream.get());
-    head::sample(dl.get(), 2, k_vocab, k_vocab_stride, {0.8f, 40, 0.9f, 30.0f}, r3, e.get(), ws, ctx.stream.get());
+    head::sample(dl.get(), 2, k_vocab, k_vocab_stride, {0.0f, 0, 1.0f, 30.0f, 0.0f}, r1, b.get(), ws, ctx.stream.get());
+    head::sample(dl.get(), 2, k_vocab, k_vocab_stride, {1.0f, 1, 1.0f, 30.0f, 0.0f}, r1, c.get(), ws, ctx.stream.get());
+    head::sample(dl.get(), 2, k_vocab, k_vocab_stride, {0.8f, 40, 0.9f, 30.0f, 0.0f}, r2, d.get(), ws, ctx.stream.get());
+    head::sample(dl.get(), 2, k_vocab, k_vocab_stride, {0.8f, 40, 0.9f, 30.0f, 0.0f}, r3, e.get(), ws, ctx.stream.get());
 
     const int n_u = 50000;
     DeviceArray<float> du(n_u);
@@ -206,7 +237,7 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
             prop.count_dev = dcnt.get();
             prop.logits_stride_elems = k_v;
             prop.max_tokens = 3;
-            head::verify_accept(dtgt.get(), k_m, k_v, k_v, prop, {0.0f, 0, 1.0f, 0.0f}, sr, vsc,
+            head::verify_accept(dtgt.get(), k_m, k_v, k_v, prop, {0.0f, 0, 1.0f, 0.0f, 0.0f}, sr, vsc,
                                 dout.get(), ws, ctx.stream.get());
             ctx.sync();
             const auto res = dout.download()[0];
@@ -245,7 +276,7 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
 
         head::SamplerRng sr{4242, 0};
         for (int t = 0; t < trials; ++t) {
-            head::verify_accept(dtgt.get(), 2, k_v, k_v, prop, {1.0f, 0, 1.0f, 0.0f}, sr, vsc,
+            head::verify_accept(dtgt.get(), 2, k_v, k_v, prop, {1.0f, 0, 1.0f, 0.0f, 0.0f}, sr, vsc,
                                 dout.get() + t, ws, ctx.stream.get());
         }
         ctx.sync();
@@ -283,8 +314,8 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
             tgt[k_v + i] = static_cast<float>(rng.normal() * 1.2);
             dlog[i] = static_cast<float>(rng.normal() * 1.2);
         }
-        const auto p0 = probs_oracle(std::vector<float>(tgt.begin(), tgt.begin() + k_v), k_v, {0.9f, 0, 1.0f, 0.0f});
-        const auto q0 = probs_oracle(dlog, k_v, {0.9f, 0, 1.0f, 0.0f});
+        const auto p0 = probs_oracle(std::vector<float>(tgt.begin(), tgt.begin() + k_v), k_v, {0.9f, 0, 1.0f, 0.0f, 0.0f});
+        const auto q0 = probs_oracle(dlog, k_v, {0.9f, 0, 1.0f, 0.0f, 0.0f});
         double expect_acc = 0.0;
         for (int i = 0; i < k_v; ++i) expect_acc += std::min(p0[i], q0[i]);
 
@@ -309,7 +340,7 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
                 u -= q0[i];
             }
             ddraft.upload(std::vector<int32_t>{tok});
-            head::verify_accept(dtgt.get(), 2, k_v, k_v, prop, {0.9f, 0, 1.0f, 0.0f}, sr, vsc,
+            head::verify_accept(dtgt.get(), 2, k_v, k_v, prop, {0.9f, 0, 1.0f, 0.0f, 0.0f}, sr, vsc,
                                 dout.get() + t, ws, ctx.stream.get());
             ctx.sync();
             const auto res = dout.download()[t];
@@ -337,6 +368,64 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_penalties(const GpuContext& ctx, Rng& rng) {
+    constexpr int k_rows = 4;
+    std::vector<float> logits(static_cast<std::size_t>(k_rows) * k_vocab_stride);
+    for (int r = 0; r < k_rows; ++r) {
+        for (int v = 0; v < k_vocab; ++v) {
+            logits[static_cast<std::size_t>(r) * k_vocab_stride + v] = static_cast<float>(rng.normal() * 3.0);
+        }
+    }
+    const std::vector<int32_t> prompt_toks = {5, 17, 42, 5, -1, k_vocab + 10};
+    const std::vector<int32_t> gen_toks = {17, 99, 99};
+    const std::vector<int32_t> draft_toks = {99, 100, 99};
+    const head::PenaltyParams pen{1.25f, 0.35f, 1.5f};
+
+    std::vector<float> ref = logits;
+    std::vector<bool> in_prompt(k_vocab, false);
+    std::vector<int> base_cnt(k_vocab, 0);
+    for (int32_t t : prompt_toks) {
+        if (t >= 0 && t < k_vocab) in_prompt[static_cast<std::size_t>(t)] = true;
+    }
+    for (int32_t t : gen_toks) {
+        if (t >= 0 && t < k_vocab) ++base_cnt[static_cast<std::size_t>(t)];
+    }
+    for (int v = 0; v < k_vocab; ++v) {
+        int cnt = base_cnt[static_cast<std::size_t>(v)];
+        for (int r = 0; r < k_rows; ++r) {
+            if (r > 0 && draft_toks[static_cast<std::size_t>(r - 1)] == v) ++cnt;
+            if (!in_prompt[static_cast<std::size_t>(v)] && cnt == 0) continue;
+            float& x = ref[static_cast<std::size_t>(r) * k_vocab_stride + v];
+            x = (x > 0.0f) ? (x / pen.repetition) : (x * pen.repetition);
+            if (cnt > 0) x -= pen.presence + pen.frequency * static_cast<float>(cnt);
+        }
+    }
+
+    DeviceArray<uint32_t> dstate(std::vector<uint32_t>(k_vocab, 0u));
+    DeviceArray<int32_t> dprompt(prompt_toks), dgen(gen_toks), ddraft(draft_toks);
+    DeviceArray<float> dlogits(logits);
+    head::mark_prompt_tokens(dstate.get(), k_vocab, dprompt.get(), static_cast<int>(prompt_toks.size()),
+                             ctx.stream.get());
+    head::add_generated_tokens(dstate.get(), k_vocab, dgen.get(), static_cast<int>(gen_toks.size()),
+                               ctx.stream.get());
+    head::apply_penalties(dlogits.get(), k_rows, k_vocab, k_vocab_stride, dstate.get(), ddraft.get(),
+                          pen, ctx.stream.get());
+    ctx.sync();
+
+    const auto got = dlogits.download();
+    double max_err = 0.0;
+    for (int r = 0; r < k_rows; ++r) {
+        for (int v = 0; v < k_vocab; ++v) {
+            const std::size_t idx = static_cast<std::size_t>(r) * k_vocab_stride + v;
+            max_err = std::max(max_err, std::fabs(static_cast<double>(got[idx]) - static_cast<double>(ref[idx])));
+        }
+    }
+    bool ok = (max_err < 1e-5);
+    std::printf("%s apply_penalties (prompt+gen+multi-row spec draft): max_err=%.2e\n",
+                ok ? "PASS" : "FAIL", max_err);
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -349,6 +438,7 @@ int main() {
         ok &= test_probs_and_softcap(ctx, rng);
         ok &= test_sample_seed_and_uniform(ctx, rng);
         ok &= test_verify_accept(ctx, rng);
+        ok &= test_penalties(ctx, rng);
         SEPPIA_TEST_CHECK(ok);
     });
 }

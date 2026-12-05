@@ -18,6 +18,7 @@ namespace seppia::serve {
 struct ServerOptions {
     int max_queue = 4;
     int max_model_len = 0;
+    double request_timeout_s = 0.0;
     std::string model_id;
     Sampling sampling{};
     ImageOptions images{};
@@ -49,6 +50,7 @@ class ChatService {
     const text::ChatFormat& fmt_;
     const std::string model_id_;
     const int max_model_len_;
+    const double request_timeout_s_;
     const Sampling sampling_defaults_;
     const ImageOptions image_options_;
     const int64_t created_;

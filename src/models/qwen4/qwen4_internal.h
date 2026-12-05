@@ -268,6 +268,9 @@ struct State {
     float* verify_resid = nullptr;
     int32_t* dev_prop_tokens = nullptr;
     uint16_t* dev_taps = nullptr;
+    uint32_t* dev_penalty_state = nullptr;
+    int32_t* dev_penalty_tokens = nullptr;
+    static constexpr int k_penalty_chunk = 1024;
 
     std::array<cuda::PinnedHost, 2> ple_host_ring;
     int ple_ring_slot = 0;
@@ -304,6 +307,7 @@ struct State {
     kernels::head::AcceptResult* host_accept_pinned = nullptr;
     int32_t* host_draft_count_pinned = nullptr;
     int32_t* host_draft_tokens_pinned = nullptr;
+    int32_t* host_penalty_tokens_pinned = nullptr;
 
     std::vector<int32_t> token_history;
     std::vector<int32_t> ckpt_token_history;
@@ -427,12 +431,14 @@ class Qwen4Runtime final : public ModelRuntime {
     SpecStats run_plain_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                                const Sampling& sampling, std::span<const int32_t> stop_ids,
                                const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                               CancelToken cancel) override;
+                               CancelToken cancel,
+                               std::span<const int32_t> prompt_ids = {}) override;
     SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                               const Sampling& sampling, std::span<const int32_t> stop_ids,
                               draft::Drafter& drafter,
                               const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                              CancelToken cancel) override;
+                              CancelToken cancel,
+                              std::span<const int32_t> prompt_ids = {}) override;
 
     std::size_t checkpoint_bytes() const noexcept override { return state_->checkpoint_bytes(); }
     std::size_t full_rows_bytes(int tokens) const noexcept override;

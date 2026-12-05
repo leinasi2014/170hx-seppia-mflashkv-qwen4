@@ -144,12 +144,14 @@ class ModelRuntime {
                                        int max_new_tokens, const Sampling& sampling,
                                        std::span<const int32_t> stop_ids,
                                        const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                                       CancelToken cancel) = 0;
+                                       CancelToken cancel,
+                                       std::span<const int32_t> prompt_ids = {}) = 0;
     virtual SpecStats run_spec_decode(const float* first_logits_dev, int start_pos,
                                       int max_new_tokens, const Sampling& sampling,
                                       std::span<const int32_t> stop_ids, draft::Drafter& drafter,
                                       const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                                      CancelToken cancel) = 0;
+                                      CancelToken cancel,
+                                      std::span<const int32_t> prompt_ids = {}) = 0;
 
     virtual std::size_t checkpoint_bytes() const noexcept = 0;
     virtual std::size_t full_rows_bytes(int tokens) const noexcept = 0;

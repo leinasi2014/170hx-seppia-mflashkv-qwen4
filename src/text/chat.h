@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace seppia::gguf {
@@ -44,9 +45,13 @@ struct ChatError : std::runtime_error {
       : std::runtime_error(message), param(std::move(param_name)) {}
 };
 
+using ToolParamTypes = std::unordered_map<std::string, std::unordered_map<std::string, std::string>>;
+
 struct ChatOptions {
   nlohmann::ordered_json reasoning_effort;
   nlohmann::ordered_json enable_thinking = true;
+  bool enable_thinking_explicit = false;
+  nlohmann::ordered_json tool_choice;
   nlohmann::ordered_json template_kwargs = nlohmann::ordered_json::object();
 };
 
@@ -55,6 +60,7 @@ struct StreamOptions {
   std::function<std::string()> id_factory;
   bool accumulate = true;
   bool parse_think_tags = false;
+  ToolParamTypes tool_param_types;
 };
 
 struct RenderedPrompt {
@@ -94,6 +100,7 @@ struct Completion {
 
 std::vector<Delta> merge_deltas(const std::vector<Delta>& deltas);
 nlohmann::ordered_json normalize_effort(const nlohmann::ordered_json& effort);
+ToolParamTypes extract_tool_param_types(const nlohmann::ordered_json& tools);
 
 namespace detail {
 struct FormatData;
@@ -112,12 +119,12 @@ class StreamParser {
   const std::optional<std::string>& finish_reason() const noexcept { return finish_reason_; }
   std::size_t pending_utf8_bytes() const noexcept { return pending_utf8_.size(); }
   std::size_t held_stop_bytes() const noexcept { return hold_.size(); }
-  std::size_t pending_tag_bytes() const noexcept { return tag_buf_.size(); }
+  std::size_t pending_tag_bytes() const noexcept { return tag_buf_.size() + tool_tag_buf_.size(); }
 
  private:
   friend class ChatFormat;
   enum class State { Outside, Header, Body };
-  enum class Kind { None, Thinking, Text, ToolJson };
+  enum class Kind { None, Thinking, Text, ToolJson, ToolXml };
 
   struct ToolState {
     int index = 0;
@@ -140,6 +147,13 @@ class StreamParser {
   void emit_reasoning(std::string_view text, std::vector<Delta>& out);
   void emit_content(std::string_view text, std::vector<Delta>& out);
   void push_text(std::string_view text, std::vector<Delta>& out);
+  void push_body_text(std::string_view text, std::vector<Delta>& out);
+  void push_chatml_text(std::string_view text, std::vector<Delta>& out);
+  void push_chatml_plain(std::string_view text, std::vector<Delta>& out);
+  void enter_xml_tool(std::vector<Delta>& out);
+  void push_xml_tool_text(std::string_view text, std::vector<Delta>& out);
+  void flush_xml_tool_block(std::vector<Delta>& out);
+  void emit_parsed_tool_call(std::string_view name, std::string_view arguments, std::vector<Delta>& out);
   void push_think_tagged(std::string_view text, std::vector<Delta>& out);
   void flush_think_tag_buf(std::vector<Delta>& out);
   void announce_tool(ToolState& t, std::vector<Delta>& out);
@@ -152,9 +166,12 @@ class StreamParser {
   std::vector<std::string> stop_;
   std::size_t hold_len_ = 0;
   std::function<std::string()> new_id_;
+  ToolParamTypes tool_param_types_;
   bool accumulate_ = true;
   bool parse_think_tags_ = false;
   bool in_think_tag_ = false;
+  bool content_emitted_ = false;
+  bool after_tool_call_ = false;
   State state_ = State::Outside;
   std::vector<int32_t> header_ids_;
   std::string header_;
@@ -162,6 +179,9 @@ class StreamParser {
   std::string pending_utf8_;
   std::string hold_;
   std::string tag_buf_;
+  std::string tool_tag_buf_;
+  std::string ws_buf_;
+  std::string xml_tool_buf_;
   std::optional<ToolState> tool_;
   std::string reasoning_;
   std::string content_;
@@ -186,6 +206,8 @@ class ChatFormat {
                       std::function<std::string()> id_factory = {}) const;
   Completion parse(std::span<const int32_t> ids, std::span<const int32_t> prefill_ids = {},
                    std::vector<std::string> stop = {}, std::function<std::string()> id_factory = {}) const;
+  Completion parse(std::span<const int32_t> ids, std::span<const int32_t> prefill_ids,
+                   StreamOptions options) const;
   std::vector<int32_t> stop_ids() const;
   std::vector<int32_t> no_thinking_prefill() const;
   std::string decode(std::span<const int32_t> ids) const;

@@ -27,10 +27,10 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -74,28 +74,6 @@ std::optional<log::Level> parse_log_level(std::string_view raw) {
     return std::nullopt;
 }
 
-Sampling generation_defaults(const std::filesystem::path& model_path) {
-    Sampling s;
-    if (!std::filesystem::is_directory(model_path)) return s;
-    std::ifstream in(model_path / "generation_config.json");
-    if (!in) return s;
-    try {
-        const auto cfg = nlohmann::json::parse(in);
-        if (const auto it = cfg.find("temperature"); it != cfg.end() && it->is_number()) {
-            s.temperature = it->get<float>();
-        }
-        if (const auto it = cfg.find("top_p"); it != cfg.end() && it->is_number()) {
-            s.top_p = it->get<float>();
-        }
-        if (const auto it = cfg.find("top_k"); it != cfg.end() && it->is_number_integer()) {
-            const int k = it->get<int>();
-            if (k > 0) s.top_k = k;
-        }
-    } catch (const nlohmann::json::exception&) {
-    }
-    return s;
-}
-
 }
 
 int serve(int argc, char** argv) {
@@ -106,6 +84,7 @@ int serve(int argc, char** argv) {
     int port = 8003;
     int max_queue = 4;
     int max_model_len = 0;
+    double request_timeout_s = 0.0;
     int image_max_tokens = 4096;
     int max_images = 16;
     int max_image_tokens = 32768;
@@ -120,6 +99,7 @@ int serve(int argc, char** argv) {
     ap.option("--host", "ADDR", "address to bind (default: 127.0.0.1)", &host);
     ap.option("--port", "PORT", "port to listen on (default: 8003)", &port);
     ap.option("--max-queue", "N", "waiting requests allowed behind active job (default: 4)", &max_queue);
+    ap.option("--request-timeout", "SEC", "max seconds per request including queue wait (0 = unlimited)", &request_timeout_s);
     ap.option("--max-model-len", "N", "override API context limit", &max_model_len);
     ap.option("--model-id", "NAME", "model name reported by API", &model_id);
     ap.option("--log-level", "LEVEL", "TRACE, DEBUG, INFO, WARN, ERROR, OFF (default: INFO)", &log_level);
@@ -148,6 +128,10 @@ int serve(int argc, char** argv) {
         std::cerr << "seppia serve: error: invalid --port or --max-queue\n";
         return 2;
     }
+    if (!std::isfinite(request_timeout_s) || request_timeout_s < 0.0) {
+        std::cerr << "seppia serve: error: --request-timeout must be >= 0\n";
+        return 2;
+    }
 
     const auto parsed_level = parse_log_level(log_level);
     if (!parsed_level.has_value()) {
@@ -173,8 +157,9 @@ int serve(int argc, char** argv) {
         serve::ServerOptions srv_opts;
         srv_opts.max_queue = max_queue;
         srv_opts.max_model_len = max_model_len;
+        srv_opts.request_timeout_s = request_timeout_s;
         srv_opts.model_id = model_id;
-        srv_opts.sampling = generation_defaults(options.model_path);
+        srv_opts.sampling = serve::sampling_defaults_from_model(options.model_path);
         if (ap.given("--temperature")) srv_opts.sampling.temperature = static_cast<float>(temperature);
         if (ap.given("--top-p")) srv_opts.sampling.top_p = static_cast<float>(top_p);
         if (ap.given("--top-k")) {
