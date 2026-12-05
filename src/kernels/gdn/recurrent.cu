@@ -365,6 +365,107 @@ void launch_recurrent(const Shape& shape, const __nv_bfloat16* q, const __nv_bfl
     }
 }
 
+template <int k_head_dim, bool k_tiled_heads>
+__global__ void __launch_bounds__(k_threads, 4)
+commit_replay_ssm_kernel(float* const* __restrict__ states_dev,
+                         const __nv_bfloat16* const* __restrict__ conv_out_dev,
+                         const __nv_bfloat16* const* __restrict__ a_dev,
+                         const __nv_bfloat16* const* __restrict__ b_dev,
+                         const float* const* __restrict__ a_log_dev,
+                         const float* const* __restrict__ dt_bias_dev,
+                         const int32_t* __restrict__ ba_stride_dev, int k_heads, int v_per_k,
+                         int key_dim, int qkv_dim, int ba_stride, float eps, bool a_is_neg_exp,
+                         int commit_len, const int32_t* __restrict__ commit_len_dev) {
+    const int clen = commit_len_dev ? *commit_len_dev : commit_len;
+    if (clen <= 0) return;
+
+    using V = VecTraits<k_head_dim>;
+    using Vec = typename V::Vec;
+    constexpr int k_elems = V::k_elems;
+
+    const int h = static_cast<int>(blockIdx.x);
+    const int hk = detail::key_head_of<k_tiled_heads>(h, k_heads, v_per_k);
+    const int wid = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int j = static_cast<int>(blockIdx.y) * k_warps + wid;
+    const int i0 = lane * k_elems;
+    const int layer = static_cast<int>(blockIdx.z);
+
+    const std::size_t state_head_stride =
+        static_cast<std::size_t>(k_head_dim) * static_cast<std::size_t>(k_head_dim);
+    const std::size_t state_off =
+        static_cast<std::size_t>(h) * state_head_stride + static_cast<std::size_t>(j) * k_head_dim +
+        static_cast<std::size_t>(i0);
+
+    float* const state_ptr = states_dev[layer] + state_off;
+    const __nv_bfloat16* const conv_out = conv_out_dev[layer];
+    const __nv_bfloat16* const k = conv_out + key_dim;
+    const __nv_bfloat16* const v = conv_out + 2 * key_dim;
+    const __nv_bfloat16* const a = a_dev[layer];
+    const __nv_bfloat16* const b = b_dev[layer];
+    const float* const a_log = a_log_dev[layer];
+    const float* const dt_bias = dt_bias_dev[layer];
+    const int layer_ba_stride = ba_stride_dev ? ba_stride_dev[layer] : ba_stride;
+
+    Vec s = V::load_f32(state_ptr);
+
+    __shared__ alignas(16) float smem_k[k_max_preload_tokens][k_head_dim];
+    __shared__ float smem_gb[k_max_preload_tokens][2];
+
+    for (int t0 = 0; t0 < clen; t0 += k_max_preload_tokens) {
+        const int chunk =
+            (clen - t0 < k_max_preload_tokens) ? (clen - t0) : k_max_preload_tokens;
+        if (wid < chunk) {
+            const int t = t0 + wid;
+            const Vec kv = V::load_bf16(k + static_cast<std::size_t>(t) * qkv_dim +
+                                        static_cast<std::size_t>(hk) * k_head_dim + i0);
+            const float inv_k = rsqrtf(warp_reduce_sum(V::dot(kv, kv)) + eps);
+            V::store_f32(smem_k[wid] + i0, V::scale(kv, inv_k));
+
+            if (lane == 0) {
+                const float neg_a = a_is_neg_exp ? a_log[h] : -expf(a_log[h]);
+                const float dt_b = dt_bias[h];
+                const std::size_t gh = static_cast<std::size_t>(t) * layer_ba_stride + h;
+                const float g_val =
+                    neg_a * detail::softplus_f32(__bfloat162float(__ldg(a + gh)) + dt_b);
+                smem_gb[wid][0] = expf(g_val);
+                smem_gb[wid][1] = detail::sigmoid_f32(__bfloat162float(__ldg(b + gh)));
+            }
+        }
+        __syncthreads();
+
+        for (int u = 0; u < chunk; ++u) {
+            const int t = t0 + u;
+            const Vec kv = V::load_f32(smem_k[u] + i0);
+            const float decay = smem_gb[u][0];
+            const float beta_t = smem_gb[u][1];
+
+            s = V::scale(s, decay);
+            const float kv_mem = warp_reduce_sum(V::dot(s, kv));
+            const float v_val = __bfloat162float(
+                __ldg(v + static_cast<std::size_t>(t) * qkv_dim +
+                      static_cast<std::size_t>(h) * k_head_dim + j));
+            const float delta = (v_val - kv_mem) * beta_t;
+            s = V::fma(kv, delta, s);
+        }
+        if (t0 + chunk < clen) __syncthreads();
+    }
+
+    V::store_f32(state_ptr, s);
+}
+
+template <int k_head_dim, bool k_tiled_heads>
+void launch_commit_replay_kernel(dim3 grid, const ReplayCommitParams& params, int eff_ba_stride,
+                                 int commit_len, const int32_t* commit_len_dev,
+                                 cudaStream_t stream) {
+    commit_replay_ssm_kernel<k_head_dim, k_tiled_heads><<<grid, k_threads, 0, stream>>>(
+        params.states_dev, params.conv_out_dev, params.a_dev, params.b_dev, params.a_log_dev,
+        params.dt_bias_dev, params.ba_stride_dev, params.shape.k_heads, params.shape.v_per_k(),
+        params.shape.key_dim(), params.shape.qkv_dim(), eff_ba_stride, params.shape.rms_eps,
+        params.a_is_neg_exp, commit_len, commit_len_dev);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace
 
 void compute_gates(const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log,
@@ -427,6 +528,53 @@ void recurrent_step_fused(const Shape& shape, const __nv_bfloat16* q, const __nv
                                           nullptr, a, b, ba_stride, a_log, dt_bias, a_is_neg_exp,
                                           state_in, state_out, out, tokens, stream, state_snapshots,
                                           commit_tokens);
+}
+
+void commit_replay_ssm(const ReplayCommitParams& params, int commit_len,
+                       const int32_t* commit_len_dev, cudaStream_t stream) {
+    const Shape& s = params.shape;
+    if (s.k_heads <= 0 || s.v_heads <= 0 || (s.v_heads % s.k_heads) != 0) {
+        throw std::invalid_argument("gdn::commit_replay_ssm: invalid head counts");
+    }
+    if (s.head_dim != 128 && s.head_dim != 64) {
+        throw std::invalid_argument("gdn::commit_replay_ssm: head_dim must be 64 or 128");
+    }
+    if (params.num_layers < 0) {
+        throw std::invalid_argument("gdn::commit_replay_ssm: negative num_layers");
+    }
+    if (!commit_len_dev && commit_len < 0) {
+        throw std::invalid_argument("gdn::commit_replay_ssm: negative commit_len");
+    }
+    if (params.num_layers == 0 || (!commit_len_dev && commit_len == 0)) return;
+    if (!params.states_dev || !params.conv_out_dev || !params.a_dev || !params.b_dev ||
+        !params.a_log_dev || !params.dt_bias_dev) {
+        throw std::invalid_argument("gdn::commit_replay_ssm: null pointer array");
+    }
+    const int eff_ba_stride = params.ba_stride > 0 ? params.ba_stride : s.v_heads;
+    if (eff_ba_stride < s.v_heads) {
+        throw std::invalid_argument("gdn::commit_replay_ssm: ba_stride smaller than v_heads");
+    }
+
+    const dim3 grid(static_cast<unsigned>(s.v_heads), static_cast<unsigned>(s.head_dim / k_warps),
+                    static_cast<unsigned>(params.num_layers));
+    const bool tiled = (s.head_map == HeadMap::tiled);
+    if (s.head_dim == 128) {
+        if (tiled) {
+            launch_commit_replay_kernel<128, true>(grid, params, eff_ba_stride, commit_len,
+                                                   commit_len_dev, stream);
+        } else {
+            launch_commit_replay_kernel<128, false>(grid, params, eff_ba_stride, commit_len,
+                                                    commit_len_dev, stream);
+        }
+    } else {
+        if (tiled) {
+            launch_commit_replay_kernel<64, true>(grid, params, eff_ba_stride, commit_len,
+                                                  commit_len_dev, stream);
+        } else {
+            launch_commit_replay_kernel<64, false>(grid, params, eff_ba_stride, commit_len,
+                                                   commit_len_dev, stream);
+        }
+    }
 }
 
 }  // namespace seppia::kernels::gdn

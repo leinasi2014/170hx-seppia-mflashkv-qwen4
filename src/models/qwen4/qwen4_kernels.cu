@@ -1131,6 +1131,42 @@ copy_f32_device_kernel(const float* __restrict__ src, float* __restrict__ dst, s
     dst[idx] = src[idx];
 }
 
+__global__ void __launch_bounds__(k_threads)
+commit_snap_states_batched_kernel(const SnapCopyDesc* __restrict__ descs, int accepted_idx,
+                                  const int32_t* __restrict__ accepted_idx_dev) {
+    const int idx = accepted_idx_dev ? *accepted_idx_dev : accepted_idx;
+    if (idx < 0) return;
+
+    const SnapCopyDesc desc = descs[blockIdx.y];
+    const uint32_t elems = desc.elems;
+    if (elems == 0u) return;
+
+    const float* const src = desc.snap_base + static_cast<std::size_t>(idx) * elems;
+    float* const dst = desc.dst;
+    const uint32_t tid = blockIdx.x * static_cast<uint32_t>(k_threads) + threadIdx.x;
+    const uint32_t stride = gridDim.x * static_cast<uint32_t>(k_threads);
+
+    const bool aligned = ((reinterpret_cast<std::uintptr_t>(src) & 15u) == 0u) &&
+                         ((reinterpret_cast<std::uintptr_t>(dst) & 15u) == 0u);
+    if (aligned) {
+        const uint32_t elems4 = elems >> 2;
+        const auto* const src4 = reinterpret_cast<const float4*>(src);
+        auto* const dst4 = reinterpret_cast<float4*>(dst);
+        for (uint32_t i = tid; i < elems4; i += stride) {
+            dst4[i] = src4[i];
+        }
+        const uint32_t tail_rem = elems & 3u;
+        if (tid < tail_rem) {
+            const uint32_t tail_start = elems4 << 2;
+            dst[tail_start + tid] = src[tail_start + tid];
+        }
+    } else {
+        for (uint32_t i = tid; i < elems; i += stride) {
+            dst[i] = src[i];
+        }
+    }
+}
+
 template <seppia::kernels::l2::Evict Evict>
 __global__ void __launch_bounds__(512, 2)
 hc_down_inject_silu_int8_m1_kernel(const uint4* __restrict__ w_u4,
@@ -2506,6 +2542,17 @@ void copy_f32_device(const float* src, float* dst, std::size_t elems, cudaStream
         const unsigned grid = static_cast<unsigned>(math::ceil_div(elems, std::size_t{k_threads}));
         copy_f32_device_kernel<<<grid, k_threads, 0, stream>>>(src, dst, elems);
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void commit_snap_states_batched(const SnapCopyDesc* descs_dev, int count, int accepted_idx,
+                                const int32_t* accepted_idx_dev, cudaStream_t stream) {
+    if (count <= 0) return;
+    if (accepted_idx_dev == nullptr && accepted_idx < 0) return;
+    SEPPIA_CHECK(descs_dev != nullptr, "qwen4::commit_snap_states_batched: null descs_dev");
+    const dim3 grid(16u, static_cast<unsigned>(count));
+    commit_snap_states_batched_kernel<<<grid, k_threads, 0, stream>>>(
+        descs_dev, accepted_idx, accepted_idx_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 

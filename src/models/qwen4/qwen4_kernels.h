@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace seppia::models::qwen4::kernels_q4 {
 
@@ -119,6 +120,17 @@ void select_row_bf16(const __nv_bfloat16* src, int row_idx, int cols, __nv_bfloa
                      cudaStream_t stream);
 
 void copy_f32_device(const float* src, float* dst, std::size_t elems, cudaStream_t stream);
+
+struct SnapCopyDesc {
+    const float* snap_base;
+    float* dst;
+    uint32_t elems;
+};
+static_assert(std::is_trivially_copyable_v<SnapCopyDesc>);
+static_assert(!std::is_polymorphic_v<SnapCopyDesc>);
+
+void commit_snap_states_batched(const SnapCopyDesc* descs_dev, int count, int accepted_idx,
+                                const int32_t* accepted_idx_dev, cudaStream_t stream);
 
 void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* mrope_thw,
                             int tokens, int q_heads, int kv_heads, int head_dim, int rotary_dim,

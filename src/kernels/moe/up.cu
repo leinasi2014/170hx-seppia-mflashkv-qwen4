@@ -1,13 +1,62 @@
 #include "core/cuda/check.h"
 #include "core/cuda/device_cache.h"
+#include "core/cuda/memory.h"
 #include "core/host/check.h"
 #include "kernels/moe/moe_device.cuh"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 namespace seppia::kernels::moe {
+namespace detail {
+
+MoeFallbackScratch fallback_moe_scratch() {
+    constexpr std::size_t k_plan_bytes =
+        math::align_up(sizeof(MoeRoutePlan), k_workspace_align_bytes);
+    constexpr std::size_t k_x_qs_bytes =
+        math::align_up(static_cast<std::size_t>(k_max_m) * 2048, k_workspace_align_bytes);
+    constexpr std::size_t k_x_ds_bytes = math::align_up(
+        static_cast<std::size_t>(k_max_m) * (2048 / 32) * 2 * sizeof(float),
+        k_workspace_align_bytes);
+    static std::mutex mu;
+    static std::array<cuda::DeviceBuffer, 16> bufs;
+    static std::array<std::atomic<std::byte*>, 16> ptrs{};
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    SEPPIA_CHECK(dev >= 0 && dev < static_cast<int>(bufs.size()), "moe: invalid CUDA device");
+    const auto d = static_cast<std::size_t>(dev);
+    std::byte* base = ptrs[d].load(std::memory_order_acquire);
+    if (base == nullptr) {
+        std::lock_guard<std::mutex> lock(mu);
+        base = ptrs[d].load(std::memory_order_relaxed);
+        if (base == nullptr) {
+            cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+            const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
+            struct RestoreCaptureMode {
+                cudaStreamCaptureMode mode;
+                bool active;
+                ~RestoreCaptureMode() noexcept {
+                    if (active) (void)cudaThreadExchangeStreamCaptureMode(&mode);
+                }
+            } restore{prev_mode, swapped};
+            bufs[d] = cuda::DeviceBuffer(k_plan_bytes + k_x_qs_bytes + k_x_ds_bytes);
+            base = static_cast<std::byte*>(bufs[d].data());
+            ptrs[d].store(base, std::memory_order_release);
+        }
+    }
+    return MoeFallbackScratch{
+        reinterpret_cast<MoeRoutePlan*>(base),
+        reinterpret_cast<int32_t*>(base + k_plan_bytes),
+        reinterpret_cast<float*>(base + k_plan_bytes + k_x_qs_bytes),
+    };
+}
+
+}  // namespace detail
+
 namespace {
 
 using namespace detail;
@@ -114,15 +163,92 @@ void launch_up_compact(const uint16_t* x, int m, const int32_t* idx, const weigh
     });
 }
 
+template <int kH, int kI, int kExperts, bool k_sp, bool k_softcap, l2::Evict k_e>
+void launch_up_q8_split_multi(const uint16_t* x_bf16, int m, const int32_t* idx,
+                              const uint8_t* w_qs, const uint16_t* w_ds, uint16_t* out_bf16,
+                              bool enable_pdl, Stream stream, const int32_t* x_q8_qs,
+                              const float* x_q8_ds, void* out_q8_act, const void* route_plan) {
+    constexpr bool k_use_q8_split_mma = true;
+    const bool use_preq = (x_q8_qs != nullptr && x_q8_ds != nullptr);
+    if constexpr (k_use_q8_split_mma) {
+        const MoeRoutePlan* active_plan = static_cast<const MoeRoutePlan*>(route_plan);
+        const int32_t* active_x_qs = x_q8_qs;
+        const float* active_x_ds = x_q8_ds;
+        if (active_plan == nullptr || !use_preq) {
+            const MoeFallbackScratch fb = fallback_moe_scratch();
+            if (active_plan == nullptr) {
+                CUDA_CHECK(pdl_launch(build_moe_route_plan_kernel<kExperts>, dim3(1), dim3(64), 0,
+                                      stream, enable_pdl, idx, m, fb.plan));
+                active_plan = fb.plan;
+            }
+            if (!use_preq) {
+                CUDA_CHECK(pdl_launch(quantize_x_q8_for_up_kernel<kH>, dim3(m), dim3(128), 0,
+                                      stream, enable_pdl, x_bf16, m, fb.x_qs, fb.x_ds));
+                active_x_qs = fb.x_qs;
+                active_x_ds = fb.x_ds;
+            }
+        }
+        int32_t* q_act_qs = nullptr;
+        float* q_act_d = nullptr;
+        if (out_q8_act != nullptr) {
+            const Shape sh{.hidden = kH, .inter = kI, .experts = kExperts, .top_k = k_topk};
+            auto* q_base = static_cast<uint8_t*>(out_q8_act);
+            q_act_qs = reinterpret_cast<int32_t*>(q_base);
+            q_act_d = reinterpret_cast<float*>(q_base + q8_act_split_qs_bytes(m, sh));
+        }
+        auto* fn = moe_up_q8_split_mma_s8_kernel<kH, kI, k_sp, k_softcap, k_e>;
+        static cuda::DeviceCache<bool> carveout_mma;
+        (void)carveout_mma.get([fn] {
+            CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                            cudaSharedmemCarveoutMaxShared));
+            return true;
+        });
+        CUDA_CHECK(pdl_launch(fn, dim3(kI / 32, m * k_topk), dim3(128), 0, stream, enable_pdl,
+                              active_x_qs, active_x_ds, active_plan, w_qs, w_ds, out_bf16, q_act_qs,
+                              q_act_d));
+    } else {
+        SEPPIA_CHECK(out_q8_act == nullptr,
+                     "moe::up: out_q8_act for m > 1 requires q8 split mma path");
+        const auto* plan_ptr = static_cast<const MoeRoutePlan*>(route_plan);
+        if (use_preq) {
+            auto* fn = moe_up_q8_split_multi_preq_kernel<kH, kI, kExperts, 2, k_sp, k_softcap, k_e>;
+            static cuda::DeviceCache<bool> carveout_preq;
+            (void)carveout_preq.get([fn] {
+                CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                cudaSharedmemCarveoutMaxShared));
+                return true;
+            });
+            CUDA_CHECK(pdl_launch(fn, dim3(kI / 16, m * k_topk), dim3(256), 0, stream, enable_pdl,
+                                  x_q8_qs, x_q8_ds, idx, w_qs, w_ds, m, out_bf16, plan_ptr));
+        } else {
+            auto* fn = moe_up_q8_split_multi_kernel<kH, kI, kExperts, 2, k_sp, k_softcap, k_e>;
+            static cuda::DeviceCache<bool> carveout_multi;
+            (void)carveout_multi.get([fn] {
+                CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                cudaSharedmemCarveoutMaxShared));
+                return true;
+            });
+            CUDA_CHECK(pdl_launch(fn, dim3(kI / 16, m * k_topk), dim3(256), 0, stream, enable_pdl,
+                                  x_bf16, idx, w_qs, w_ds, m, out_bf16, plan_ptr));
+        }
+    }
+}
+
 template <int kH, int kI, int kExperts, bool k_softcap>
 void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert& expert,
              uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
-             const int32_t* x_q8_qs, const float* x_q8_ds, void* out_q8_act) {
+             const int32_t* x_q8_qs, const float* x_q8_ds, void* out_q8_act,
+             const void* route_plan) {
     using D = MoeDims<kH, kI, kExperts>;
     SEPPIA_CHECK(m >= 1 && m <= k_max_m, "moe::up: m must be in 1..8");
-    SEPPIA_CHECK(x_bf16 != nullptr && idx != nullptr && expert.w13 != nullptr && out_bf16 != nullptr,
-                 "moe::up: null argument");
     const weights::ExpertFormat fmt = expert.w13_format;
+    const bool q8_split_fast = (kH == 2048 && (kI == 512 || kI == 256) && kExperts == 256 &&
+                                fmt == weights::ExpertFormat::q8_0 &&
+                                is_q8_0_split_aligned(expert.w13, expert.w13_scale, 4));
+    const bool use_preq = q8_split_fast && (x_q8_qs != nullptr && x_q8_ds != nullptr);
+    SEPPIA_CHECK((x_bf16 != nullptr || use_preq) && idx != nullptr && expert.w13 != nullptr &&
+                     (out_bf16 != nullptr || out_q8_act != nullptr),
+                 "moe::up: null argument");
     SEPPIA_CHECK(kI >= 512 || (fmt != weights::ExpertFormat::nvfp4 && fmt != weights::ExpertFormat::mxfp8),
                  "moe::up: nvfp4/mxfp8 unsupported when inter < 512");
     if (fmt == weights::ExpertFormat::nvfp4) {
@@ -133,12 +259,13 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
     }
     SEPPIA_CHECK(kH % expert_block_qk(fmt) == 0, "moe::up: hidden dim not divisible by block size");
     if (out_q8_act != nullptr) {
-        SEPPIA_CHECK(m == 1 && kH == 2048 && (kI == 512 || kI == 256) && kExperts == 256 &&
-                         fmt == weights::ExpertFormat::q8_0 &&
-                         is_q8_0_split_aligned(expert.w13, expert.w13_scale, 4) &&
-                         x_q8_qs != nullptr && x_q8_ds != nullptr &&
+        SEPPIA_CHECK(q8_split_fast && (m >= 2 || use_preq) &&
                          (reinterpret_cast<std::uintptr_t>(out_q8_act) & 15u) == 0u,
-                     "moe::up: out_q8_act requires m == 1 aligned split q8_0 preq fast path");
+                     "moe::up: out_q8_act requires aligned split q8_0 fast path");
+    }
+    if (route_plan != nullptr) {
+        SEPPIA_CHECK((reinterpret_cast<std::uintptr_t>(route_plan) & 15u) == 0u,
+                     "moe::up: route_plan must be 16-byte aligned");
     }
 
     const bool split = expert.gate_up == weights::GateUpLayout::split;
@@ -206,53 +333,29 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
             if (is_q8_0_split_aligned(expert.w13, expert.w13_scale, 4)) {
                 const auto* w_qs = static_cast<const uint8_t*>(expert.w13);
                 const auto* w_ds = static_cast<const uint16_t*>(expert.w13_scale);
-                const bool use_preq = (x_q8_qs != nullptr && x_q8_ds != nullptr);
                 auto* out_q8 = static_cast<Q8Block*>(out_q8_act);
                 dispatch_bool(split, [&](auto split_c) {
                     dispatch_evict(evict_first, [&](auto evict_c) {
                         constexpr bool k_sp = std::decay_t<decltype(split_c)>::value;
                         constexpr l2::Evict k_e = std::decay_t<decltype(evict_c)>::value;
-                        if (use_preq) {
-                            if (m == 1) {
+                        if (m == 1) {
+                            if (use_preq) {
                                 CUDA_CHECK(pdl_launch(
                                     moe_up_q8_split_m1_preq_kernel<kH, kI, k_sp, k_softcap, k_e>,
                                     dim3(kI / 32, k_topk), dim3(256), 0, stream, enable_pdl,
                                     x_q8_qs, x_q8_ds, idx, w_qs, w_ds, out_bf16, out_q8));
                             } else {
-                                auto* fn =
-                                    moe_up_q8_split_multi_preq_kernel<kH, kI, kExperts, 2, k_sp,
-                                                                      k_softcap, k_e>;
-                                static cuda::DeviceCache<bool> carveout_preq;
-                                (void)carveout_preq.get([fn] {
-                                    CUDA_CHECK(cudaFuncSetAttribute(
-                                        fn, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                        cudaSharedmemCarveoutMaxShared));
-                                    return true;
-                                });
-                                CUDA_CHECK(pdl_launch(fn, dim3(kI / 16, m * k_topk), dim3(256), 0,
-                                                      stream, enable_pdl, x_q8_qs, x_q8_ds, idx,
-                                                      w_qs, w_ds, m, out_bf16));
+                                constexpr int k_pairs = kI == 512 ? 2 : 1;
+                                CUDA_CHECK(pdl_launch(
+                                    moe_up_q8_split_m1_kernel<kH, kI, 4, k_pairs, k_sp, k_softcap,
+                                                              k_e>,
+                                    dim3(kI / (4 * k_pairs), k_topk), dim3(128), 0, stream,
+                                    enable_pdl, x_bf16, idx, w_qs, w_ds, out_bf16));
                             }
-                        } else if (m == 1) {
-                            constexpr int k_pairs = kI == 512 ? 2 : 1;
-                            CUDA_CHECK(pdl_launch(
-                                moe_up_q8_split_m1_kernel<kH, kI, 4, k_pairs, k_sp, k_softcap, k_e>,
-                                dim3(kI / (4 * k_pairs), k_topk), dim3(128), 0, stream, enable_pdl,
-                                x_bf16, idx, w_qs, w_ds, out_bf16));
                         } else {
-                            auto* fn =
-                                moe_up_q8_split_multi_kernel<kH, kI, kExperts, 2, k_sp, k_softcap,
-                                                             k_e>;
-                            static cuda::DeviceCache<bool> carveout_multi;
-                            (void)carveout_multi.get([fn] {
-                                CUDA_CHECK(cudaFuncSetAttribute(
-                                    fn, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared));
-                                return true;
-                            });
-                            CUDA_CHECK(pdl_launch(fn, dim3(kI / 16, m * k_topk), dim3(256), 0,
-                                                  stream, enable_pdl, x_bf16, idx, w_qs, w_ds, m,
-                                                  out_bf16));
+                            launch_up_q8_split_multi<kH, kI, kExperts, k_sp, k_softcap, k_e>(
+                                x_bf16, m, idx, w_qs, w_ds, out_bf16, enable_pdl, stream, x_q8_qs,
+                                x_q8_ds, out_q8_act, route_plan);
                         }
                     });
                 });
@@ -376,35 +479,52 @@ __global__ void dequant_chunk32_kernel(const uint8_t* __restrict__ codes,
 
 }  // namespace
 
+void build_route_plan(const int32_t* idx, int m, MoeRoutePlan* out_plan, Stream stream,
+                      const Shape& shape) {
+    SEPPIA_CHECK(idx != nullptr && out_plan != nullptr, "moe::build_route_plan: null argument");
+    SEPPIA_CHECK(m >= 1 && m <= k_max_m, "moe::build_route_plan: m must be in 1..8");
+    SEPPIA_CHECK(shape.top_k == k_topk && (shape.experts == 128 || shape.experts == 256),
+                 "moe::build_route_plan: requires top_k == 8 and experts in {128, 256}");
+    SEPPIA_CHECK((reinterpret_cast<std::uintptr_t>(out_plan) & 15u) == 0u,
+                 "moe::build_route_plan: out_plan must be 16-byte aligned");
+    if (shape.experts == 256) {
+        build_moe_route_plan_kernel<256><<<1, 64, 0, stream>>>(idx, m, out_plan);
+    } else {
+        build_moe_route_plan_kernel<128><<<1, 64, 0, stream>>>(idx, m, out_plan);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert& expert,
         uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
-        const Shape& shape, const int32_t* x_q8_qs, const float* x_q8_ds, void* out_q8_act) {
+        const Shape& shape, const int32_t* x_q8_qs, const float* x_q8_ds, void* out_q8_act,
+        const void* route_plan) {
     switch (shape.tile_spec()) {
         case TileSpec::h2304_i1152_e128:
             if (shape.softcap_act) {
                 up_impl<2304, 1152, 128, true>(x_bf16, m, idx, expert, out_bf16, facts, paths,
-                                               stream, x_q8_qs, x_q8_ds, out_q8_act);
+                                               stream, x_q8_qs, x_q8_ds, out_q8_act, route_plan);
             } else {
                 up_impl<2304, 1152, 128, false>(x_bf16, m, idx, expert, out_bf16, facts, paths,
-                                                stream, x_q8_qs, x_q8_ds, out_q8_act);
+                                                stream, x_q8_qs, x_q8_ds, out_q8_act, route_plan);
             }
             return;
         case TileSpec::h2048_i512_e256:
             if (shape.softcap_act) {
                 up_impl<2048, 512, 256, true>(x_bf16, m, idx, expert, out_bf16, facts, paths,
-                                              stream, x_q8_qs, x_q8_ds, out_q8_act);
+                                              stream, x_q8_qs, x_q8_ds, out_q8_act, route_plan);
             } else {
                 up_impl<2048, 512, 256, false>(x_bf16, m, idx, expert, out_bf16, facts, paths,
-                                               stream, x_q8_qs, x_q8_ds, out_q8_act);
+                                               stream, x_q8_qs, x_q8_ds, out_q8_act, route_plan);
             }
             return;
         case TileSpec::h2048_i256_e256:
             if (shape.softcap_act) {
                 up_impl<2048, 256, 256, true>(x_bf16, m, idx, expert, out_bf16, facts, paths,
-                                              stream, x_q8_qs, x_q8_ds, out_q8_act);
+                                              stream, x_q8_qs, x_q8_ds, out_q8_act, route_plan);
             } else {
                 up_impl<2048, 256, 256, false>(x_bf16, m, idx, expert, out_bf16, facts, paths,
-                                               stream, x_q8_qs, x_q8_ds, out_q8_act);
+                                               stream, x_q8_qs, x_q8_ds, out_q8_act, route_plan);
             }
             return;
         case TileSpec::unsupported:

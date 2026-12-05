@@ -48,6 +48,7 @@ struct Settings {
     std::optional<std::filesystem::path> suffix_corpus_path;
     int max_tokens = 7;
     weights::DenseFormat weight_format = weights::DenseFormat::bf16;
+    bool int4_lm_head = false;
 };
 
 struct Proposal {

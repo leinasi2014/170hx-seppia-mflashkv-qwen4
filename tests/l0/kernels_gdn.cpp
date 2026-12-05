@@ -1,10 +1,12 @@
 #include "l0_common.h"
 
+#include "core/cuda/graph.h"
 #include "kernels/gdn/gdn.h"
 
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -463,6 +465,182 @@ bool test_rms_norm_gated_sigmoid(GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool check_replay_commit_case(GpuContext& ctx, Rng& rng, int k_heads, int v_heads, int head_dim,
+                              gdn::HeadMap head_map, bool a_is_neg_exp, bool merged_ba,
+                              int num_layers, std::span<const int> commit_lens, bool use_graph) {
+    bool ok = true;
+    gdn::Shape s{};
+    s.k_heads = k_heads;
+    s.v_heads = v_heads;
+    s.head_dim = head_dim;
+    s.head_map = head_map;
+
+    int max_t = 1;
+    for (int clen : commit_lens) max_t = std::max(max_t, clen);
+    const std::size_t st_elems = s.recurrent_state_elems();
+    const std::size_t qkv_dim = static_cast<std::size_t>(s.qkv_dim());
+    const int ba_stride = merged_ba ? (2 * v_heads) : v_heads;
+    const std::size_t a_off =
+        merged_ba ? static_cast<std::size_t>(v_heads)
+                  : math::align_up(static_cast<std::size_t>(max_t) * v_heads, std::size_t{8});
+    const std::size_t ba_elems =
+        merged_ba ? (static_cast<std::size_t>(max_t) * 2 * v_heads) : (2 * a_off);
+
+    std::vector<std::vector<float>> h_s0(static_cast<std::size_t>(num_layers));
+    std::vector<DeviceArray<float>> d_states_replay;
+    std::vector<DeviceArray<float>> d_states_seq;
+    std::vector<DeviceArray<uint16_t>> d_conv_out;
+    std::vector<DeviceArray<uint16_t>> d_ba;
+    std::vector<DeviceArray<float>> d_a_log;
+    std::vector<DeviceArray<float>> d_dt_bias;
+    d_states_replay.reserve(static_cast<std::size_t>(num_layers));
+    d_states_seq.reserve(static_cast<std::size_t>(num_layers));
+    d_conv_out.reserve(static_cast<std::size_t>(num_layers));
+    d_ba.reserve(static_cast<std::size_t>(num_layers));
+    d_a_log.reserve(static_cast<std::size_t>(num_layers));
+    d_dt_bias.reserve(static_cast<std::size_t>(num_layers));
+
+    std::vector<float*> h_state_ptrs(static_cast<std::size_t>(num_layers));
+    std::vector<const __nv_bfloat16*> h_conv_ptrs(static_cast<std::size_t>(num_layers));
+    std::vector<const __nv_bfloat16*> h_a_ptrs(static_cast<std::size_t>(num_layers));
+    std::vector<const __nv_bfloat16*> h_b_ptrs(static_cast<std::size_t>(num_layers));
+    std::vector<const float*> h_alog_ptrs(static_cast<std::size_t>(num_layers));
+    std::vector<const float*> h_dt_ptrs(static_cast<std::size_t>(num_layers));
+
+    for (int l = 0; l < num_layers; ++l) {
+        const auto li = static_cast<std::size_t>(l);
+        h_s0[li] = randn(rng, st_elems, 0.25);
+        const std::vector<float> qkv_f32 =
+            randn_bf16(rng, static_cast<std::size_t>(max_t) * qkv_dim, 0.5);
+        const std::vector<float> ba_f32 = randn_bf16(rng, ba_elems, 0.9);
+        std::vector<float> a_log = randn(rng, static_cast<std::size_t>(v_heads), 0.7, -1.0);
+        if (a_is_neg_exp) {
+            for (float& v : a_log) v = -std::exp(v);
+        }
+        const std::vector<float> dt_bias = randn(rng, static_cast<std::size_t>(v_heads), 0.5, 0.2);
+
+        d_states_replay.emplace_back(h_s0[li]);
+        d_states_seq.emplace_back(h_s0[li]);
+        d_conv_out.emplace_back(to_bf16(qkv_f32));
+        d_ba.emplace_back(to_bf16(ba_f32));
+        d_a_log.emplace_back(a_log);
+        d_dt_bias.emplace_back(dt_bias);
+
+        const auto* ba_ptr = reinterpret_cast<const __nv_bfloat16*>(d_ba.back().get());
+        h_state_ptrs[li] = d_states_replay.back().get();
+        h_conv_ptrs[li] = reinterpret_cast<const __nv_bfloat16*>(d_conv_out.back().get());
+        h_b_ptrs[li] = ba_ptr;
+        h_a_ptrs[li] = ba_ptr + a_off;
+        h_alog_ptrs[li] = d_a_log.back().get();
+        h_dt_ptrs[li] = d_dt_bias.back().get();
+    }
+
+    DeviceArray<float*> d_state_ptrs(h_state_ptrs);
+    DeviceArray<const __nv_bfloat16*> d_conv_ptrs(h_conv_ptrs);
+    DeviceArray<const __nv_bfloat16*> d_a_ptrs(h_a_ptrs);
+    DeviceArray<const __nv_bfloat16*> d_b_ptrs(h_b_ptrs);
+    DeviceArray<const float*> d_alog_ptrs(h_alog_ptrs);
+    DeviceArray<const float*> d_dt_ptrs(h_dt_ptrs);
+    DeviceArray<float> d_dummy_out(static_cast<std::size_t>(s.value_dim()));
+    DeviceArray<int32_t> d_clen(std::size_t{1});
+
+    gdn::ReplayCommitParams params{};
+    params.shape = s;
+    params.num_layers = num_layers;
+    params.ba_stride = ba_stride;
+    params.a_is_neg_exp = a_is_neg_exp;
+    params.states_dev = d_state_ptrs.get();
+    params.conv_out_dev = d_conv_ptrs.get();
+    params.a_dev = d_a_ptrs.get();
+    params.b_dev = d_b_ptrs.get();
+    params.a_log_dev = d_alog_ptrs.get();
+    params.dt_bias_dev = d_dt_ptrs.get();
+
+    cuda::Graph graph;
+    if (use_graph) {
+        graph.capture(ctx.stream.get(), [&] {
+            gdn::commit_replay_ssm(params, 999, d_clen.get(), ctx.stream.get());
+        });
+        graph.instantiate(ctx.stream.get());
+    }
+
+    const char* map_tag = (head_map == gdn::HeadMap::tiled) ? "tiled" : "grouped";
+    for (int clen : commit_lens) {
+        for (int l = 0; l < num_layers; ++l) {
+            const auto li = static_cast<std::size_t>(l);
+            d_states_replay[li].upload(h_s0[li]);
+            d_states_seq[li].upload(h_s0[li]);
+            const auto* q_ptr = h_conv_ptrs[li];
+            const auto* k_ptr = q_ptr + s.key_dim();
+            const auto* v_ptr = q_ptr + 2 * s.key_dim();
+            for (int t = 0; t < clen; ++t) {
+                const std::size_t row_off = static_cast<std::size_t>(t) * qkv_dim;
+                const std::size_t ba_off = static_cast<std::size_t>(t) * ba_stride;
+                gdn::recurrent_step_fused(s, q_ptr + row_off, k_ptr + row_off, v_ptr + row_off,
+                                          s.qkv_dim(), s.qkv_dim(), s.qkv_dim(),
+                                          h_a_ptrs[li] + ba_off, h_b_ptrs[li] + ba_off,
+                                          h_alog_ptrs[li], h_dt_ptrs[li], a_is_neg_exp,
+                                          d_states_seq[li].get(), d_states_seq[li].get(),
+                                          d_dummy_out.get(), 1, ctx.stream.get(), nullptr, -1,
+                                          ba_stride);
+            }
+        }
+        if (use_graph) {
+            const std::array<int32_t, 1> h_clen{clen};
+            d_clen.upload(std::span<const int32_t>(h_clen));
+            graph.launch(ctx.stream.get());
+        } else {
+            gdn::commit_replay_ssm(params, clen, nullptr, ctx.stream.get());
+        }
+        ctx.sync();
+
+        double max_abs = 0.0;
+        bool exact = true;
+        for (int l = 0; l < num_layers; ++l) {
+            const auto li = static_cast<std::size_t>(l);
+            const std::vector<float> got = d_states_replay[li].download();
+            const std::vector<float> ref = d_states_seq[li].download();
+            if (std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) != 0) exact = false;
+            for (std::size_t i = 0; i < got.size(); ++i) {
+                max_abs = std::max(max_abs, std::fabs(static_cast<double>(got[i]) - ref[i]));
+            }
+        }
+        const bool pass = exact && (max_abs == 0.0);
+        if (!pass) {
+            std::printf(
+                "FAIL commit_replay_ssm D=%d %s neg_exp=%d merged_ba=%d L=%d clen=%d graph=%d: "
+                "exact=%d max_abs=%.6g\n",
+                head_dim, map_tag, int(a_is_neg_exp), int(merged_ba), num_layers, clen,
+                int(use_graph), int(exact), max_abs);
+        }
+        ok &= pass;
+    }
+    std::printf("%s commit_replay_ssm D=%d %s neg_exp=%d merged_ba=%d L=%d graph=%d\n",
+                ok ? "PASS" : "FAIL", head_dim, map_tag, int(a_is_neg_exp), int(merged_ba),
+                num_layers, int(use_graph));
+    return ok;
+}
+
+bool test_commit_replay_ssm(GpuContext& ctx, Rng& rng) {
+    bool ok = true;
+    const std::array<int, 6> lens{0, 1, 3, 7, 8, 10};
+    for (int head_dim : {128, 64}) {
+        for (gdn::HeadMap hm : {gdn::HeadMap::grouped, gdn::HeadMap::tiled}) {
+            for (bool neg_exp : {false, true}) {
+                for (bool merged_ba : {false, true}) {
+                    ok &= check_replay_commit_case(ctx, rng, 4, 8, head_dim, hm, neg_exp, merged_ba,
+                                                   4, lens, false);
+                }
+            }
+        }
+    }
+    ok &= check_replay_commit_case(ctx, rng, 16, 32, 128, gdn::HeadMap::grouped, true, true, 4,
+                                   lens, true);
+    ok &= check_replay_commit_case(ctx, rng, 4, 8, 64, gdn::HeadMap::tiled, false, false, 4, lens,
+                                   true);
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -477,6 +655,7 @@ int main() {
         ok &= test_prefill(ctx, rng, gdn::HeadMap::grouped);
         ok &= test_prefill(ctx, rng, gdn::HeadMap::tiled);
         ok &= test_rms_norm_gated_sigmoid(ctx, rng);
+        ok &= test_commit_replay_ssm(ctx, rng);
         SEPPIA_TEST_CHECK(ok);
     });
 }

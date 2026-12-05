@@ -1,6 +1,10 @@
 #include "kernels/attn/common.cuh"
 #include "kernels/attn/gqa_qsa.h"
 
+#include "core/host/math.h"
+#include "core/host/perf.h"
+
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -25,7 +29,40 @@ constexpr int k_topk_nt = 256;
 constexpr int k_topk_h0_bins = 4096;
 constexpr int k_topk_h1_bins = 1024;
 constexpr int k_topk_cand_cap = 2048;
+constexpr int k_topk_multi_max_m = k_gqa_max_m;
+constexpr int k_topk_multi_min_blocks = 4096;
+constexpr int k_topk_multi_splits_hi = 16;
+constexpr int k_topk_multi_splits_lo = 8;
 constexpr int k_max_qsa_heads = 16;
+
+static_assert(4 * k_topk_multi_splits_hi == k_topk_multi_max_m * k_topk_multi_splits_lo);
+
+constexpr int topk_max_splits_for_m(int m) noexcept {
+    if (m <= 0 || m > k_topk_multi_max_m) return 1;
+    return (m <= 4) ? k_topk_multi_splits_hi : k_topk_multi_splits_lo;
+}
+
+constexpr std::size_t topk_half_bytes(int max_m, int max_splits, int top_blocks) noexcept {
+    const std::size_t elems = static_cast<std::size_t>(max_m) *
+                              static_cast<std::size_t>(max_splits) *
+                              static_cast<std::size_t>(top_blocks);
+    return math::align_up(elems * sizeof(uint32_t), std::size_t{256});
+}
+
+struct TopkScratchViews {
+    uint32_t* keys = nullptr;
+    int32_t* idxs = nullptr;
+};
+
+TopkScratchViews topk_scratch_views(void* scratch, int m, int max_splits,
+                                    int top_blocks) noexcept {
+    const std::size_t half = topk_half_bytes(m, max_splits, top_blocks);
+    auto* const base = static_cast<char*>(scratch);
+    return TopkScratchViews{
+        .keys = reinterpret_cast<uint32_t*>(base),
+        .idxs = reinterpret_cast<int32_t*>(base + half),
+    };
+}
 
 __global__ void __launch_bounds__(k_append_nt)
 qsa_append_blocks_kernel(const uint16_t* __restrict__ k_raw,
@@ -382,34 +419,64 @@ __device__ __forceinline__ int smem_lower_bound(const int32_t* arr, int n, int32
     return lo;
 }
 
-template <int kShift>
+struct ScoreSliceSource {
+    const float* base;
+    int id_offset;
+
+    __device__ __forceinline__ uint32_t key(int pos) const {
+        return float_to_ordered_u32(__ldg(&base[pos]));
+    }
+    __device__ __forceinline__ int32_t id(int pos) const {
+        return static_cast<int32_t>(id_offset + pos);
+    }
+};
+
+struct CandSource {
+    const uint32_t* keys;
+    const int32_t* idxs;
+
+    __device__ __forceinline__ uint32_t key(int pos) const { return __ldg(&keys[pos]); }
+    __device__ __forceinline__ int32_t id(int pos) const { return __ldg(&idxs[pos]); }
+};
+
+__device__ __forceinline__ int compute_topk_eff_splits(int n_blocks, int top_blocks,
+                                                       int max_splits) {
+    if (n_blocks <= top_blocks * 2) return 1;
+    const int ratio = n_blocks / top_blocks;
+    int s = 1;
+    while (s < max_splits && (((s + 1) * (s + 1) + 1) >> 1) <= ratio) ++s;
+    const int cap = n_blocks / (top_blocks * 2);
+    if (s > cap) s = cap;
+    return s < 1 ? 1 : s;
+}
+
+template <int kShift, class Source, bool EmitKeys>
 __device__ __forceinline__ void emit_ascending_ge(
-    const float* __restrict__ score_row, int n_blocks, uint32_t thresh,
-    int32_t (*s_warp_out)[k_qsa_max_top_blocks], uint32_t* s_warp_cnt,
-    int32_t* __restrict__ out_row, int warp, int lane) {
-    const int w_chunk = (((n_blocks + 7) >> 3) + 31) & ~31;
-    const int b_lo = (warp * w_chunk < n_blocks) ? (warp * w_chunk) : n_blocks;
-    const int b_hi = (b_lo + w_chunk < n_blocks) ? (b_lo + w_chunk) : n_blocks;
+    Source src, int n, uint32_t thresh, int32_t (*s_warp_out)[k_qsa_max_top_blocks],
+    uint32_t* s_warp_cnt, uint32_t* __restrict__ out_keys, int32_t* __restrict__ out_idxs,
+    int warp, int lane) {
+    const int w_chunk = (((n + 7) >> 3) + 31) & ~31;
+    const int b_lo = (warp * w_chunk < n) ? (warp * w_chunk) : n;
+    const int b_hi = (b_lo + w_chunk < n) ? (b_lo + w_chunk) : n;
     const uint32_t lane_mask = (1u << lane) - 1u;
 
     uint32_t w_cnt = 0u;
     for (int base = b_lo; base < b_hi; base += 128) {
-        float f[4];
+        uint32_t k4[4];
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const int b = base + s * 32 + lane;
-            f[s] = (b < b_hi) ? __ldg(&score_row[b]) : 0.0f;
+            k4[s] = (b < b_hi) ? src.key(b) : 0u;
         }
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const int b = base + s * 32 + lane;
             bool take = false;
             if (b < b_hi) {
-                const uint32_t key = float_to_ordered_u32(f[s]);
                 if constexpr (kShift > 0) {
-                    take = (key >> kShift) >= thresh;
+                    take = (k4[s] >> kShift) >= thresh;
                 } else {
-                    take = key >= thresh;
+                    take = k4[s] >= thresh;
                 }
             }
             const uint32_t bal = __ballot_sync(0xFFFFFFFFu, take);
@@ -430,7 +497,13 @@ __device__ __forceinline__ void emit_ascending_ge(
         if (w < warp) w_base += s_warp_cnt[w];
     }
     for (uint32_t i = static_cast<uint32_t>(lane); i < w_cnt; i += 32u) {
-        out_row[w_base + i] = s_warp_out[warp][i];
+        const int pos = s_warp_out[warp][i];
+        out_idxs[w_base + i] = src.id(pos);
+        if constexpr (EmitKeys) {
+            if (out_keys != nullptr) out_keys[w_base + i] = src.key(pos);
+        } else {
+            (void)out_keys;
+        }
     }
 }
 
@@ -491,56 +564,29 @@ __device__ __forceinline__ void find_hist_pivot_desc(const uint32_t* hist, uint3
     __syncthreads();
 }
 
-__global__ void __launch_bounds__(k_topk_nt, 4)
-qsa_select_topk_kernel(const float* __restrict__ scores, int compress_ratio, int top_blocks,
-                       int64_t pos0_val, const int64_t* __restrict__ pos_dev, int max_blocks,
-                       int32_t* __restrict__ selected_blocks,
-                       int32_t* __restrict__ selected_counts) {
-    __shared__ __align__(16) TopkShared s_buf;
-    __shared__ __align__(16) uint32_t s_hist1[k_topk_h1_bins];
-    __shared__ __align__(16) int32_t s_sel[k_qsa_max_top_blocks];
-    __shared__ uint32_t s_warp_cnt[2][8];
-    __shared__ uint32_t s_meta[4];
-
-    const int mi = static_cast<int>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-
-    const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int64_t n_vis = (p0 + mi + 1) / compress_ratio;
-    const int n_blocks = n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks;
-    const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
-    if (tid == 0 && selected_counts != nullptr) selected_counts[mi] = k > 0 ? k : 0;
-
-    int32_t* const out_row = selected_blocks + static_cast<std::size_t>(mi) * top_blocks;
-    if (n_blocks <= top_blocks) {
-        for (int i = tid; i < top_blocks; i += k_topk_nt) {
-            out_row[i] = (i < n_blocks) ? i : -1;
-        }
-        return;
-    }
-
-    const float* const score_row = scores + static_cast<std::size_t>(mi) * max_blocks;
-
+template <class Source, bool EmitKeys>
+__device__ __forceinline__ void select_topk_cta(
+    Source src, int n, int k, TopkShared& s_buf, uint32_t (&s_hist1)[k_topk_h1_bins],
+    int32_t (&s_sel)[k_qsa_max_top_blocks], uint32_t (&s_warp_cnt)[2][8], uint32_t (&s_meta)[4],
+    uint32_t* __restrict__ out_keys, int32_t* __restrict__ out_idxs, int tid, int warp, int lane) {
     zero_u32x4<k_topk_h0_bins>(s_buf.hist0, tid);
     zero_u32x4<k_topk_h1_bins>(s_hist1, tid);
     __syncthreads();
 
-    for (int base = 0; base < n_blocks; base += 4 * k_topk_nt) {
-        float f[4];
+    for (int base = 0; base < n; base += 4 * k_topk_nt) {
+        uint32_t k4[4];
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const int b = base + s * k_topk_nt + tid;
-            f[s] = (b < n_blocks) ? __ldg(&score_row[b]) : 0.0f;
+            k4[s] = (b < n) ? src.key(b) : 0u;
         }
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const int b = base + s * k_topk_nt + tid;
-            const bool valid = (b < n_blocks);
+            const bool valid = (b < n);
             const uint32_t vmask = __ballot_sync(0xFFFFFFFFu, valid);
             if (valid) {
-                hist_add_masked(s_buf.hist0, float_to_ordered_u32(f[s]) >> 20, vmask, lane);
+                hist_add_masked(s_buf.hist0, k4[s] >> 20, vmask, lane);
             }
         }
     }
@@ -553,8 +599,8 @@ qsa_select_topk_kernel(const float* __restrict__ scores, int compress_ratio, int
     const uint32_t pcnt0 = s_meta[3];
 
     if (pcnt0 == rem0) {
-        emit_ascending_ge<20>(score_row, n_blocks, pivot0, s_buf.warp_out, s_warp_cnt[0], out_row,
-                              warp, lane);
+        emit_ascending_ge<20, Source, EmitKeys>(src, n, pivot0, s_buf.warp_out, s_warp_cnt[0],
+                                                out_keys, out_idxs, warp, lane);
         return;
     }
 
@@ -564,15 +610,14 @@ qsa_select_topk_kernel(const float* __restrict__ scores, int compress_ratio, int
         uint32_t gt_total = 0u;
         uint32_t eq_total = 0u;
         int parity = 0;
-        for (int base = 0; base < n_blocks; base += 1024) {
+        for (int base = 0; base < n; base += 1024) {
             const int w_base_b = base + warp * 128;
-            float f[4];
+            uint32_t key[4];
 #pragma unroll
             for (int s = 0; s < 4; ++s) {
                 const int b = w_base_b + s * 32 + lane;
-                f[s] = (b < n_blocks) ? __ldg(&score_row[b]) : 0.0f;
+                key[s] = (b < n) ? src.key(b) : 0u;
             }
-            uint32_t key[4];
             uint32_t gt_mask[4];
             uint32_t eq_mask[4];
             uint32_t w_gt = 0u;
@@ -580,8 +625,7 @@ qsa_select_topk_kernel(const float* __restrict__ scores, int compress_ratio, int
 #pragma unroll
             for (int s = 0; s < 4; ++s) {
                 const int b = w_base_b + s * 32 + lane;
-                const bool valid = (b < n_blocks);
-                key[s] = valid ? float_to_ordered_u32(f[s]) : 0u;
+                const bool valid = (b < n);
                 const uint32_t bin = key[s] >> 20;
                 const bool is_gt = valid && (bin > pivot0);
                 const bool is_eq = valid && (bin == pivot0);
@@ -736,29 +780,30 @@ qsa_select_topk_kernel(const float* __restrict__ scores, int compress_ratio, int
         }
         __syncthreads();
         for (int i = tid; i < k; i += k_topk_nt) {
-            out_row[i] = s_buf.warp_out[0][i];
+            const int idx = s_buf.warp_out[0][i];
+            out_idxs[i] = src.id(idx);
+            if constexpr (EmitKeys) {
+                if (out_keys != nullptr) out_keys[i] = src.key(idx);
+            } else {
+                (void)out_keys;
+            }
         }
         return;
     }
 
-    for (int base = 0; base < n_blocks; base += 4 * k_topk_nt) {
-        float f[4];
+    for (int base = 0; base < n; base += 4 * k_topk_nt) {
+        uint32_t k4[4];
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const int b = base + s * k_topk_nt + tid;
-            f[s] = (b < n_blocks) ? __ldg(&score_row[b]) : 0.0f;
+            k4[s] = (b < n) ? src.key(b) : 0u;
         }
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const int b = base + s * k_topk_nt + tid;
-            uint32_t key = 0u;
-            bool match = false;
-            if (b < n_blocks) {
-                key = float_to_ordered_u32(f[s]);
-                match = ((key >> 20) == pivot0);
-            }
+            const bool match = (b < n) && ((k4[s] >> 20) == pivot0);
             const uint32_t mmask = __ballot_sync(0xFFFFFFFFu, match);
-            if (match) hist_add_masked(s_hist1, (key >> 10) & 0x3FFu, mmask, lane);
+            if (match) hist_add_masked(s_hist1, (k4[s] >> 10) & 0x3FFu, mmask, lane);
         }
     }
     __syncthreads();
@@ -770,31 +815,26 @@ qsa_select_topk_kernel(const float* __restrict__ scores, int compress_ratio, int
     const uint32_t prefix22 = (pivot0 << 10) | pivot1;
 
     if (pcnt1 == rem1) {
-        emit_ascending_ge<10>(score_row, n_blocks, prefix22, s_buf.warp_out, s_warp_cnt[0], out_row,
-                              warp, lane);
+        emit_ascending_ge<10, Source, EmitKeys>(src, n, prefix22, s_buf.warp_out, s_warp_cnt[0],
+                                                out_keys, out_idxs, warp, lane);
         return;
     }
 
     zero_u32x4<k_topk_h1_bins>(s_hist1, tid);
     __syncthreads();
-    for (int base = 0; base < n_blocks; base += 4 * k_topk_nt) {
-        float f[4];
+    for (int base = 0; base < n; base += 4 * k_topk_nt) {
+        uint32_t k4[4];
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const int b = base + s * k_topk_nt + tid;
-            f[s] = (b < n_blocks) ? __ldg(&score_row[b]) : 0.0f;
+            k4[s] = (b < n) ? src.key(b) : 0u;
         }
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const int b = base + s * k_topk_nt + tid;
-            uint32_t key = 0u;
-            bool match = false;
-            if (b < n_blocks) {
-                key = float_to_ordered_u32(f[s]);
-                match = ((key >> 10) == prefix22);
-            }
+            const bool match = (b < n) && ((k4[s] >> 10) == prefix22);
             const uint32_t mmask = __ballot_sync(0xFFFFFFFFu, match);
-            if (match) hist_add_masked(s_hist1, key & 0x3FFu, mmask, lane);
+            if (match) hist_add_masked(s_hist1, k4[s] & 0x3FFu, mmask, lane);
         }
     }
     __syncthreads();
@@ -805,31 +845,30 @@ qsa_select_topk_kernel(const float* __restrict__ scores, int compress_ratio, int
     const uint32_t eq_cnt = s_meta[3];
 
     if (eq_cnt == need_eq) {
-        emit_ascending_ge<0>(score_row, n_blocks, thresh, s_buf.warp_out, s_warp_cnt[0], out_row,
-                             warp, lane);
+        emit_ascending_ge<0, Source, EmitKeys>(src, n, thresh, s_buf.warp_out, s_warp_cnt[0],
+                                               out_keys, out_idxs, warp, lane);
         return;
     }
 
-    const int w_chunk = (((n_blocks + 7) >> 3) + 31) & ~31;
-    const int b_lo = (warp * w_chunk < n_blocks) ? (warp * w_chunk) : n_blocks;
-    const int b_hi = (b_lo + w_chunk < n_blocks) ? (b_lo + w_chunk) : n_blocks;
+    const int w_chunk = (((n + 7) >> 3) + 31) & ~31;
+    const int b_lo = (warp * w_chunk < n) ? (warp * w_chunk) : n;
+    const int b_hi = (b_lo + w_chunk < n) ? (b_lo + w_chunk) : n;
 
     uint32_t my_gt = 0u;
     uint32_t my_eq = 0u;
     for (int base = b_lo; base < b_hi; base += 128) {
-        float f[4];
+        uint32_t k4[4];
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const int b = base + s * 32 + lane;
-            f[s] = (b < b_hi) ? __ldg(&score_row[b]) : 0.0f;
+            k4[s] = (b < b_hi) ? src.key(b) : 0u;
         }
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const int b = base + s * 32 + lane;
             if (b < b_hi) {
-                const uint32_t key = float_to_ordered_u32(f[s]);
-                if (key > thresh) ++my_gt;
-                else if (key == thresh) ++my_eq;
+                if (k4[s] > thresh) ++my_gt;
+                else if (k4[s] == thresh) ++my_eq;
             }
         }
     }
@@ -867,7 +906,7 @@ qsa_select_topk_kernel(const float* __restrict__ scores, int compress_ratio, int
     for (int base = b_lo; base < b_hi && w_cnt < my_take; base += 32) {
         const int b = base + lane;
         const bool valid = (b < b_hi);
-        const uint32_t key = valid ? float_to_ordered_u32(__ldg(&score_row[b])) : 0u;
+        const uint32_t key = valid ? src.key(b) : 0u;
         const bool is_gt = valid && (key > thresh);
         const bool is_eq = valid && (key == thresh);
         const uint32_t eq_bal = __ballot_sync(0xFFFFFFFFu, is_eq);
@@ -882,8 +921,148 @@ qsa_select_topk_kernel(const float* __restrict__ scores, int compress_ratio, int
     }
     __syncwarp();
     for (uint32_t i = static_cast<uint32_t>(lane); i < w_cnt; i += 32u) {
-        out_row[out_off + i] = s_buf.warp_out[warp][i];
+        const int idx = s_buf.warp_out[warp][i];
+        out_idxs[out_off + i] = src.id(idx);
+        if constexpr (EmitKeys) {
+            if (out_keys != nullptr) out_keys[out_off + i] = src.key(idx);
+        } else {
+            (void)out_keys;
+        }
     }
+}
+
+__global__ void __launch_bounds__(k_topk_nt, 4)
+qsa_select_topk_kernel(const float* __restrict__ scores, int compress_ratio, int top_blocks,
+                       int64_t pos0_val, const int64_t* __restrict__ pos_dev, int max_blocks,
+                       int32_t* __restrict__ selected_blocks,
+                       int32_t* __restrict__ selected_counts) {
+    __shared__ __align__(16) TopkShared s_buf;
+    __shared__ __align__(16) uint32_t s_hist1[k_topk_h1_bins];
+    __shared__ __align__(16) int32_t s_sel[k_qsa_max_top_blocks];
+    __shared__ uint32_t s_warp_cnt[2][8];
+    __shared__ uint32_t s_meta[4];
+
+    const int mi = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
+    const int64_t n_vis = (p0 + mi + 1) / compress_ratio;
+    const int n_blocks =
+        n_vis <= 0 ? 0 : (n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks);
+    const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
+    if (tid == 0 && selected_counts != nullptr) selected_counts[mi] = k > 0 ? k : 0;
+
+    int32_t* const out_row = selected_blocks + static_cast<std::size_t>(mi) * top_blocks;
+    if (n_blocks <= top_blocks) {
+        for (int i = tid; i < top_blocks; i += k_topk_nt) {
+            out_row[i] = (i < n_blocks) ? i : -1;
+        }
+        return;
+    }
+
+    const float* const score_row = scores + static_cast<std::size_t>(mi) * max_blocks;
+    const ScoreSliceSource src{score_row, 0};
+    select_topk_cta<ScoreSliceSource, false>(src, n_blocks, k, s_buf, s_hist1, s_sel, s_warp_cnt,
+                                             s_meta, nullptr, out_row, tid, warp, lane);
+}
+
+__global__ void __launch_bounds__(k_topk_nt, 4)
+qsa_select_topk_stage1_kernel(const float* __restrict__ scores, int compress_ratio, int top_blocks,
+                              int64_t pos0_val, const int64_t* __restrict__ pos_dev, int max_blocks,
+                              int max_splits, uint32_t* __restrict__ cand_keys,
+                              int32_t* __restrict__ cand_idxs,
+                              int32_t* __restrict__ selected_blocks,
+                              int32_t* __restrict__ selected_counts) {
+    __shared__ __align__(16) TopkShared s_buf;
+    __shared__ __align__(16) uint32_t s_hist1[k_topk_h1_bins];
+    __shared__ __align__(16) int32_t s_sel[k_qsa_max_top_blocks];
+    __shared__ uint32_t s_warp_cnt[2][8];
+    __shared__ uint32_t s_meta[4];
+
+    const int split_idx = static_cast<int>(blockIdx.x);
+    const int mi = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
+    const int64_t n_vis = (p0 + mi + 1) / compress_ratio;
+    const int n_blocks =
+        n_vis <= 0 ? 0 : (n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks);
+    const int eff_splits = compute_topk_eff_splits(n_blocks, top_blocks, max_splits);
+    if (split_idx >= eff_splits) return;
+
+    int slice_lo = 0;
+    int slice_len = n_blocks;
+    uint32_t* out_keys = nullptr;
+    int32_t* out_idxs = nullptr;
+    if (eff_splits == 1) {
+        const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
+        if (tid == 0 && selected_counts != nullptr) selected_counts[mi] = k > 0 ? k : 0;
+        out_idxs = selected_blocks + static_cast<std::size_t>(mi) * top_blocks;
+        if (n_blocks <= top_blocks) {
+            for (int i = tid; i < top_blocks; i += k_topk_nt) {
+                out_idxs[i] = (i < n_blocks) ? i : -1;
+            }
+            return;
+        }
+    } else {
+        const int base_len = n_blocks / eff_splits;
+        const int rem = n_blocks - base_len * eff_splits;
+        slice_lo = split_idx * base_len + (split_idx < rem ? split_idx : rem);
+        slice_len = base_len + (split_idx < rem ? 1 : 0);
+        const std::size_t out_off =
+            (static_cast<std::size_t>(mi) * static_cast<std::size_t>(max_splits) +
+             static_cast<std::size_t>(split_idx)) *
+            static_cast<std::size_t>(top_blocks);
+        out_keys = cand_keys + out_off;
+        out_idxs = cand_idxs + out_off;
+    }
+
+    const float* const score_row = scores + static_cast<std::size_t>(mi) * max_blocks;
+    const ScoreSliceSource src{score_row + slice_lo, slice_lo};
+    select_topk_cta<ScoreSliceSource, true>(src, slice_len, top_blocks, s_buf, s_hist1, s_sel,
+                                            s_warp_cnt, s_meta, out_keys, out_idxs, tid, warp,
+                                            lane);
+}
+
+__global__ void __launch_bounds__(k_topk_nt, 4)
+qsa_select_topk_stage2_kernel(const uint32_t* __restrict__ cand_keys,
+                              const int32_t* __restrict__ cand_idxs, int compress_ratio,
+                              int top_blocks, int64_t pos0_val, const int64_t* __restrict__ pos_dev,
+                              int max_blocks, int max_splits, int32_t* __restrict__ selected_blocks,
+                              int32_t* __restrict__ selected_counts) {
+    __shared__ __align__(16) TopkShared s_buf;
+    __shared__ __align__(16) uint32_t s_hist1[k_topk_h1_bins];
+    __shared__ __align__(16) int32_t s_sel[k_qsa_max_top_blocks];
+    __shared__ uint32_t s_warp_cnt[2][8];
+    __shared__ uint32_t s_meta[4];
+
+    const int mi = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
+    const int64_t n_vis = (p0 + mi + 1) / compress_ratio;
+    const int n_blocks =
+        n_vis <= 0 ? 0 : (n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks);
+    const int eff_splits = compute_topk_eff_splits(n_blocks, top_blocks, max_splits);
+    if (eff_splits <= 1) return;
+
+    if (tid == 0 && selected_counts != nullptr) selected_counts[mi] = top_blocks;
+
+    const std::size_t row_off = static_cast<std::size_t>(mi) *
+                                static_cast<std::size_t>(max_splits) *
+                                static_cast<std::size_t>(top_blocks);
+    const int total_cands = eff_splits * top_blocks;
+    int32_t* const out_row =
+        selected_blocks + static_cast<std::size_t>(mi) * static_cast<std::size_t>(top_blocks);
+    const CandSource src{cand_keys + row_off, cand_idxs + row_off};
+    select_topk_cta<CandSource, false>(src, total_cands, top_blocks, s_buf, s_hist1, s_sel,
+                                       s_warp_cnt, s_meta, nullptr, out_row, tid, warp, lane);
 }
 
 }  // namespace
@@ -930,9 +1109,22 @@ void qsa_index_append(const QsaIndexAppend& args, Stream stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
+std::size_t qsa_select_topk_scratch_bytes(int max_m, int top_blocks) noexcept {
+    if (max_m <= 0 || top_blocks <= 0 || top_blocks > k_qsa_max_top_blocks) return 0;
+    const int max_splits = topk_max_splits_for_m(max_m);
+    if (max_splits <= 1) return 0;
+    return std::size_t{2} * topk_half_bytes(max_m, max_splits, top_blocks);
+}
+
 std::size_t qsa_index_select_scratch_bytes(int max_m, int max_blocks) noexcept {
     if (max_m <= 0 || max_blocks <= 0) return 0;
-    return static_cast<std::size_t>(max_m) * static_cast<std::size_t>(max_blocks) * sizeof(float);
+    const std::size_t scores_bytes =
+        static_cast<std::size_t>(max_m) * static_cast<std::size_t>(max_blocks) * sizeof(float);
+    if (max_blocks < k_topk_multi_min_blocks) return scores_bytes;
+    const std::size_t topk_cap =
+        std::size_t{2} *
+        topk_half_bytes(k_topk_multi_max_m, k_topk_multi_splits_lo, k_qsa_max_top_blocks);
+    return math::align_up(scores_bytes, std::size_t{256}) + topk_cap;
 }
 
 void qsa_select_topk(const QsaSelectTopk& args, Stream stream) {
@@ -945,6 +1137,30 @@ void qsa_select_topk(const QsaSelectTopk& args, Stream stream) {
     SEPPIA_CHECK(args.max_blocks == 0 || args.scores != nullptr, "qsa_select_topk: null scores");
 
     auto s = static_cast<cudaStream_t>(stream);
+    const int max_splits = topk_max_splits_for_m(args.m);
+    const std::size_t need_scratch = qsa_select_topk_scratch_bytes(args.m, args.top_blocks);
+    if (max_splits > 1 && args.max_blocks > args.top_blocks * 2 && args.topk_scratch != nullptr) {
+        const bool aligned_ws = (reinterpret_cast<std::uintptr_t>(args.topk_scratch) & 15u) == 0u;
+        if (aligned_ws && args.topk_scratch_bytes >= need_scratch) {
+            const TopkScratchViews sv =
+                topk_scratch_views(args.topk_scratch, args.m, max_splits, args.top_blocks);
+            const dim3 grid1(static_cast<unsigned>(max_splits), static_cast<unsigned>(args.m));
+            qsa_select_topk_stage1_kernel<<<grid1, k_topk_nt, 0, s>>>(
+                args.scores, args.compress_ratio, args.top_blocks, args.pos0, args.pos_dev,
+                args.max_blocks, max_splits, sv.keys, sv.idxs, args.selected_blocks,
+                args.selected_counts);
+            CUDA_CHECK(cudaGetLastError());
+
+            qsa_select_topk_stage2_kernel<<<static_cast<unsigned>(args.m), k_topk_nt, 0, s>>>(
+                sv.keys, sv.idxs, args.compress_ratio, args.top_blocks, args.pos0, args.pos_dev,
+                args.max_blocks, max_splits, args.selected_blocks, args.selected_counts);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        perf::state().note("qsa_topk_multi_fallback",
+                           "insufficient or misaligned topk scratch; using single-CTA topk");
+    }
+
     qsa_select_topk_kernel<<<static_cast<unsigned>(args.m), k_topk_nt, 0, s>>>(
         args.scores, args.compress_ratio, args.top_blocks, args.pos0, args.pos_dev, args.max_blocks,
         args.selected_blocks, args.selected_counts);
@@ -964,22 +1180,30 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
     SEPPIA_CHECK(args.q_idx != nullptr && args.k_pool_fp8 != nullptr &&
                      args.selected_blocks != nullptr,
                  "qsa_index_select: null pointer");
+    SEPPIA_CHECK(args.max_blocks_hint >= 0, "qsa_index_select: negative max_blocks_hint");
 
     const int max_blocks =
         args.max_blocks > 0
             ? args.max_blocks
             : static_cast<int>((args.pos0 + args.m) / args.compress_ratio);
-    const std::size_t need = qsa_index_select_scratch_bytes(args.m, max_blocks);
-    SEPPIA_CHECK(max_blocks == 0 || (args.scratch != nullptr && args.scratch_bytes >= need),
+    const std::size_t scores_bytes =
+        static_cast<std::size_t>(args.m) * static_cast<std::size_t>(max_blocks) * sizeof(float);
+    SEPPIA_CHECK(max_blocks == 0 || (args.scratch != nullptr && args.scratch_bytes >= scores_bytes),
                  "qsa_index_select: insufficient scratch");
 
     auto s = static_cast<cudaStream_t>(stream);
     auto* const scores = static_cast<float*>(args.scratch);
+    const int hinted_blocks =
+        (args.max_blocks_hint > 0 && args.max_blocks_hint < max_blocks) ? args.max_blocks_hint
+                                                                        : max_blocks;
     const int grid_blocks =
         args.pos_dev != nullptr
-            ? max_blocks
+            ? hinted_blocks
             : std::min<int>(max_blocks,
                             static_cast<int>((args.pos0 + args.m) / args.compress_ratio));
+    SEPPIA_CHECK(args.pos_dev != nullptr || args.max_blocks_hint == 0 ||
+                     args.max_blocks_hint >= grid_blocks,
+                 "qsa_index_select: max_blocks_hint < visible blocks");
 
     if (grid_blocks > 0) {
         if (args.m >= 2) {
@@ -1001,6 +1225,18 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
         CUDA_CHECK(cudaGetLastError());
     }
 
+    void* topk_ws = args.topk_scratch;
+    std::size_t topk_ws_bytes = args.topk_scratch_bytes;
+    if (topk_ws == nullptr && grid_blocks >= k_topk_multi_min_blocks) {
+        const std::size_t need_topk = qsa_select_topk_scratch_bytes(args.m, top_blocks);
+        const std::size_t aligned_scores = math::align_up(scores_bytes, std::size_t{256});
+        if (need_topk > 0 && args.scratch != nullptr &&
+            args.scratch_bytes >= aligned_scores + need_topk) {
+            topk_ws = static_cast<char*>(args.scratch) + aligned_scores;
+            topk_ws_bytes = args.scratch_bytes - aligned_scores;
+        }
+    }
+
     QsaSelectTopk topk{};
     topk.scores = scores;
     topk.m = args.m;
@@ -1011,6 +1247,8 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
     topk.max_blocks = max_blocks;
     topk.selected_blocks = args.selected_blocks;
     topk.selected_counts = args.selected_counts;
+    topk.topk_scratch = topk_ws;
+    topk.topk_scratch_bytes = topk_ws_bytes;
     qsa_select_topk(topk, stream);
 }
 

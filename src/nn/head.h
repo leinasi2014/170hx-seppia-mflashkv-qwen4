@@ -38,6 +38,10 @@ struct LmHead {
 
   void argmax_pruned(Ctx& c, Tensor<const __nv_bfloat16> x, std::int32_t* out,
                      kernels::head::pruned::Stats* stats_dev = nullptr) const;
+
+  bool supports_argmax_fused(int m) const noexcept;
+  bool argmax_fused(Ctx& c, Tensor<const __nv_bfloat16> x, std::int32_t* out_ids,
+                    int valid_vocab = 0) const;
 };
 
 struct Sampler {
@@ -59,6 +63,15 @@ struct Sampler {
               std::int64_t stride_elems = 0,
               const kernels::head::VerifyScratch& verify_scratch = {},
               const kernels::head::Workspace& ws = {}) const;
+
+  void verify_greedy_from_argmax(Ctx& c, const std::int32_t* target_argmax,
+                                 const std::int32_t* draft_tokens, int m,
+                                 kernels::head::AcceptResult* out,
+                                 const std::int32_t* count_dev = nullptr) const;
+
+  void verify_greedy_from_argmax(Ctx& c, const std::int32_t* target_argmax, int m,
+                                 const draft::Proposal& proposal,
+                                 kernels::head::AcceptResult* out) const;
 };
 
 static_assert(std::is_trivially_copyable_v<LmHead>);

@@ -382,6 +382,21 @@ void verify_accept_greedy(const int32_t* target_argmax, int m, const draft::Prop
     CUDA_CHECK(cudaGetLastError());
 }
 
+void verify_greedy_from_argmax(const int32_t* target_argmax, const int32_t* draft_tokens, int m,
+                               AcceptResult* out, Stream stream, const int32_t* count_dev) {
+    SEPPIA_CHECK(m >= 1 && m <= k_fast_max_rows,
+                 "head::verify_greedy_from_argmax: m must be in 1..8");
+    SEPPIA_CHECK(target_argmax != nullptr && out != nullptr,
+                 "head::verify_greedy_from_argmax: null pointer");
+    const int n_cap = m - 1;
+    if (n_cap > 0) {
+        SEPPIA_CHECK(draft_tokens != nullptr,
+                     "head::verify_greedy_from_argmax: draft_tokens required when m > 1");
+    }
+    greedy_accept_kernel<<<1, 1, 0, stream>>>(target_argmax, draft_tokens, count_dev, n_cap, out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void verify_accept(const float* target_logits, int m, int vocab, int64_t target_stride_elems,
                    const draft::Proposal& proposal, const SamplingParams& params, SamplerRng& rng,
                    const VerifyScratch& scratch, AcceptResult* out, const Workspace& ws,

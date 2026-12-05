@@ -138,6 +138,17 @@ bool can_prefill_int8_sm86(const weights::Dense& w, int m) noexcept {
     return m >= 256 && w.rows >= 256 && w.cols >= 2048 && can_prefill_quant_dense(w, m);
 }
 
+int compute_qsa_block_bucket(int cur_pos, int m, int compress_ratio, int max_blocks) noexcept {
+    if (max_blocks <= 0 || compress_ratio <= 0) return 0;
+    const int needed = math::ceil_div(cur_pos + m, compress_ratio);
+    int b = 4096;
+    while (b < needed && b < max_blocks) {
+        if (b > max_blocks / 2) return max_blocks;
+        b <<= 1;
+    }
+    return std::min(b, max_blocks);
+}
+
 }  // namespace
 
 nn::Linear Qwen4Runtime::make_linear(const weights::Dense& w) const noexcept {
@@ -644,7 +655,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
 }
 
 void Qwen4Runtime::run_ple_layer(nn::Ctx& c, const StageState& st, const LayerWeights& lw,
-                                 nn::Tensor<__nv_bfloat16> hc_state, int tokens,
+                                 nn::Tensor<__nv_bfloat16> hc_state, int tokens, bool is_prefill,
                                  bool record_snapshots) const {
     if (!state_->has_ple || !lw.ple.valid() || tokens <= 0) return;
 
@@ -677,6 +688,10 @@ void Qwen4Runtime::run_ple_layer(nn::Ctx& c, const StageState& st, const LayerWe
     auto gated_norm = c.alloc<__nv_bfloat16>(tokens, hc_dim);
 
     if (!c.is_measuring()) {
+        const bool verify_stage = record_snapshots && !is_prefill;
+        if (verify_stage) {
+            SEPPIA_CHECK(st.ple_conv_snap != nullptr, "qwen4::run_ple_layer: missing ple_conv_snap");
+        }
         kernels_q4::grouped_rms_norm_bf16(key.data, lw.ple.norm_key, key.data, tokens, hc_count,
                                           hidden, model_.rms_norm_eps, c.stream);
         kernels_q4::grouped_rms_norm_bf16(hc_state.data, lw.ple.norm_query, query.data, tokens,
@@ -686,9 +701,10 @@ void Qwen4Runtime::run_ple_layer(nn::Ctx& c, const StageState& st, const LayerWe
         kernels_q4::grouped_rms_norm_bf16(gated.data, lw.ple.norm_conv, gated_norm.data, tokens,
                                           hc_count, hidden, model_.rms_norm_eps, c.stream);
         kernels_q4::ple_dilated_conv1d_silu_add(
-            gated_norm.data, gated.data, lw.ple.conv_w, st.ple_conv, st.ple_conv, hc_state.data,
-            tokens, hc_dim, pp.conv_k, pp.ngram_size, c.stream,
-            record_snapshots ? st.ple_conv_snap : nullptr, -1);
+            gated_norm.data, gated.data, lw.ple.conv_w, st.ple_conv,
+            verify_stage ? nullptr : st.ple_conv, hc_state.data, tokens, hc_dim, pp.conv_k,
+            pp.ngram_size, c.stream, verify_stage ? st.ple_conv_snap : nullptr,
+            verify_stage ? 0 : -1);
     }
 }
 
@@ -748,39 +764,62 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const StageSta
         z_in = z.data;
     }
 
+    const bool verify_stage = record_snapshots && !is_prefill && !c.is_measuring();
+    const auto gi = static_cast<std::size_t>(gdn_idx);
+    if (verify_stage) {
+        SEPPIA_CHECK(tokens <= k_max_decode_m && st.gdn_ver_conv_out[gi] != nullptr &&
+                         st.gdn_ver_ba[gi] != nullptr && st.gdn_conv_snap[gi] != nullptr,
+                     "qwen4::run_gdn_layer: missing verify replay buffers");
+    }
+
     const bool merged_ba = (lw.gdn.ba.data != nullptr);
     nn::Tensor<__nv_bfloat16> ba{};
     nn::Tensor<__nv_bfloat16> b{};
     nn::Tensor<__nv_bfloat16> a{};
     if (merged_ba) {
-        ba = run_linear_bf16_prepared(c, lw.gdn.ba, x, q8_x, &qx_gdn);
+        if (verify_stage) {
+            ba = {st.gdn_ver_ba[gi], tokens, 2 * shape.v_heads};
+            run_linear_bf16_prepared(c, lw.gdn.ba, x, ba, q8_x, &qx_gdn);
+        } else {
+            ba = run_linear_bf16_prepared(c, lw.gdn.ba, x, q8_x, &qx_gdn);
+        }
         if (tokens == 1) {
             b = {ba.data, 1, shape.v_heads};
             a = {ba.data ? ba.data + shape.v_heads : nullptr, 1, shape.v_heads};
         }
     } else {
-        b = run_linear_bf16_prepared(c, lw.gdn.b, x, q8_x, &qx_gdn);
-        a = run_linear_bf16_prepared(c, lw.gdn.a, x, q8_x, &qx_gdn);
+        if (verify_stage) {
+            const std::size_t a_off = gdn_ver_ba_a_offset(shape.v_heads);
+            b = {st.gdn_ver_ba[gi], tokens, shape.v_heads};
+            a = {st.gdn_ver_ba[gi] + a_off, tokens, shape.v_heads};
+            run_linear_bf16_prepared(c, lw.gdn.b, x, b, q8_x, &qx_gdn);
+            run_linear_bf16_prepared(c, lw.gdn.a, x, a, q8_x, &qx_gdn);
+        } else {
+            b = run_linear_bf16_prepared(c, lw.gdn.b, x, q8_x, &qx_gdn);
+            a = run_linear_bf16_prepared(c, lw.gdn.a, x, q8_x, &qx_gdn);
+        }
     }
 
-    auto qkv_conv = c.alloc<__nv_bfloat16>(tokens, qkv_dim);
+    nn::Tensor<__nv_bfloat16> qkv_conv =
+        verify_stage ? nn::Tensor<__nv_bfloat16>{st.gdn_ver_conv_out[gi], tokens, qkv_dim}
+                     : c.alloc<__nv_bfloat16>(tokens, qkv_dim);
     auto core_out = c.alloc<__nv_bfloat16>(tokens, val_dim);
 
-    float* const conv_s = st.gdn_conv[static_cast<std::size_t>(gdn_idx)];
-    float* const rec_s = st.gdn_rec[static_cast<std::size_t>(gdn_idx)];
-    float* const conv_snap =
-        record_snapshots ? st.gdn_conv_snap[static_cast<std::size_t>(gdn_idx)] : nullptr;
-    float* const rec_snap =
-        record_snapshots ? st.gdn_rec_snap[static_cast<std::size_t>(gdn_idx)] : nullptr;
+    float* const conv_s = st.gdn_conv[gi];
+    float* const rec_s = st.gdn_rec[gi];
+    float* const conv_snap = verify_stage ? st.gdn_conv_snap[gi] : nullptr;
 
     if (!c.is_measuring()) {
+        float* const conv_out_s = verify_stage ? nullptr : conv_s;
+        const int conv_commit = verify_stage ? 0 : -1;
         if (merged_qkvz && tokens > 1) {
-            kernels_q4::gdn_conv1d_silu_strided(qkv_in, qkv_stride, lw.gdn.conv_w, conv_s, conv_s,
-                                                qkv_conv.data, tokens, qkv_dim, shape.conv_k,
-                                                c.stream, conv_snap, -1);
+            kernels_q4::gdn_conv1d_silu_strided(qkv_in, qkv_stride, lw.gdn.conv_w, conv_s,
+                                                conv_out_s, qkv_conv.data, tokens, qkv_dim,
+                                                shape.conv_k, c.stream, conv_snap, conv_commit);
         } else {
-            kernels::gdn::conv1d_silu(qkv_in, lw.gdn.conv_w, conv_s, conv_s, qkv_conv.data, tokens,
-                                      qkv_dim, shape.conv_k, c.stream, conv_snap, -1);
+            kernels::gdn::conv1d_silu(qkv_in, lw.gdn.conv_w, conv_s, conv_out_s, qkv_conv.data,
+                                      tokens, qkv_dim, shape.conv_k, c.stream, conv_snap,
+                                      conv_commit);
         }
     }
 
@@ -794,10 +833,10 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const StageSta
                 (merged_ba && tokens > 1) ? (ba.data + shape.v_heads) : a.data;
             const __nv_bfloat16* const b_ptr = (merged_ba && tokens > 1) ? ba.data : b.data;
             const int ba_stride = (merged_ba && tokens > 1) ? (2 * shape.v_heads) : shape.v_heads;
-            kernels::gdn::recurrent_step_fused(shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim,
-                                               qkv_dim, a_ptr, b_ptr, lw.gdn.a_log, lw.gdn.dt_bias,
-                                               lw.gdn.a_is_neg_exp, rec_s, rec_s, core_out.data,
-                                               tokens, c.stream, rec_snap, -1, ba_stride);
+            kernels::gdn::recurrent_step_fused(
+                shape, q_ptr, k_ptr, v_ptr, qkv_dim, qkv_dim, qkv_dim, a_ptr, b_ptr, lw.gdn.a_log,
+                lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, verify_stage ? nullptr : rec_s,
+                core_out.data, tokens, c.stream, nullptr, verify_stage ? 0 : -1, ba_stride);
         }
     } else {
         auto g_buf = c.alloc<float>(tokens, shape.v_heads);
@@ -852,7 +891,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const StageSta
                                                       const int64_t* pos_dev,
                                                       const int32_t* mrope_thw, bool is_prefill,
                                                       bool sparse_qsa,
-                                                      bool record_snapshots) const {
+                                                      bool record_snapshots,
+                                                      int qsa_block_bucket) const {
     const int tokens = x.rows;
     const int hidden = model_.hidden;
     const int q_heads = local_model_.q_heads;
@@ -1112,6 +1152,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const StageSta
                 sel.scratch_bytes = sel_ws.bytes;
                 sel.selected_blocks = sel_blocks.data;
                 sel.selected_counts = sel_counts.data;
+                sel.max_blocks_hint = qsa_block_bucket;
                 kernels::attn::qsa_index_select(sel, c.stream);
             }
 
@@ -1324,6 +1365,12 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const StageState& st, const L
         auto wts = c.alloc<float>(tokens, shape.top_k);
         auto act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
         auto moe_f32 = c.alloc<float>(tokens, hidden);
+        const bool use_route_plan =
+            tokens >= 2 && tokens <= k_max_decode_m && shape.experts == 256 && shape.top_k == 8;
+        nn::Workspace route_plan_ws{};
+        if (use_route_plan) {
+            route_plan_ws = c.alloc_ws(sizeof(kernels::moe::MoeRoutePlan));
+        }
         nn::Tensor<__nv_bfloat16> mlp_partial{};
         if (use_tp) mlp_partial = c.alloc<__nv_bfloat16>(tokens, hidden);
 
@@ -1354,6 +1401,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const StageState& st, const L
                 st.router_scratch, st.router_scratch_bytes, st.router_counters,
                 st.router_counter_bytes};
             rcall.use_softmax = true;
+            rcall.route_plan = route_plan_ws.data;
             if (piggyback_gate) {
                 rcall.extra_row_w_bf16 = lw.moe.shared_gate_inp.data;
                 rcall.extra_row_out_bf16 = shared_gate.data;
@@ -1363,10 +1411,12 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const StageState& st, const L
             const kernels::dense::Q8Scratch x_q8 =
                 q8_x_for_moe ? kernels::dense::q8_1_scratch() : kernels::dense::Q8Scratch{};
             const std::size_t q8_act_bytes =
-                static_cast<std::size_t>(tokens) * shape.top_k *
-                static_cast<std::size_t>(shape.inter / 32) * 48u;
+                (tokens == 1) ? (static_cast<std::size_t>(tokens) * shape.top_k *
+                                 static_cast<std::size_t>(shape.inter / 32) * 48u)
+                              : kernels::moe::q8_act_split_bytes(tokens, shape);
             const bool fuse_q8_act =
-                tokens == 1 && q8_x_for_moe && x_q8.qs != nullptr && x_q8.ds != nullptr &&
+                tokens >= 1 && tokens <= k_max_decode_m &&
+                (tokens >= 2 || (q8_x_for_moe && x_q8.qs != nullptr && x_q8.ds != nullptr)) &&
                 kernels::moe::supports_q8_fused_up_down(lw.moe.experts, shape) &&
                 st.moe_scratch != nullptr &&
                 (reinterpret_cast<std::uintptr_t>(st.moe_scratch) & 15u) == 0u &&
@@ -1377,13 +1427,14 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const StageState& st, const L
             kernels::moe::up(x_u16, tokens, idx.data, lw.moe.experts, act_u16, cfg_.facts,
                              cfg_.profile.precision.paths, c.stream, shape,
                              q8_x_for_moe ? x_q8.qs : nullptr, q8_x_for_moe ? x_q8.ds : nullptr,
-                             fuse_q8_act ? st.moe_scratch : nullptr);
+                             fuse_q8_act ? st.moe_scratch : nullptr, route_plan_ws.data);
 
             kernels::moe::Workspace mws{st.moe_scratch, st.moe_scratch_bytes, st.moe_counters,
                                         st.moe_counter_bytes};
             kernels::moe::down(act_u16, tokens, idx.data, wts.data, lw.moe.experts, nullptr,
                                nullptr, moe_f32.data, nullptr, mws, cfg_.facts,
-                               cfg_.profile.precision.paths, c.stream, shape, fuse_q8_act);
+                               cfg_.profile.precision.paths, c.stream, shape, fuse_q8_act,
+                               route_plan_ws.data);
 
             if (defer_shared_to_aux) {
                 st.aux_join_event.wait(c.stream);
@@ -1486,7 +1537,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, const StageState& st, int layer_idx,
                              bool& hc_q8_valid, const float* next_norm_w, bool want_next_hc_q8,
                              int pos0, const int64_t* pos_dev, const int32_t* mrope_thw,
                              bool is_prefill, bool sparse_qsa, bool record_snapshots,
-                             uint16_t* taps_out) const {
+                             uint16_t* taps_out, int qsa_block_bucket) const {
     const LayerWeights& lw =
         weights_->stages[static_cast<std::size_t>(st.stage_idx)].layers[static_cast<std::size_t>(layer_idx)];
     const int tokens = hc_state.rows;
@@ -1495,7 +1546,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, const StageState& st, int layer_idx,
     const int full_iv = model_.full_attn_interval > 0 ? model_.full_attn_interval : k_full_interval;
 
     if (lw.has_ple) {
-        run_ple_layer(c, st, lw, hc_state, tokens, record_snapshots);
+        run_ple_layer(c, st, lw, hc_state, tokens, is_prefill, record_snapshots);
         hc_norm_valid = false;
         hc_q8_valid = false;
     }
@@ -1528,7 +1579,8 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, const StageState& st, int layer_idx,
         auto attn_out =
             lw.full_attn
                 ? run_qsa_layer(c, st, lw, full_attn_index(layer_idx, full_iv), x, x_q8_ready, pos0,
-                                pos_dev, mrope_thw, is_prefill, sparse_qsa, record_snapshots)
+                                pos_dev, mrope_thw, is_prefill, sparse_qsa, record_snapshots,
+                                qsa_block_bucket)
                 : run_gdn_layer(c, st, lw, gdn_index(layer_idx, full_iv), x, x_q8_ready, is_prefill,
                                 record_snapshots);
         hc_q8_valid = false;
@@ -1591,7 +1643,8 @@ void Qwen4Runtime::seal_step_stage(const StageState& st, int m) const {
 }
 
 void Qwen4Runtime::emit_decode_segment(nn::Ctx& c, const StageState& st, const DecodeSegment& seg,
-                                       int m, bool record_snapshots, bool sparse_qsa) const {
+                                       int m, bool record_snapshots, bool sparse_qsa,
+                                       bool argmax_only, int qsa_block_bucket) const {
     const int hidden = model_.hidden;
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * hidden;
@@ -1623,7 +1676,7 @@ void Qwen4Runtime::emit_decode_segment(nn::Ctx& c, const StageState& st, const D
         run_layer(c, st, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
                   next_layer_norm_w(st, il, seg.end, fuse_head),
                   next_layer_wants_hc_q8(st, il, seg.end, fuse_head, m), 0, st.dev_pos, nullptr,
-                  false, sparse_qsa, record_snapshots, taps);
+                  false, sparse_qsa, record_snapshots, taps, qsa_block_bucket);
     }
     if (seg.end == st.spec.layer_end && !c.is_measuring()) seal_step_stage(st, m);
     if (!fuse_head) return;
@@ -1636,7 +1689,12 @@ void Qwen4Runtime::emit_decode_segment(nn::Ctx& c, const StageState& st, const D
                                             : nn::Tensor<const __nv_bfloat16>{},
                               nullptr, hc_q8_valid, false, head_taps, num_taps_, last_slot,
                               dummy_q8, &st);
-    make_lm_head().forward(c, final_h, {state_->dev_logits, m, model_.vocab_size});
+    const nn::LmHead head = make_lm_head();
+    if (argmax_only && head.supports_argmax_fused(m)) {
+        (void)head.argmax_fused(c, final_h, state_->dev_argmax, model_.vocab_size);
+    } else {
+        head.forward(c, final_h, {state_->dev_logits, m, model_.vocab_size});
+    }
 }
 
 void Qwen4Runtime::transfer_hc(int from_stage, int rows) {
@@ -1652,18 +1710,22 @@ void Qwen4Runtime::transfer_hc(int from_stage, int rows) {
 
 void Qwen4Runtime::run_decode_segment(StageState& st, int seg_index, const DecodeSegment& seg,
                                       int m, bool use_graph, bool record_snapshots, bool sparse_qsa,
-                                      bool& graph_ok, const char*& graph_err) {
+                                      bool argmax_only, int qsa_block_bucket, bool& graph_ok,
+                                      const char*& graph_err) {
     const cuda::ScopedDevice guard(st.spec.device);
+    const bool seg_argmax = argmax_only && seg.last && st.head;
+    const int seg_qsa_bucket = sparse_qsa ? qsa_block_bucket : 0;
     auto emit = [&] {
         nn::Ctx c = nn::Ctx::over(st.decode_scratch.data(), st.decode_scratch.capacity_bytes(),
                                   st.stream.get());
-        emit_decode_segment(c, st, seg, m, record_snapshots, sparse_qsa);
+        emit_decode_segment(c, st, seg, m, record_snapshots, sparse_qsa, seg_argmax,
+                            seg_qsa_bucket);
     };
     if (!use_graph) {
         emit();
         return;
     }
-    const GraphKey key{m, seg_index, record_snapshots, sparse_qsa};
+    const GraphKey key{m, seg_index, record_snapshots, sparse_qsa, seg_argmax, seg_qsa_bucket};
     const auto r = model::capture_or_replay(*st.graphs, key, st.stream.get(), emit);
     if (r.status == model::GraphReplay::fallback) {
         emit();
@@ -1672,7 +1734,8 @@ void Qwen4Runtime::run_decode_segment(StageState& st, int seg_index, const Decod
     }
 }
 
-const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_snapshots) {
+const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_snapshots,
+                                           bool argmax_only) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "qwen4: decode width out of range");
     check_allreduce();
 
@@ -1702,6 +1765,9 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
     const int idx_ratio =
         model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
     const bool sparse_qsa = (state_->cur_pos + m) > idx_budget && (idx_budget / idx_ratio) > 0;
+    const int qsa_block_bucket =
+        sparse_qsa ? compute_qsa_block_bucket(state_->cur_pos, m, idx_ratio, state_->max_qsa_blocks)
+                   : 0;
 
     bool graph_ok = true;
     const char* graph_err = nullptr;
@@ -1715,11 +1781,13 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
             tp_worker_.run_pair(
                 [&] {
                     run_decode_segment(state_->stages[0], static_cast<int>(i), seg, m, use_graph,
-                                       record_snapshots, sparse_qsa, ok0, err0);
+                                       record_snapshots, sparse_qsa, argmax_only, qsa_block_bucket,
+                                       ok0, err0);
                 },
                 [&] {
                     run_decode_segment(state_->stages[1], static_cast<int>(i), seg, m, use_graph,
-                                       record_snapshots, sparse_qsa, ok1, err1);
+                                       record_snapshots, sparse_qsa, argmax_only, qsa_block_bucket,
+                                       ok1, err1);
                 });
             graph_ok = graph_ok && ok0 && ok1;
             if (graph_err == nullptr) graph_err = err0 ? err0 : err1;
@@ -1731,7 +1799,7 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
             const DecodeSegment& seg = segments_[i];
             StageState& st = state_->stages[static_cast<std::size_t>(seg.stage)];
             run_decode_segment(st, static_cast<int>(i), seg, m, use_graph, record_snapshots,
-                               sparse_qsa, graph_ok, graph_err);
+                               sparse_qsa, argmax_only, qsa_block_bucket, graph_ok, graph_err);
             if (static_cast<int>(i) == ple_split_segment_) stage_ple_now();
             if (i + 1 < segments_.size() && segments_[i + 1].stage != segments_[i].stage) {
                 transfer_hc(segments_[i].stage, m);

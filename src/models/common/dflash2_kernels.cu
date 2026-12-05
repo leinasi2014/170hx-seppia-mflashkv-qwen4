@@ -1,6 +1,7 @@
 #include "models/common/dflash2.h"
 
 #include "core/cuda/check.h"
+#include "core/cuda/device_cache.h"
 #include "core/cuda/memory.h"
 #include "core/host/check.h"
 #include "kernels/common/convert.cuh"
@@ -8,6 +9,7 @@
 #include "kernels/common/mma.cuh"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/common/topk.cuh"
+#include "kernels/dense/dense.h"
 #include "kernels/dense/weight_tile.cuh"
 
 #include <cuda_bf16.h>
@@ -591,6 +593,362 @@ q6k_topk_mma_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restric
             static_cast<std::size_t>(pk);
         stage_vals[out_idx] = sm_vals[pm][pk];
         stage_ids[out_idx] = sm_ids[pm][pk];
+    }
+}
+
+__global__ void __launch_bounds__(128)
+quantize_q8_split_to_int4_g32_kernel(const uint32_t* __restrict__ qs_u32,
+                                     const uint16_t* __restrict__ ds_u16, std::size_t total_blocks,
+                                     uint32_t* __restrict__ out_qwords,
+                                     uint16_t* __restrict__ out_scales_f16) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int blk_in_warp = lane >> 2;
+    const int t = lane & 3;
+    const std::size_t blk = static_cast<std::size_t>(blockIdx.x) * 32u +
+                            static_cast<std::size_t>(warp * 8 + blk_in_warp);
+    const bool valid = blk < total_blocks;
+
+    uint32_t w_lo = 0u;
+    uint32_t w_hi = 0u;
+    if (valid) {
+        const std::size_t base = blk * 8u + static_cast<std::size_t>(t);
+        w_lo = __ldg(qs_u32 + base);
+        w_hi = __ldg(qs_u32 + base + 4u);
+    }
+
+    int32_t am = 0;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const int32_t vl = static_cast<int32_t>(static_cast<int8_t>((w_lo >> (8 * b)) & 0xFFu));
+        const int32_t vh = static_cast<int32_t>(static_cast<int8_t>((w_hi >> (8 * b)) & 0xFFu));
+        const int32_t al = (vl < 0) ? -vl : vl;
+        const int32_t ah = (vh < 0) ? -vh : vh;
+        am = max(am, max(al, ah));
+    }
+    am = max(am, __shfl_xor_sync(0xFFFFFFFFu, am, 1));
+    am = max(am, __shfl_xor_sync(0xFFFFFFFFu, am, 2));
+    if (!valid) return;
+
+    const float d_q8 = seppia::kernels::quant_f16_to_f32(__ldg(ds_u16 + blk));
+    const __half d_q4_h = __float2half_rn(d_q8 * (static_cast<float>(am) * (1.0f / 7.0f)));
+    const float d_q4_q = __half2float(d_q4_h);
+    const float inv_ratio =
+        (am > 0 && isfinite(d_q4_q) && d_q4_q != 0.0f) ? (d_q8 / d_q4_q) : 0.0f;
+
+    uint32_t packed = 0u;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const int32_t vl = static_cast<int32_t>(static_cast<int8_t>((w_lo >> (8 * b)) & 0xFFu));
+        const int32_t vh = static_cast<int32_t>(static_cast<int8_t>((w_hi >> (8 * b)) & 0xFFu));
+        const uint32_t ul = static_cast<uint32_t>(
+            max(-7, min(7, __float2int_rn(static_cast<float>(vl) * inv_ratio))) + 8);
+        const uint32_t uh = static_cast<uint32_t>(
+            max(-7, min(7, __float2int_rn(static_cast<float>(vh) * inv_ratio))) + 8);
+        packed |= (ul | (uh << 4)) << (8 * b);
+    }
+    out_qwords[blk * 4u + static_cast<std::size_t>(t)] = packed;
+    if (t == 0) out_scales_f16[blk] = __half_as_ushort(d_q4_h);
+}
+
+// w stride 68 (4 mod 32, 16B aligned) and d stride 24 (12 banks mod 32, 16B aligned) avoid SMEM bank conflicts.
+struct alignas(16) MmaI4TileStage {
+    uint32_t w[16][68];
+    uint16_t d[16][24];
+};
+
+static_assert(sizeof(MmaI4TileStage) == 5120);
+static_assert(alignof(MmaI4TileStage) == 16);
+static_assert((offsetof(MmaI4TileStage, d) & 15u) == 0u);
+
+template <int M>
+union MmaI4TileSmem {
+    MmaI4TileStage q[2];
+    float red[4][M][17];
+};
+
+template <seppia::kernels::l2::Evict Evict>
+__device__ __forceinline__ void mma_i4_cp_stage(MmaI4TileStage& st,
+                                                const uint4* __restrict__ q4_u4,
+                                                const uint4* __restrict__ d4_u4, int phys_w0,
+                                                int phys_w1, int phys_d, int c, int nchunks512,
+                                                int warp, int lane, uint64_t wpol) {
+    const int sub_r = lane >> 4;
+    const int u4_col = lane & 15;
+    const std::size_t gb0 =
+        static_cast<std::size_t>(phys_w0) * static_cast<std::size_t>(nchunks512) +
+        static_cast<std::size_t>(c);
+    const std::size_t gb1 =
+        static_cast<std::size_t>(phys_w1) * static_cast<std::size_t>(nchunks512) +
+        static_cast<std::size_t>(c);
+    seppia::kernels::l2::cp_async16<Evict>(
+        st.w[warp * 4 + sub_r] + u4_col * 4, q4_u4 + gb0 * 16u + static_cast<std::size_t>(u4_col),
+        wpol);
+    seppia::kernels::l2::cp_async16<Evict>(
+        st.w[warp * 4 + 2 + sub_r] + u4_col * 4,
+        q4_u4 + gb1 * 16u + static_cast<std::size_t>(u4_col), wpol);
+    if (lane < 8) {
+        const int dk = lane >> 1;
+        const int dhalf = lane & 1;
+        const std::size_t gbd =
+            static_cast<std::size_t>(phys_d) * static_cast<std::size_t>(nchunks512) +
+            static_cast<std::size_t>(c);
+        seppia::kernels::l2::cp_async16<Evict>(&st.d[warp * 4 + dk][dhalf * 8],
+                                               d4_u4 + gbd * 2u + static_cast<std::size_t>(dhalf),
+                                               wpol);
+    }
+}
+
+template <int M>
+__device__ __forceinline__ void mma_i4_accum_stage(const MmaI4TileStage& st, int blk_base,
+                                                   int nblocks, const int32_t* __restrict__ q8_qs,
+                                                   const float2* __restrict__ q8_ds, int warp,
+                                                   int rg, int t, float (&acc)[4]) {
+#pragma unroll
+    for (int ws = 0; ws < 4; ++ws) {
+        const int sb = warp * 4 + ws;
+        const uint32_t raw_a = st.w[rg][sb * 4 + t];
+        const uint32_t raw_b = st.w[rg + 8][sb * 4 + t];
+        const uint32_t a_op[4] = {
+            raw_a & 0x0F0F0F0Fu,
+            raw_b & 0x0F0F0F0Fu,
+            (raw_a >> 4) & 0x0F0F0F0Fu,
+            (raw_b >> 4) & 0x0F0F0F0Fu,
+        };
+        uint32_t b0 = 0u;
+        uint32_t b1 = 0u;
+        if (rg < M) {
+            const int qoff = (rg * nblocks + blk_base + sb) * 8 + t;
+            b0 = static_cast<uint32_t>(__ldg(q8_qs + qoff));
+            b1 = static_cast<uint32_t>(__ldg(q8_qs + qoff + 4));
+        }
+        int32_t d_int[4] = {0, 0, 0, 0};
+        seppia::kernels::mma_m16n8k32_s8(d_int, a_op, b0, b1);
+        const float d_a = seppia::kernels::quant_f16_to_f32(st.d[rg][sb]);
+        const float d_b = seppia::kernels::quant_f16_to_f32(st.d[rg + 8][sb]);
+        const float2 xd0 = (2 * t < M) ? __ldg(q8_ds + (2 * t) * nblocks + blk_base + sb)
+                                       : make_float2(0.0f, 0.0f);
+        const float2 xd1 = (2 * t + 1 < M) ? __ldg(q8_ds + (2 * t + 1) * nblocks + blk_base + sb)
+                                           : make_float2(0.0f, 0.0f);
+        acc[0] =
+            fmaf(d_a * xd0.x, static_cast<float>(d_int[0]), fmaf(-8.0f * d_a, xd0.y, acc[0]));
+        acc[1] =
+            fmaf(d_a * xd1.x, static_cast<float>(d_int[1]), fmaf(-8.0f * d_a, xd1.y, acc[1]));
+        acc[2] =
+            fmaf(d_b * xd0.x, static_cast<float>(d_int[2]), fmaf(-8.0f * d_b, xd0.y, acc[2]));
+        acc[3] =
+            fmaf(d_b * xd1.x, static_cast<float>(d_int[3]), fmaf(-8.0f * d_b, xd1.y, acc[3]));
+    }
+}
+
+template <int M, seppia::kernels::l2::Evict Evict>
+__global__ void __launch_bounds__(128, 4)
+int4_g32_lm_head_topk_kernel(const uint4* __restrict__ q4_u4, const uint4* __restrict__ d4_u4,
+                             int cols, int valid_vocab, int top_k,
+                             const int32_t* __restrict__ q8_qs, const float2* __restrict__ q8_ds,
+                             float* __restrict__ stage_vals, int32_t* __restrict__ stage_ids) {
+    constexpr int k_tile_rows = 16;
+
+    __shared__ MmaI4TileSmem<M> sm;
+    __shared__ float sm_vals[M][k_max_top_k];
+    __shared__ int32_t sm_ids[M][k_max_top_k];
+    __shared__ float sm_kth_val[M];
+    __shared__ int32_t sm_kth_id[M];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int i = tid; i < M * top_k; i += 128) {
+        const int rm = i / top_k;
+        const int pk = i - rm * top_k;
+        sm_vals[rm][pk] = -INFINITY;
+        sm_ids[rm][pk] = 0x7FFFFFFF;
+    }
+    if (tid < M) {
+        sm_kth_val[tid] = -INFINITY;
+        sm_kth_id[tid] = 0x7FFFFFFF;
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = lane >> 2;
+    const int t = lane & 3;
+    const int pm = tid >> 4;
+    const int pr = tid & 15;
+    const int sub_r = lane >> 4;
+    const int dk = lane >> 1;
+    const int blk = static_cast<int>(blockIdx.x);
+    const int n_blocks = static_cast<int>(gridDim.x);
+    const int stride = n_blocks * k_tile_rows;
+    const int nblocks = cols >> 5;
+    const int nchunks512 = cols >> 9;
+    const uint64_t wpol = seppia::kernels::l2::policy<Evict>();
+
+    for (int r0 = blk * k_tile_rows; r0 < valid_vocab; r0 += stride) {
+        const int rw0 = r0 + warp * 4 + sub_r;
+        const int rw1 = r0 + warp * 4 + 2 + sub_r;
+        const int rd = r0 + warp * 4 + dk;
+        const int phys_w0 = (rw0 < valid_vocab) ? rw0 : 0;
+        const int phys_w1 = (rw1 < valid_vocab) ? rw1 : 0;
+        const int phys_d = (lane < 8 && rd < valid_vocab) ? rd : 0;
+
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        // 2-stage cp.async pipeline keeps up to two 512-K INT4 chunks in flight across sm.q[0..1].
+        if (0 < nchunks512) {
+            mma_i4_cp_stage<Evict>(sm.q[0], q4_u4, d4_u4, phys_w0, phys_w1, phys_d, 0, nchunks512,
+                                   warp, lane, wpol);
+            seppia::kernels::cp_async_commit();
+            if (1 < nchunks512) {
+                mma_i4_cp_stage<Evict>(sm.q[1], q4_u4, d4_u4, phys_w0, phys_w1, phys_d, 1,
+                                       nchunks512, warp, lane, wpol);
+                seppia::kernels::cp_async_commit();
+            }
+        }
+
+        int stage = 0;
+#pragma unroll 1
+        for (int c = 0; c < nchunks512; ++c) {
+            if (c + 1 < nchunks512) {
+                seppia::kernels::cp_async_wait<1>();
+            } else {
+                seppia::kernels::cp_async_wait<0>();
+            }
+            __syncthreads();
+            mma_i4_accum_stage<M>(sm.q[stage], c << 4, nblocks, q8_qs, q8_ds, warp, rg, t, acc);
+            const int prefetch_c = c + 2;
+            if (prefetch_c < nchunks512) {
+                __syncthreads();
+                mma_i4_cp_stage<Evict>(sm.q[stage], q4_u4, d4_u4, phys_w0, phys_w1, phys_d,
+                                       prefetch_c, nchunks512, warp, lane, wpol);
+                seppia::kernels::cp_async_commit();
+            }
+            stage ^= 1;
+        }
+        __syncthreads();
+
+        const int m0 = 2 * t;
+        const int m1 = 2 * t + 1;
+        if (m0 < M) {
+            sm.red[warp][m0][rg] = acc[0];
+            sm.red[warp][m0][rg + 8] = acc[2];
+        }
+        if (m1 < M) {
+            sm.red[warp][m1][rg] = acc[1];
+            sm.red[warp][m1][rg + 8] = acc[3];
+        }
+        __syncthreads();
+
+        float v = -INFINITY;
+        bool pass = false;
+        if (pm < M && (r0 + pr) < valid_vocab) {
+            const float sum = sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] +
+                              sm.red[3][pm][pr];
+            v = seppia::kernels::common::sanitize_topk_logit(
+                __bfloat162float(__float2bfloat16_rn(sum)));
+            pass = seppia::kernels::common::topk_better(v, r0 + pr, sm_kth_val[pm], sm_kth_id[pm]);
+        }
+        const uint32_t warp_mask = __ballot_sync(0xFFFFFFFFu, pass);
+        if (warp_mask != 0u) {
+            if (pm < M) sm.red[0][pm][pr] = v;
+            __syncwarp();
+            if (pr == 0 && pm < M) {
+                uint32_t mm = (lane == 0) ? (warp_mask & 0xFFFFu) : (warp_mask >> 16);
+                while (mm != 0u) {
+                    const int ri = __ffs(static_cast<int>(mm)) - 1;
+                    mm &= (mm - 1u);
+                    const float cv = sm.red[0][pm][ri];
+                    const int32_t cid = r0 + ri;
+                    if (seppia::kernels::common::topk_better(cv, cid, sm_kth_val[pm],
+                                                             sm_kth_id[pm])) {
+                        seppia::kernels::common::insert_topk_smem(sm_vals[pm], sm_ids[pm], top_k,
+                                                                  cv, cid);
+                        sm_kth_val[pm] = sm_vals[pm][top_k - 1];
+                        sm_kth_id[pm] = sm_ids[pm][top_k - 1];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int i = tid; i < M * top_k; i += 128) {
+        const int rm = i / top_k;
+        const int pk = i - rm * top_k;
+        const std::size_t out_idx =
+            (static_cast<std::size_t>(rm) * static_cast<std::size_t>(n_blocks) +
+             static_cast<std::size_t>(blk)) *
+                static_cast<std::size_t>(top_k) +
+            static_cast<std::size_t>(pk);
+        stage_vals[out_idx] = sm_vals[rm][pk];
+        stage_ids[out_idx] = sm_ids[rm][pk];
+    }
+}
+
+template <int M, seppia::kernels::l2::Evict Evict>
+void launch_int4_g32_lm_head_topk_m(const uint4* q4_u4, const uint4* d4_u4, int cols,
+                                    int valid_vocab, int top_k, int n_blocks,
+                                    const int32_t* q8_qs, const float2* q8_ds, float* stage_vals,
+                                    int32_t* stage_ids, Stream stream) {
+    auto* fn = int4_g32_lm_head_topk_kernel<M, Evict>;
+    static cuda::DeviceCache<bool> carveout;
+    (void)carveout.get([fn] {
+        CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                        cudaSharedmemCarveoutMaxShared));
+        return true;
+    });
+    fn<<<static_cast<unsigned>(n_blocks), 128, 0, stream>>>(
+        q4_u4, d4_u4, cols, valid_vocab, top_k, q8_qs, q8_ds, stage_vals, stage_ids);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <seppia::kernels::l2::Evict Evict>
+void dispatch_int4_g32_lm_head_topk_m(int m, const uint4* q4_u4, const uint4* d4_u4, int cols,
+                                      int valid_vocab, int top_k, int n_blocks,
+                                      const int32_t* q8_qs, const float2* q8_ds, float* stage_vals,
+                                      int32_t* stage_ids, Stream stream) {
+    switch (m) {
+        case 1:
+            launch_int4_g32_lm_head_topk_m<1, Evict>(q4_u4, d4_u4, cols, valid_vocab, top_k,
+                                                     n_blocks, q8_qs, q8_ds, stage_vals, stage_ids,
+                                                     stream);
+            break;
+        case 2:
+            launch_int4_g32_lm_head_topk_m<2, Evict>(q4_u4, d4_u4, cols, valid_vocab, top_k,
+                                                     n_blocks, q8_qs, q8_ds, stage_vals, stage_ids,
+                                                     stream);
+            break;
+        case 3:
+            launch_int4_g32_lm_head_topk_m<3, Evict>(q4_u4, d4_u4, cols, valid_vocab, top_k,
+                                                     n_blocks, q8_qs, q8_ds, stage_vals, stage_ids,
+                                                     stream);
+            break;
+        case 4:
+            launch_int4_g32_lm_head_topk_m<4, Evict>(q4_u4, d4_u4, cols, valid_vocab, top_k,
+                                                     n_blocks, q8_qs, q8_ds, stage_vals, stage_ids,
+                                                     stream);
+            break;
+        case 5:
+            launch_int4_g32_lm_head_topk_m<5, Evict>(q4_u4, d4_u4, cols, valid_vocab, top_k,
+                                                     n_blocks, q8_qs, q8_ds, stage_vals, stage_ids,
+                                                     stream);
+            break;
+        case 6:
+            launch_int4_g32_lm_head_topk_m<6, Evict>(q4_u4, d4_u4, cols, valid_vocab, top_k,
+                                                     n_blocks, q8_qs, q8_ds, stage_vals, stage_ids,
+                                                     stream);
+            break;
+        case 7:
+            launch_int4_g32_lm_head_topk_m<7, Evict>(q4_u4, d4_u4, cols, valid_vocab, top_k,
+                                                     n_blocks, q8_qs, q8_ds, stage_vals, stage_ids,
+                                                     stream);
+            break;
+        case 8:
+            launch_int4_g32_lm_head_topk_m<8, Evict>(q4_u4, d4_u4, cols, valid_vocab, top_k,
+                                                     n_blocks, q8_qs, q8_ds, stage_vals, stage_ids,
+                                                     stream);
+            break;
+        default:
+            SEPPIA_CHECK(false, "dflash2::int4_g32_lm_head_topk: m must be in 1..8");
     }
 }
 
@@ -1805,7 +2163,7 @@ __device__ __forceinline__ float read_codebook(const void* data, const void* sca
 }
 
 template <CodebookFmt Fmt>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 1)
 selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restrict__ unary_logits,
                      const __nv_bfloat16* __restrict__ h_sel, const void* __restrict__ pred_data,
                      const void* __restrict__ pred_scales, const void* __restrict__ succ_data,
@@ -1825,8 +2183,6 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
     if (tid == 0) {
         sm_pred_tok = anchor_dev != nullptr ? *anchor_dev : anchor_scalar;
     }
-
-    const float temperature = temp_dev != nullptr ? *temp_dev : temp_scalar;
 
     for (int slot = 0; slot < slots; ++slot) {
         __syncthreads();
@@ -1876,6 +2232,7 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
             draft_tokens_out[slot] = chosen;
             sm_pred_tok = chosen;
             if (draft_confidences_out != nullptr) {
+                const float temperature = temp_dev != nullptr ? *temp_dev : temp_scalar;
                 const float inv_t =
                     (temperature > 0.0f) ? (1.0f / fmaxf(temperature, 1e-6f)) : 1.0f;
                 float sum_p = 0.0f;
@@ -2019,6 +2376,69 @@ void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense
         default: SEPPIA_CHECK(false, "dflash2::q6k_lm_head_topk: m must be in 1..8");
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+bool supports_int4_g32_lm_head_topk(const weights::Dense& w, int m, int top_k) noexcept {
+    return m >= 1 && m <= 8 && top_k >= 1 && top_k <= k_max_top_k &&
+           w.format == weights::DenseFormat::int4 && w.group_elems == 32 && w.data != nullptr &&
+           w.scales != nullptr && w.zeros == nullptr && w.row_map == nullptr && w.rows > 0 &&
+           w.cols > 0 && (w.cols % 512) == 0 && (w.cols >> 5) <= 512 &&
+           (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u &&
+           (reinterpret_cast<std::uintptr_t>(w.scales) & 15u) == 0u;
+}
+
+void quantize_q8_split_to_int4_g32(const weights::Dense& src_q8, uint32_t* out_qwords,
+                                   uint16_t* out_scales_f16, Stream stream) {
+    if (src_q8.rows <= 0) return;
+    SEPPIA_CHECK(src_q8.format == weights::DenseFormat::q8_0 && src_q8.data != nullptr &&
+                     src_q8.scales != nullptr && src_q8.row_map == nullptr,
+                 "dflash2::quantize_q8_split_to_int4_g32: requires split q8_0 without row_map");
+    SEPPIA_CHECK(out_qwords != nullptr && out_scales_f16 != nullptr,
+                 "dflash2::quantize_q8_split_to_int4_g32: null output pointer");
+    SEPPIA_CHECK(src_q8.cols > 0 && (src_q8.cols % 32) == 0,
+                 "dflash2::quantize_q8_split_to_int4_g32: cols must be positive multiple of 32");
+    SEPPIA_CHECK((reinterpret_cast<std::uintptr_t>(src_q8.data) & 3u) == 0u &&
+                     (reinterpret_cast<std::uintptr_t>(src_q8.scales) & 1u) == 0u,
+                 "dflash2::quantize_q8_split_to_int4_g32: misaligned input");
+    const std::size_t total_blocks =
+        static_cast<std::size_t>(src_q8.rows) * static_cast<std::size_t>(src_q8.cols >> 5);
+    const std::size_t grid_blocks = (total_blocks + 31u) / 32u;
+    quantize_q8_split_to_int4_g32_kernel<<<static_cast<unsigned>(grid_blocks), 128, 0, stream>>>(
+        static_cast<const uint32_t*>(src_q8.data), static_cast<const uint16_t*>(src_q8.scales),
+        total_blocks, out_qwords, out_scales_f16);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void int4_g32_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense& w,
+                           int valid_vocab, int top_k, float* stage_vals, int32_t* stage_ids,
+                           const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
+    if (m <= 0) return;
+    SEPPIA_CHECK(x != nullptr && stage_vals != nullptr && stage_ids != nullptr,
+                 "dflash2::int4_g32_lm_head_topk: null pointer");
+    SEPPIA_CHECK(supports_int4_g32_lm_head_topk(w, m, top_k) && k == w.cols,
+                 "dflash2::int4_g32_lm_head_topk: unsupported shape or format");
+    const int eff_valid = (valid_vocab == 0) ? w.rows : valid_vocab;
+    SEPPIA_CHECK(eff_valid >= top_k && eff_valid <= w.rows,
+                 "dflash2::int4_g32_lm_head_topk: invalid valid_vocab");
+    seppia::kernels::dense::prepare_q8_1(x, m, k, true, stream);
+    const seppia::kernels::dense::Q8Scratch q8 = seppia::kernels::dense::q8_1_scratch();
+    const int n_blocks = int4_g32_topk_blocks(eff_valid, facts.sms);
+    const auto* q4_u4 = static_cast<const uint4*>(w.data);
+    const auto* d4_u4 = static_cast<const uint4*>(w.scales);
+    const auto* q8_ds = reinterpret_cast<const float2*>(q8.ds);
+#if SEPPIA_L2_HINTS
+    if ((paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first) {
+        dispatch_int4_g32_lm_head_topk_m<seppia::kernels::l2::Evict::first>(
+            m, q4_u4, d4_u4, k, eff_valid, top_k, n_blocks, q8.qs, q8_ds, stage_vals, stage_ids,
+            stream);
+        return;
+    }
+#else
+    (void)paths;
+#endif
+    dispatch_int4_g32_lm_head_topk_m<seppia::kernels::l2::Evict::none>(
+        m, q4_u4, d4_u4, k, eff_valid, top_k, n_blocks, q8.qs, q8_ds, stage_vals, stage_ids,
+        stream);
 }
 
 void grouped_conv_add_norm(const __nv_bfloat16* x, const __nv_bfloat16* delta,

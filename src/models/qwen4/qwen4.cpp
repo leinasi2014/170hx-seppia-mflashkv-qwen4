@@ -448,12 +448,17 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
     std::fill(std::begin(st.qsa_k_pool), std::end(st.qsa_k_pool), nullptr);
     st.gdn_conv.assign(num_gdn, nullptr);
     st.gdn_rec.assign(num_gdn, nullptr);
+    st.gdn_replay_params = {};
+    st.d_snap_copy_descs = nullptr;
+    st.snap_copy_count = 0;
     if (spec_enabled) {
         st.gdn_conv_snap.assign(num_gdn, nullptr);
-        st.gdn_rec_snap.assign(num_gdn, nullptr);
+        st.gdn_ver_conv_out.assign(num_gdn, nullptr);
+        st.gdn_ver_ba.assign(num_gdn, nullptr);
     } else {
         st.gdn_conv_snap.clear();
-        st.gdn_rec_snap.clear();
+        st.gdn_ver_conv_out.clear();
+        st.gdn_ver_ba.clear();
     }
     st.ple_conv = nullptr;
     st.ple_conv_snap = nullptr;
@@ -527,39 +532,187 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
     }
 
     if (spec_enabled) {
+        const int gdn_kh = local_model_.gdn_k_heads > 0 ? local_model_.gdn_k_heads : k_gdn_k_heads;
+        const int gdn_vh = local_model_.gdn_v_heads > 0 ? local_model_.gdn_v_heads : k_gdn_v_heads;
+        const int gdn_hd =
+            local_model_.gdn_head_dim > 0 ? local_model_.gdn_head_dim : k_gdn_head_dim;
+        const int gdn_ck = local_model_.gdn_conv_k > 0 ? local_model_.gdn_conv_k : k_gdn_conv_k;
+        const std::size_t qkv_dim =
+            static_cast<std::size_t>(2 * gdn_kh * gdn_hd + gdn_vh * gdn_hd);
         const std::size_t conv_b = static_cast<std::size_t>(k_max_decode_m) *
                                    gdn_conv_layer_elems(local_model_) * sizeof(float);
-        const std::size_t rec_b = static_cast<std::size_t>(k_max_decode_m) *
-                                  gdn_rec_layer_elems(local_model_) * sizeof(float);
+        const std::size_t ver_conv_b =
+            static_cast<std::size_t>(k_max_decode_m) * qkv_dim * sizeof(__nv_bfloat16);
+        const std::size_t a_elem_off = gdn_ver_ba_a_offset(gdn_vh);
+        const std::size_t ver_ba_b = 2 * a_elem_off * sizeof(__nv_bfloat16);
         const std::size_t qsa_snap_b = static_cast<std::size_t>(k_max_decode_m) * tail_b;
+        const bool has_ple_stage = st.front && state_->has_ple;
+        const std::size_t snap_copy_n = ng + nf + (has_ple_stage ? std::size_t{1} : std::size_t{0});
+
         ArenaPack b;
-        std::vector<std::size_t> cs_off(ng), rs_off(ng), qs_off(nf);
+        std::vector<std::size_t> cs_off(ng), vc_off(ng), vb_off(ng), qs_off(nf);
         for (std::size_t i = 0; i < ng; ++i) {
             cs_off[i] = b.add("gdn_conv_snap", conv_b, k_align);
-            rs_off[i] = b.add("gdn_rec_snap", rec_b, k_align);
+            vc_off[i] = b.add("gdn_ver_conv_out", ver_conv_b, k_align);
+            vb_off[i] = b.add("gdn_ver_ba", ver_ba_b, k_align);
         }
         for (std::size_t i = 0; i < nf; ++i) {
             qs_off[i] = b.add("qsa_tail_snap", qsa_snap_b, k_align);
         }
         std::size_t ps_off = 0;
-        if (st.front && state_->has_ple) {
+        if (has_ple_stage) {
             ps_off = b.add("ple_conv_snap",
                            static_cast<std::size_t>(k_max_decode_m) * ple_conv_state_bytes(model_),
                            k_align);
         }
+        const std::size_t o_rec_ptrs =
+            ng > 0 ? b.add("gdn_rec_ptrs", ng * sizeof(float*), k_align) : 0;
+        const std::size_t o_vconv_ptrs =
+            ng > 0 ? b.add("gdn_ver_conv_ptrs", ng * sizeof(const __nv_bfloat16*), k_align) : 0;
+        const std::size_t o_va_ptrs =
+            ng > 0 ? b.add("gdn_ver_a_ptrs", ng * sizeof(const __nv_bfloat16*), k_align) : 0;
+        const std::size_t o_vb_ptrs =
+            ng > 0 ? b.add("gdn_ver_b_ptrs", ng * sizeof(const __nv_bfloat16*), k_align) : 0;
+        const std::size_t o_alog_ptrs =
+            ng > 0 ? b.add("gdn_a_log_ptrs", ng * sizeof(const float*), k_align) : 0;
+        const std::size_t o_dt_ptrs =
+            ng > 0 ? b.add("gdn_dt_bias_ptrs", ng * sizeof(const float*), k_align) : 0;
+        const std::size_t o_ba_strides =
+            ng > 0 ? b.add("gdn_ba_strides", ng * sizeof(int32_t), k_align) : 0;
+        const std::size_t o_descs =
+            snap_copy_n > 0
+                ? b.add("snap_copy_descs", snap_copy_n * sizeof(kernels_q4::SnapCopyDesc), k_align)
+                : 0;
         st.snap_arena.resize(b.finish());
+
         for (std::size_t i = 0; i < ng; ++i) {
             const auto g = static_cast<std::size_t>(gdn_index(st.gdn_layers[i], iv));
             st.gdn_conv_snap[g] = reinterpret_cast<float*>(st.snap_arena.at(cs_off[i]));
-            st.gdn_rec_snap[g] = reinterpret_cast<float*>(st.snap_arena.at(rs_off[i]));
+            st.gdn_ver_conv_out[g] = reinterpret_cast<__nv_bfloat16*>(st.snap_arena.at(vc_off[i]));
+            st.gdn_ver_ba[g] = reinterpret_cast<__nv_bfloat16*>(st.snap_arena.at(vb_off[i]));
         }
         for (std::size_t i = 0; i < nf; ++i) {
             const auto f = static_cast<std::size_t>(full_attn_index(st.full_layers[i], iv));
             st.qsa_k_tail_snap[f] = reinterpret_cast<float*>(st.snap_arena.at(qs_off[i]));
         }
-        if (st.front && state_->has_ple) {
+        if (has_ple_stage) {
             st.ple_conv_snap = reinterpret_cast<float*>(st.snap_arena.at(ps_off));
         }
+
+        const Stream s = st.stream.get();
+        std::vector<float*> h_rec_ptrs;
+        std::vector<const __nv_bfloat16*> h_conv_ptrs;
+        std::vector<const __nv_bfloat16*> h_a_ptrs;
+        std::vector<const __nv_bfloat16*> h_b_ptrs;
+        std::vector<const float*> h_alog_ptrs;
+        std::vector<const float*> h_dt_ptrs;
+        std::vector<int32_t> h_ba_strides;
+        if (ng > 0) {
+            const StageWeights& sw = weights_->stages[static_cast<std::size_t>(st.stage_idx)];
+            const LayerWeights& lw0 = sw.layers[static_cast<std::size_t>(st.gdn_layers[0])];
+            const bool a_is_neg_exp = lw0.gdn.a_is_neg_exp;
+            const kernels::gdn::HeadMap head_map = lw0.gdn.head_map;
+
+            h_rec_ptrs.resize(ng);
+            h_conv_ptrs.resize(ng);
+            h_a_ptrs.resize(ng);
+            h_b_ptrs.resize(ng);
+            h_alog_ptrs.resize(ng);
+            h_dt_ptrs.resize(ng);
+            h_ba_strides.resize(ng);
+            for (std::size_t i = 0; i < ng; ++i) {
+                const int il = st.gdn_layers[i];
+                const LayerWeights& lw = sw.layers[static_cast<std::size_t>(il)];
+                SEPPIA_CHECK(lw.gdn.a_is_neg_exp == a_is_neg_exp && lw.gdn.head_map == head_map,
+                             "qwen4: non-uniform GDN layer layout across stage");
+                const bool layer_merged_ba = (lw.gdn.ba.data != nullptr);
+                const auto g = static_cast<std::size_t>(gdn_index(il, iv));
+                const __nv_bfloat16* const ba_base = st.gdn_ver_ba[g];
+                h_rec_ptrs[i] = st.gdn_rec[g];
+                h_conv_ptrs[i] = st.gdn_ver_conv_out[g];
+                h_b_ptrs[i] = ba_base;
+                h_a_ptrs[i] = layer_merged_ba ? (ba_base + gdn_vh) : (ba_base + a_elem_off);
+                h_alog_ptrs[i] = lw.gdn.a_log;
+                h_dt_ptrs[i] = lw.gdn.dt_bias;
+                h_ba_strides[i] = layer_merged_ba ? (2 * gdn_vh) : gdn_vh;
+            }
+
+            auto* d_rec_ptrs = reinterpret_cast<float**>(st.snap_arena.at(o_rec_ptrs));
+            auto* d_conv_ptrs =
+                reinterpret_cast<const __nv_bfloat16**>(st.snap_arena.at(o_vconv_ptrs));
+            auto* d_a_ptrs = reinterpret_cast<const __nv_bfloat16**>(st.snap_arena.at(o_va_ptrs));
+            auto* d_b_ptrs = reinterpret_cast<const __nv_bfloat16**>(st.snap_arena.at(o_vb_ptrs));
+            auto* d_alog_ptrs = reinterpret_cast<const float**>(st.snap_arena.at(o_alog_ptrs));
+            auto* d_dt_ptrs = reinterpret_cast<const float**>(st.snap_arena.at(o_dt_ptrs));
+            auto* d_ba_strides = reinterpret_cast<int32_t*>(st.snap_arena.at(o_ba_strides));
+
+            CUDA_CHECK(cudaMemcpyAsync(d_rec_ptrs, h_rec_ptrs.data(), ng * sizeof(float*),
+                                       cudaMemcpyHostToDevice, s));
+            CUDA_CHECK(cudaMemcpyAsync(d_conv_ptrs, h_conv_ptrs.data(),
+                                       ng * sizeof(const __nv_bfloat16*), cudaMemcpyHostToDevice,
+                                       s));
+            CUDA_CHECK(cudaMemcpyAsync(d_a_ptrs, h_a_ptrs.data(), ng * sizeof(const __nv_bfloat16*),
+                                       cudaMemcpyHostToDevice, s));
+            CUDA_CHECK(cudaMemcpyAsync(d_b_ptrs, h_b_ptrs.data(), ng * sizeof(const __nv_bfloat16*),
+                                       cudaMemcpyHostToDevice, s));
+            CUDA_CHECK(cudaMemcpyAsync(d_alog_ptrs, h_alog_ptrs.data(), ng * sizeof(const float*),
+                                       cudaMemcpyHostToDevice, s));
+            CUDA_CHECK(cudaMemcpyAsync(d_dt_ptrs, h_dt_ptrs.data(), ng * sizeof(const float*),
+                                       cudaMemcpyHostToDevice, s));
+            CUDA_CHECK(cudaMemcpyAsync(d_ba_strides, h_ba_strides.data(), ng * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, s));
+
+            st.gdn_replay_params = kernels::gdn::ReplayCommitParams{
+                .shape =
+                    kernels::gdn::Shape{
+                        .k_heads = gdn_kh,
+                        .v_heads = gdn_vh,
+                        .head_dim = gdn_hd,
+                        .conv_k = gdn_ck,
+                        .rms_eps = model_.rms_norm_eps,
+                        .head_map = head_map,
+                    },
+                .num_layers = static_cast<int>(ng),
+                .ba_stride = gdn_vh,
+                .a_is_neg_exp = a_is_neg_exp,
+                .states_dev = d_rec_ptrs,
+                .conv_out_dev = d_conv_ptrs,
+                .a_dev = d_a_ptrs,
+                .b_dev = d_b_ptrs,
+                .a_log_dev = d_alog_ptrs,
+                .dt_bias_dev = d_dt_ptrs,
+                .ba_stride_dev = d_ba_strides,
+            };
+        }
+
+        std::vector<kernels_q4::SnapCopyDesc> h_descs;
+        h_descs.reserve(snap_copy_n);
+        const auto conv_elems = static_cast<uint32_t>(gdn_conv_layer_elems(local_model_));
+        for (const int layer : st.gdn_layers) {
+            const auto g = static_cast<std::size_t>(gdn_index(layer, iv));
+            h_descs.push_back(
+                kernels_q4::SnapCopyDesc{st.gdn_conv_snap[g], st.gdn_conv[g], conv_elems});
+        }
+        const auto qsa_tail_elems = static_cast<uint32_t>(
+            static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd));
+        for (const int layer : st.full_layers) {
+            const auto f = static_cast<std::size_t>(full_attn_index(layer, iv));
+            h_descs.push_back(
+                kernels_q4::SnapCopyDesc{st.qsa_k_tail_snap[f], st.qsa_k_tail[f], qsa_tail_elems});
+        }
+        if (has_ple_stage) {
+            const auto ple_elems = static_cast<uint32_t>(ple_conv_state_elems(model_));
+            h_descs.push_back(kernels_q4::SnapCopyDesc{st.ple_conv_snap, st.ple_conv, ple_elems});
+        }
+        if (!h_descs.empty()) {
+            st.d_snap_copy_descs =
+                reinterpret_cast<kernels_q4::SnapCopyDesc*>(st.snap_arena.at(o_descs));
+            st.snap_copy_count = static_cast<int>(h_descs.size());
+            CUDA_CHECK(cudaMemcpyAsync(st.d_snap_copy_descs, h_descs.data(),
+                                       h_descs.size() * sizeof(kernels_q4::SnapCopyDesc),
+                                       cudaMemcpyHostToDevice, s));
+        }
+        if (ng > 0 || !h_descs.empty()) cuda::sync_setup(s);
     }
 
     {
@@ -714,6 +867,9 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
                               ? reinterpret_cast<uint32_t*>(st.fixed_io_arena.at(o_mct))
                               : nullptr;
         st.moe_counter_bytes = mwb.counter_bytes;
+        if (st.moe_counters != nullptr && st.moe_counter_bytes > 0) {
+            CUDA_CHECK(cudaMemsetAsync(st.moe_counters, 0, st.moe_counter_bytes, st.stream.get()));
+        }
         st.router_scratch = rwb.scratch_bytes > 0 ? st.fixed_io_arena.at(o_rws) : nullptr;
         st.router_scratch_bytes = rwb.scratch_bytes;
         st.router_counters = rwb.counter_bytes > 0
@@ -818,9 +974,11 @@ void Qwen4Runtime::allocate_stage_scratch(StageState& st) {
     std::size_t decode_bytes = 0;
     for (std::size_t i = 0; i < segments_.size(); ++i) {
         if (!is_tp() && segments_[i].stage != st.stage_idx) continue;
-        nn::Ctx m = nn::Ctx::measure();
-        emit_decode_segment(m, st, segments_[i], k_max_decode_m, false, true);
-        decode_bytes = std::max(decode_bytes, m.total_bytes());
+        for (const bool argmax_only : {false, true}) {
+            nn::Ctx m = nn::Ctx::measure();
+            emit_decode_segment(m, st, segments_[i], k_max_decode_m, false, true, argmax_only, 0);
+            decode_bytes = std::max(decode_bytes, m.total_bytes());
+        }
     }
     st.decode_scratch.resize(std::max(decode_bytes, std::size_t{4096}));
 

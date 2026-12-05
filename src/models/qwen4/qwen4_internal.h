@@ -15,6 +15,7 @@
 #include "models/common/model.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/ple.h"
+#include "models/qwen4/qwen4_kernels.h"
 #include "models/qwen4/vision.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -169,8 +170,15 @@ struct GraphKey {
     int part = 0;
     bool snapshots = false;
     bool sparse_qsa = false;
+    bool argmax_only = false;
+    int qsa_block_bucket = 0;
     bool operator==(const GraphKey&) const noexcept = default;
 };
+
+inline constexpr std::size_t gdn_ver_ba_a_offset(int v_heads) noexcept {
+    return (static_cast<std::size_t>(k_max_decode_m) * static_cast<std::size_t>(v_heads) + 7u) &
+           ~std::size_t{7u};
+}
 
 struct StageState {
     int stage_idx = 0;
@@ -207,7 +215,11 @@ struct StageState {
     std::vector<float*> gdn_conv;
     std::vector<float*> gdn_rec;
     std::vector<float*> gdn_conv_snap;
-    std::vector<float*> gdn_rec_snap;
+    std::vector<__nv_bfloat16*> gdn_ver_conv_out;
+    std::vector<__nv_bfloat16*> gdn_ver_ba;
+    kernels::gdn::ReplayCommitParams gdn_replay_params{};
+    kernels_q4::SnapCopyDesc* d_snap_copy_descs = nullptr;
+    int snap_copy_count = 0;
 
     float* ple_conv = nullptr;
     float* ple_conv_snap = nullptr;
@@ -535,7 +547,7 @@ class Qwen4Runtime final : public ModelRuntime {
                                          uint16_t* taps, int num_taps, int tap_slot,
                                          bool& x_q8_ready, const StageState* st = nullptr) const;
     void run_ple_layer(nn::Ctx& c, const StageState& st, const LayerWeights& lw,
-                       nn::Tensor<__nv_bfloat16> hc_state, int tokens,
+                       nn::Tensor<__nv_bfloat16> hc_state, int tokens, bool is_prefill,
                        bool record_snapshots) const;
     nn::Tensor<__nv_bfloat16> run_gdn_layer(nn::Ctx& c, const StageState& st,
                                             const LayerWeights& lw, int gdn_idx,
@@ -546,7 +558,8 @@ class Qwen4Runtime final : public ModelRuntime {
                                             nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
                                             int pos0, const int64_t* pos_dev,
                                             const int32_t* mrope_thw, bool is_prefill,
-                                            bool sparse_qsa, bool record_snapshots) const;
+                                            bool sparse_qsa, bool record_snapshots,
+                                            int qsa_block_bucket = 0) const;
     void run_moe_and_combine(nn::Ctx& c, const StageState& st, const LayerWeights& lw,
                              nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
                              nn::Tensor<__nv_bfloat16> hc_state, const float* inject_w,
@@ -558,16 +571,20 @@ class Qwen4Runtime final : public ModelRuntime {
                    bool& hc_norm_valid, bool& hc_q8_valid, const float* next_norm_w,
                    bool want_next_hc_q8, int pos0, const int64_t* pos_dev,
                    const int32_t* mrope_thw, bool is_prefill, bool sparse_qsa,
-                   bool record_snapshots, uint16_t* taps_out) const;
+                   bool record_snapshots, uint16_t* taps_out, int qsa_block_bucket = 0) const;
 
     void emit_decode_segment(nn::Ctx& c, const StageState& st, const DecodeSegment& seg, int m,
-                             bool record_snapshots, bool sparse_qsa) const;
+                             bool record_snapshots, bool sparse_qsa, bool argmax_only = false,
+                             int qsa_block_bucket = 0) const;
     void run_decode_segment(StageState& st, int seg_index, const DecodeSegment& seg, int m,
-                            bool use_graph, bool record_snapshots, bool sparse_qsa, bool& graph_ok,
+                            bool use_graph, bool record_snapshots, bool sparse_qsa,
+                            bool argmax_only, int qsa_block_bucket, bool& graph_ok,
                             const char*& graph_err);
     void transfer_hc(int from_stage, int rows);
-    const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots);
-    void rollback_recurrent_to(int accepted_idx);
+    const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots,
+                                 bool argmax_only = false);
+    void decode_argmax1(int32_t token, int position);
+    void commit_verify_to(int accepted_idx);
     void seal_step_stage(const StageState& st, int m) const;
 
     RuntimeConfig cfg_{};

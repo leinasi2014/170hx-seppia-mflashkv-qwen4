@@ -2,6 +2,7 @@
 
 #include "core/cuda/check.h"
 #include "core/cuda/memory.h"
+#include "core/host/math.h"
 #include "core/host/perf.h"
 
 #include <algorithm>
@@ -1179,8 +1180,13 @@ void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_r
 constexpr int k_unpack_nw = 4;
 constexpr int k_unpack_nt = k_unpack_nw * 32;
 constexpr std::size_t k_unpack_default_cap_bytes = std::size_t{32} << 20;
-constexpr std::size_t k_unpack_max_grow_bytes = std::size_t{512} << 20;
+constexpr std::size_t k_unpack_large_threshold_bytes = std::size_t{512} << 20;
+constexpr std::size_t k_unpack_large_step_bytes = std::size_t{64} << 20;
+constexpr std::size_t k_unpack_max_grow_bytes = std::size_t{1024} << 20;
 constexpr std::size_t k_unpack_min_headroom_bytes = std::size_t{256} << 20;
+constexpr std::size_t k_unpack_large_headroom_bytes = std::size_t{512} << 20;
+constexpr int k_unpack_sparse_gate_min_kv = 65536;
+constexpr int k_unpack_sparse_gate_ratio = 1024;
 
 template <class Tag>
 __global__ void __launch_bounds__(k_unpack_nt, 4)
@@ -1293,18 +1299,26 @@ void* seal_unpack_scratch(std::size_t need_bytes, cudaStream_t stream) {
         (void)cudaGetLastError();
         return nullptr;
     }
+    const std::size_t headroom = need_bytes > k_unpack_large_threshold_bytes
+                                     ? k_unpack_large_headroom_bytes
+                                     : k_unpack_min_headroom_bytes;
     const std::size_t avail_b = free_b + buf.bytes();
-    if (avail_b < k_unpack_min_headroom_bytes ||
-        avail_b - k_unpack_min_headroom_bytes < need_bytes) {
+    if (avail_b < headroom || avail_b - headroom < need_bytes) {
         return nullptr;
     }
-    const std::size_t max_safe_b = avail_b - k_unpack_min_headroom_bytes;
-    std::size_t alloc_b = std::max(need_bytes, k_unpack_default_cap_bytes);
-    if (buf && alloc_b > k_unpack_default_cap_bytes) {
+    const std::size_t max_safe_b = avail_b - headroom;
+    std::size_t alloc_b = need_bytes;
+    if (need_bytes > k_unpack_large_threshold_bytes) {
         const std::size_t grow_cap = std::max(need_bytes, k_unpack_max_grow_bytes);
-        alloc_b = std::min(grow_cap, std::max(alloc_b, buf.bytes() * 2));
+        alloc_b = std::min(grow_cap, math::align_up(need_bytes, k_unpack_large_step_bytes));
+    } else {
+        alloc_b = std::max(need_bytes, k_unpack_default_cap_bytes);
+        if (buf && alloc_b > k_unpack_default_cap_bytes) {
+            alloc_b =
+                std::min(k_unpack_large_threshold_bytes, std::max(alloc_b, buf.bytes() * 2));
+        }
     }
-    if (alloc_b > max_safe_b) alloc_b = need_bytes;
+    if (alloc_b > max_safe_b) alloc_b = max_safe_b;
 
     if (buf) {
         cuda::sync_setup(stream);
@@ -1385,29 +1399,36 @@ void gqa_prefill(const GqaPrefill& args, Stream stream) {
     const float scale_log2e = attn_scale * k_log2e;
 
     auto s = static_cast<cudaStream_t>(stream);
+    const bool has_sparse = (args.selected_blocks != nullptr && args.top_blocks > 0);
     if (kv::is_sealed(args.format)) {
-        const std::size_t need_bytes = gqa_prefill_scratch_bytes(args.format, kv_len, args.shape);
-        void* scratch_ptr = nullptr;
-        if (need_bytes > 0) {
-            if (args.scratch != nullptr && args.scratch_bytes >= need_bytes) {
-                scratch_ptr = args.scratch;
-            } else {
-                scratch_ptr = seal_unpack_scratch(need_bytes, s);
-            }
-        }
-        if (scratch_ptr != nullptr) {
-            dispatch_gqa_format(args.format, [&](auto tag) {
-                if constexpr (decltype(tag)::k_is_seal) {
-                    run_seal_unpack_prefill<decltype(tag)>(args, kv_len, gate_hs, gate_rs,
-                                                           scale_log2e, scratch_ptr, s);
+        const bool skip_short_sparse =
+            has_sparse && kv_len > k_unpack_sparse_gate_min_kv &&
+            args.tokens < kv_len / k_unpack_sparse_gate_ratio;
+        if (!skip_short_sparse) {
+            const std::size_t need_bytes =
+                gqa_prefill_scratch_bytes(args.format, kv_len, args.shape);
+            void* scratch_ptr = nullptr;
+            if (need_bytes > 0) {
+                if (args.scratch != nullptr && args.scratch_bytes >= need_bytes) {
+                    scratch_ptr = args.scratch;
+                } else {
+                    scratch_ptr = seal_unpack_scratch(need_bytes, s);
                 }
-            });
-            return;
+            }
+            if (scratch_ptr != nullptr) {
+                dispatch_gqa_format(args.format, [&](auto tag) {
+                    if constexpr (decltype(tag)::k_is_seal) {
+                        run_seal_unpack_prefill<decltype(tag)>(args, kv_len, gate_hs, gate_rs,
+                                                               scale_log2e, scratch_ptr, s);
+                    }
+                });
+                return;
+            }
+            perf::state().note(
+                "seal_unpack_fallback",
+                need_bytes == 0 ? "kv_len exceeds unpack cap; using inline seal prefill"
+                                : "unpack scratch unavailable; using inline seal prefill");
         }
-        perf::state().note(
-            "seal_unpack_fallback",
-            need_bytes == 0 ? "kv_len exceeds unpack cap; using inline seal prefill"
-                            : "unpack scratch unavailable; using inline seal prefill");
     }
     dispatch_gqa_format(args.format, [&](auto tag) {
         run_gqa_prefill<decltype(tag)>(args, kv_len, gate_hs, gate_rs, scale_log2e, s);

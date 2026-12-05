@@ -212,6 +212,9 @@ Options options_from_env(Options base) {
         base.drafter.min_confidence = parse::number<float>("SEPPIA_MIN_CONFIDENCE", v, v);
         base.drafter.min_confidence_explicit = true;
     }
+    if (!env::str("SEPPIA_DRAFT_LM_HEAD_INT4").empty()) {
+        base.drafter.int4_lm_head = parse_env_bool("SEPPIA_DRAFT_LM_HEAD_INT4");
+    }
     if (!env::str("SEPPIA_EMBED_HOST").empty()) {
         base.overrides.is_embed_host = parse_env_bool("SEPPIA_EMBED_HOST");
     }

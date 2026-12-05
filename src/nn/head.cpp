@@ -2,6 +2,7 @@
 
 #include "nn/nn_internal.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace seppia::nn {
@@ -57,6 +58,41 @@ void LmHead::argmax_pruned(Ctx& c, Tensor<const __nv_bfloat16> x, std::int32_t* 
                                 stats_dev);
 }
 
+bool LmHead::supports_argmax_fused(int m) const noexcept {
+  return kernels::dense::supports_gemv_topk(w, m, 1);
+}
+
+bool LmHead::argmax_fused(Ctx& c, Tensor<const __nv_bfloat16> x, std::int32_t* out_ids,
+                          int valid_vocab) const {
+  if (x.cols != in_features()) {
+    throw std::invalid_argument("LmHead::argmax_fused: shape mismatch");
+  }
+  if (!supports_argmax_fused(x.rows)) return false;
+  if (x.empty() || vocab_size() <= 0) return true;
+  if (valid_vocab < 0 || valid_vocab > vocab_size()) {
+    throw std::invalid_argument("LmHead::argmax_fused: invalid valid_vocab");
+  }
+  const int eff_valid = (valid_vocab > 0) ? valid_vocab : vocab_size();
+
+  const gpu::Facts& f = detail::resolve_facts(facts);
+  const gpu::Paths& p = detail::resolve_paths(paths);
+  const int n_blocks = kernels::dense::gemv_topk_blocks(w, eff_valid, f);
+
+  auto tmp = c.scope();
+  auto stage_vals = c.alloc<float>(x.rows, n_blocks);
+  auto stage_ids = c.alloc<std::int32_t>(x.rows, n_blocks);
+  if (c.is_measuring()) return true;
+
+  if (out_ids == nullptr) {
+    throw std::invalid_argument("LmHead::argmax_fused: null out_ids");
+  }
+  kernels::dense::gemv_topk(x.data, x.rows, in_features(), w, eff_valid, 1, stage_vals.data,
+                            stage_ids.data, f, p, c.stream);
+  kernels::dense::gemv_topk_merge(stage_vals.data, stage_ids.data, x.rows, n_blocks, 1, out_ids,
+                                  nullptr, c.stream);
+  return true;
+}
+
 void Sampler::argmax(Ctx& c, Tensor<const float> logits, std::int32_t* out,
                      std::int64_t stride_elems, const kernels::head::Workspace& ws) const {
   if (logits.empty()) return;
@@ -99,6 +135,28 @@ void Sampler::verify(Ctx& c, Tensor<const float> target_logits, const draft::Pro
   const std::int64_t stride = stride_elems > 0 ? stride_elems : target_logits.cols;
   kernels::head::verify_accept(target_logits.data, target_logits.rows, target_logits.cols, stride,
                                proposal, params, rng, vsc, out, hws, c.stream);
+}
+
+void Sampler::verify_greedy_from_argmax(Ctx& c, const std::int32_t* target_argmax,
+                                        const std::int32_t* draft_tokens, int m,
+                                        kernels::head::AcceptResult* out,
+                                        const std::int32_t* count_dev) const {
+  if (m <= 0 || c.is_measuring()) return;
+  kernels::head::verify_greedy_from_argmax(target_argmax, draft_tokens, m, out, c.stream,
+                                           count_dev);
+}
+
+void Sampler::verify_greedy_from_argmax(Ctx& c, const std::int32_t* target_argmax, int m,
+                                        const draft::Proposal& proposal,
+                                        kernels::head::AcceptResult* out) const {
+  if (m <= 0 || c.is_measuring()) return;
+  if (m > kernels::head::k_fast_max_rows) {
+    throw std::invalid_argument("Sampler::verify_greedy_from_argmax: m must be in 1..8");
+  }
+  const int n_cap =
+      proposal.max_tokens > 0 ? std::min(m - 1, proposal.max_tokens) : (m - 1);
+  kernels::head::verify_greedy_from_argmax(target_argmax, proposal.tokens_dev, n_cap + 1, out,
+                                           c.stream, proposal.count_dev);
 }
 
 }

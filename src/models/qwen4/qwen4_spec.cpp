@@ -115,14 +115,30 @@ const float* Qwen4Runtime::run_step(int m) { return run_decode_impl(m, true, fal
 const float* Qwen4Runtime::run_step_eager(int m) { return run_decode_impl(m, false, false); }
 
 void Qwen4Runtime::run_greedy_step1() {
-    const float* logits = run_decode_impl(1, true, false);
+    if (make_lm_head().supports_argmax_fused(1)) {
+        (void)run_decode_impl(1, true, false, true);
+        return;
+    }
+    const float* logits = run_decode_impl(1, true, false, false);
     const cuda::ScopedDevice guard(state_->head().spec.device);
     nn::Ctx c = nn::Ctx::over(state_->head().decode_scratch.data(),
-                              state_->head().decode_scratch.capacity_bytes(), state_->head().stream.get());
+                              state_->head().decode_scratch.capacity_bytes(),
+                              state_->head().stream.get());
     nn::Sampler sampler{};
     const kernels::head::Workspace hws{state_->head_scratch, state_->head_scratch_bytes,
                                        state_->head_counters, state_->head_counter_bytes};
     sampler.argmax(c, {logits, 1, model_.vocab_size}, state_->dev_argmax, model_.vocab_size, hws);
+}
+
+void Qwen4Runtime::decode_argmax1(int32_t token, int position) {
+    if (position < static_cast<int>(state_->token_history.size())) {
+        state_->token_history.resize(static_cast<std::size_t>(position));
+    }
+    const std::array<int32_t, 1> tok{token};
+    set_inputs(tok, position);
+    (void)run_decode_impl(1, true, false, true);
+    state_->token_history.push_back(token);
+    state_->cur_pos = position + 1;
 }
 
 const float* Qwen4Runtime::decode_logits(int32_t token, int position) {
@@ -137,42 +153,18 @@ const float* Qwen4Runtime::decode_logits(int32_t token, int position) {
     return logits;
 }
 
-void Qwen4Runtime::rollback_recurrent_to(int accepted_idx) {
+void Qwen4Runtime::commit_verify_to(int accepted_idx) {
     SEPPIA_CHECK(accepted_idx >= 0 && accepted_idx < k_max_decode_m,
-                 "qwen4: invalid rollback snapshot index");
-    const std::size_t conv_elems = gdn_conv_layer_elems(local_model_);
-    const std::size_t rec_elems = gdn_rec_layer_elems(local_model_);
-    const int iv = model_.full_attn_interval > 0 ? model_.full_attn_interval : k_full_interval;
-    const int ratio =
-        model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
-    const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
-    const std::size_t qsa_tail_elems =
-        static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd);
+                 "qwen4: invalid verify commit index");
     for (StageState& st : state_->stages) {
         const cuda::ScopedDevice guard(st.spec.device);
         const Stream s = st.stream.get();
-        for (const int layer : st.gdn_layers) {
-            const auto gi = static_cast<std::size_t>(gdn_index(layer, iv));
-            const float* conv_src =
-                st.gdn_conv_snap[gi] + static_cast<std::size_t>(accepted_idx) * conv_elems;
-            const float* rec_src =
-                st.gdn_rec_snap[gi] + static_cast<std::size_t>(accepted_idx) * rec_elems;
-            kernels_q4::copy_f32_device(conv_src, st.gdn_conv[gi], conv_elems, s);
-            kernels_q4::copy_f32_device(rec_src, st.gdn_rec[gi], rec_elems, s);
+        if (!st.gdn_layers.empty()) {
+            kernels::gdn::commit_replay_ssm(st.gdn_replay_params, accepted_idx + 1, nullptr, s);
         }
-        for (const int layer : st.full_layers) {
-            const auto f = static_cast<std::size_t>(full_attn_index(layer, iv));
-            if (st.qsa_k_tail_snap[f] != nullptr) {
-                const float* tail_src =
-                    st.qsa_k_tail_snap[f] + static_cast<std::size_t>(accepted_idx) * qsa_tail_elems;
-                kernels_q4::copy_f32_device(tail_src, st.qsa_k_tail[f], qsa_tail_elems, s);
-            }
-        }
-        if (st.front && state_->has_ple && st.ple_conv_snap != nullptr) {
-            const std::size_t ple_elems = ple_conv_state_elems(model_);
-            const float* ple_src =
-                st.ple_conv_snap + static_cast<std::size_t>(accepted_idx) * ple_elems;
-            kernels_q4::copy_f32_device(ple_src, st.ple_conv, ple_elems, s);
+        if (st.snap_copy_count > 0) {
+            kernels_q4::commit_snap_states_batched(st.d_snap_copy_descs, st.snap_copy_count,
+                                                   accepted_idx, nullptr, s);
         }
     }
 }
@@ -220,7 +212,19 @@ SpecStats Qwen4Runtime::run_plain_decode(
         return *state_->host_out_token_pinned;
     };
 
+    const bool use_fused_argmax = sampler.params.temperature <= 0.0f && !pen.active() &&
+                                  sampling.forced.empty() &&
+                                  make_lm_head().supports_argmax_fused(1);
+    auto read_dev_argmax = [&]() -> int32_t {
+        CUDA_CHECK(cudaMemcpyAsync(state_->host_out_token_pinned, state_->dev_argmax,
+                                   sizeof(int32_t), cudaMemcpyDeviceToHost, hs));
+        cuda::sync_download(hs);
+        check_allreduce();
+        return *state_->host_out_token_pinned;
+    };
+
     const float* logits = first_logits_dev;
+    bool has_dev_argmax = false;
     int pos = start_pos;
     stats.finish = FinishReason::length;
 
@@ -229,7 +233,7 @@ SpecStats Qwen4Runtime::run_plain_decode(
             stats.finish = FinishReason::cancelled;
             break;
         }
-        const int32_t tok = select_token(logits, step);
+        const int32_t tok = has_dev_argmax ? read_dev_argmax() : select_token(logits, step);
         ++stats.generated_tokens;
         ++stats.rounds;
 
@@ -256,7 +260,12 @@ SpecStats Qwen4Runtime::run_plain_decode(
             const std::array<int32_t, 1> rec{tok};
             record_generated_tokens(*state_, model_.vocab_size, rec, hs);
         }
-        logits = decode_logits(tok, pos);
+        if (use_fused_argmax) {
+            decode_argmax1(tok, pos);
+            has_dev_argmax = true;
+        } else {
+            logits = decode_logits(tok, pos);
+        }
         ++pos;
     }
 
@@ -395,9 +404,21 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const int round_pos = pos;
 
         if (k_draft == 0) {
-            const float* logits = decode_logits(anchor, round_pos);
-            pos = round_pos + 1;
-            const int32_t next_tok = sample_first(logits);
+            int32_t next_tok = 0;
+            if (sampler.params.temperature <= 0.0f && !pen.active() &&
+                make_lm_head().supports_argmax_fused(1)) {
+                decode_argmax1(anchor, round_pos);
+                pos = round_pos + 1;
+                CUDA_CHECK(cudaMemcpyAsync(state_->host_out_token_pinned, state_->dev_argmax,
+                                           sizeof(int32_t), cudaMemcpyDeviceToHost, hs));
+                cuda::sync_download(hs);
+                check_allreduce();
+                next_tok = *state_->host_out_token_pinned;
+            } else {
+                const float* logits = decode_logits(anchor, round_pos);
+                pos = round_pos + 1;
+                next_tok = sample_first(logits);
+            }
             ++stats.generated_tokens;
             ++stats.rounds;
             bool hit_cancel = false;
@@ -432,20 +453,26 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
         set_inputs(std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(m)),
                    round_pos);
-        const float* logits = run_decode_impl(m, true, true);
+        const bool use_argmax_only = sampler.params.temperature <= 0.0f && !pen.active() &&
+                                     make_lm_head().supports_argmax_fused(m);
+        const float* logits = run_decode_impl(m, true, true, use_argmax_only);
 
         draft::Proposal clipped = prop;
         clipped.max_tokens = k_draft;
         clipped.host_count = k_draft;
-        if (pen.active()) {
-            kernels::head::apply_penalties(state_->dev_logits, m, model_.vocab_size,
-                                           model_.vocab_size, state_->dev_penalty_state,
-                                           clipped.tokens_dev, pen, hs);
-        }
         nn::Ctx c = nn::Ctx::over(state_->head().decode_scratch.data(),
                                   state_->head().decode_scratch.capacity_bytes(), hs);
-        sampler.verify(c, {logits, m, model_.vocab_size}, clipped, rng, state_->dev_accept,
-                       model_.vocab_size, vsc, hws);
+        if (use_argmax_only) {
+            sampler.verify_greedy_from_argmax(c, state_->dev_argmax, m, clipped, state_->dev_accept);
+        } else {
+            if (pen.active()) {
+                kernels::head::apply_penalties(state_->dev_logits, m, model_.vocab_size,
+                                               model_.vocab_size, state_->dev_penalty_state,
+                                               clipped.tokens_dev, pen, hs);
+            }
+            sampler.verify(c, {logits, m, model_.vocab_size}, clipped, rng, state_->dev_accept,
+                           model_.vocab_size, vsc, hws);
+        }
         CUDA_CHECK(cudaMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
                                    sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
                                    hs));
@@ -475,6 +502,14 @@ SpecStats Qwen4Runtime::run_spec_decode(
         stats.accepted_tokens += accepted;
         stats.generated_tokens += emit_n;
 
+        const int keep_acc = std::max(0, emit_n - 1);
+        commit_verify_to(keep_acc);
+        for (int i = 0; i <= keep_acc; ++i) {
+            state_->token_history.push_back(batch_tokens[static_cast<std::size_t>(i)]);
+        }
+        pos = round_pos + keep_acc + 1;
+        state_->cur_pos = pos;
+
         const std::span<const int32_t> emit_span(committed.data(), static_cast<std::size_t>(emit_n));
         bool hit_cancel = cancel.is_requested();
         if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
@@ -483,21 +518,16 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const bool hit_len = stats.generated_tokens >= max_new_tokens;
         const bool hit_ctx = (round_pos + emit_n) >= state_->max_ctx;
         const bool terminal = hit_cancel || hit_stop || hit_len || hit_ctx;
-        const int keep_acc = terminal ? std::max(0, emit_n - 1) : accepted;
-
-        if (keep_acc < k_draft) {
-            rollback_recurrent_to(keep_acc);
-        }
-        for (int i = 0; i <= keep_acc; ++i) {
-            state_->token_history.push_back(batch_tokens[static_cast<std::size_t>(i)]);
-        }
-        pos = round_pos + keep_acc + 1;
-        state_->cur_pos = pos;
 
         if (terminal) {
             drafter.finish_round(
                 std::span<const int32_t>(committed.data(), static_cast<std::size_t>(keep_acc)),
                 nullptr, taps_dev, round_pos + 1, state_->head().stream.get());
+            for (const StageState& st : state_->stages) {
+                if (st.stage_idx == state_->head_stage_idx) continue;
+                const cuda::ScopedDevice guard(st.spec.device);
+                cuda::sync_download(st.stream.get());
+            }
             if (hit_cancel) stats.finish = FinishReason::cancelled;
             else if (hit_stop) stats.finish = FinishReason::stop;
             else if (hit_len) stats.finish = FinishReason::length;

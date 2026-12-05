@@ -79,6 +79,26 @@ void recurrent_step_fused(const Shape& shape, const __nv_bfloat16* q, const __nv
                           float* state_snapshots = nullptr, int commit_tokens = -1,
                           int ba_stride = 0);
 
+struct ReplayCommitParams {
+    Shape shape;
+    int num_layers = 0;
+    int ba_stride = 0;
+    bool a_is_neg_exp = false;
+    float* const* states_dev = nullptr;
+    const __nv_bfloat16* const* conv_out_dev = nullptr;
+    const __nv_bfloat16* const* a_dev = nullptr;
+    const __nv_bfloat16* const* b_dev = nullptr;
+    const float* const* a_log_dev = nullptr;
+    const float* const* dt_bias_dev = nullptr;
+    const int32_t* ba_stride_dev = nullptr;
+};
+
+static_assert(std::is_trivially_copyable_v<ReplayCommitParams>);
+static_assert(!std::is_polymorphic_v<ReplayCommitParams>);
+
+void commit_replay_ssm(const ReplayCommitParams& params, int commit_len,
+                       const int32_t* commit_len_dev, cudaStream_t stream);
+
 void prefill(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
              const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride, const float* g,
              const float* beta, const float* state_in, float* state_out, float* out, int tokens,

@@ -25,12 +25,18 @@ constexpr int k_union_max_out = k_union_max_keys + k_gqa_max_m;
 constexpr uint32_t k_union_invalid_key = 0xFFFFFFFFu;
 constexpr int k_union_max_compress_ratio = 64;
 constexpr int k_union_bitmap_slots = 65536;
+constexpr int k_union_large_bitmap_slots = 131072;
 constexpr int k_union_bitmap_words = k_union_bitmap_slots / 4;
+constexpr int k_union_large_bitmap_words = k_union_large_bitmap_slots / 4;
 constexpr std::size_t k_union_smem_bytes =
     static_cast<std::size_t>(k_union_bitmap_words) * sizeof(uint32_t);
+constexpr std::size_t k_union_large_smem_bytes =
+    static_cast<std::size_t>(k_union_large_bitmap_words) * sizeof(uint32_t);
+constexpr std::size_t k_union_optin_headroom_bytes = 4096u;
 
 static_assert(k_union_max_keys == 4096);
 static_assert(k_union_smem_bytes == 65536u);
+static_assert(k_union_large_smem_bytes == 131072u);
 static_assert((k_union_max_keys + (k_union_max_out + 3) / 4) * sizeof(uint32_t) <=
               k_union_smem_bytes);
 static_assert(k_multi_stride - k_gqa_d >= 4);
@@ -481,7 +487,7 @@ __device__ __forceinline__ uint32_t nonzero_byte_count(uint32_t v) {
 __global__ void __launch_bounds__(k_union_nt, 1)
 gqa_build_sparse_union_kernel(const int32_t* __restrict__ selected_blocks, int m, int top_blocks,
                               int compress_ratio, int budget_tokens, int64_t pos0_val,
-                              const int64_t* __restrict__ pos_dev,
+                              const int64_t* __restrict__ pos_dev, int max_bitmap_slots,
                               int32_t* __restrict__ union_blocks, uint8_t* __restrict__ union_masks,
                               int32_t* __restrict__ union_count) {
     extern __shared__ __align__(16) uint32_t s_dyn[];
@@ -501,7 +507,7 @@ gqa_build_sparse_union_kernel(const int32_t* __restrict__ selected_blocks, int m
     }
 
     const int64_t n_slots64 = (p0 + m + compress_ratio - 1) / compress_ratio;
-    if (n_slots64 <= k_union_bitmap_slots) {
+    if (n_slots64 <= static_cast<int64_t>(max_bitmap_slots)) {
         const int n_slots = static_cast<int>(n_slots64);
         const int n_words = (n_slots + 3) >> 2;
         const int n_vec4 = (n_words + 3) >> 2;
@@ -1530,16 +1536,39 @@ void run_gqa_seal_step(const GqaSealStep& args, cudaStream_t stream) {
     }
 }
 
+struct UnionSmemConfig {
+    std::size_t smem_bytes = k_union_smem_bytes;
+    int max_bitmap_slots = k_union_bitmap_slots;
+};
+
+UnionSmemConfig union_smem_config() {
+    static cuda::DeviceCache<UnionSmemConfig> cache;
+    return cache.get([] {
+        int dev = 0;
+        int max_optin = 0;
+        UnionSmemConfig cfg{};
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) ==
+                cudaSuccess) {
+            if (max_optin >=
+                static_cast<int>(k_union_large_smem_bytes + k_union_optin_headroom_bytes)) {
+                cfg.smem_bytes = k_union_large_smem_bytes;
+                cfg.max_bitmap_slots = k_union_large_bitmap_slots;
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
+        configure_max_smem(gqa_build_sparse_union_kernel, cfg.smem_bytes);
+        return cfg;
+    });
+}
+
 void launch_gqa_build_sparse_union(const GqaDecode& args, const SparseUnionViews& uv,
                                    cudaStream_t stream) {
-    static cuda::DeviceCache<bool> attr_ok;
-    (void)attr_ok.get([] {
-        configure_max_smem(gqa_build_sparse_union_kernel, k_union_smem_bytes);
-        return true;
-    });
-    gqa_build_sparse_union_kernel<<<1, k_union_nt, k_union_smem_bytes, stream>>>(
+    const UnionSmemConfig cfg = union_smem_config();
+    gqa_build_sparse_union_kernel<<<1, k_union_nt, cfg.smem_bytes, stream>>>(
         args.selected_blocks, args.m, args.top_blocks, args.compress_ratio, args.budget_tokens,
-        args.pos0, args.pos_dev, uv.blocks, uv.masks, uv.count);
+        args.pos0, args.pos_dev, cfg.max_bitmap_slots, uv.blocks, uv.masks, uv.count);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -148,6 +148,9 @@ struct QsaIndexSelect {
     std::size_t scratch_bytes = 0;
     int32_t* selected_blocks = nullptr;
     int32_t* selected_counts = nullptr;
+    int max_blocks_hint = 0;
+    void* topk_scratch = nullptr;
+    std::size_t topk_scratch_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexSelect>);
 static_assert(!std::is_polymorphic_v<QsaIndexSelect>);
@@ -162,10 +165,13 @@ struct QsaSelectTopk {
     int max_blocks = 0;
     int32_t* selected_blocks = nullptr;
     int32_t* selected_counts = nullptr;
+    void* topk_scratch = nullptr;
+    std::size_t topk_scratch_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<QsaSelectTopk>);
 static_assert(!std::is_polymorphic_v<QsaSelectTopk>);
 
+std::size_t qsa_select_topk_scratch_bytes(int max_m, int top_blocks) noexcept;
 std::size_t qsa_index_select_scratch_bytes(int max_m, int max_blocks) noexcept;
 void qsa_select_topk(const QsaSelectTopk& args, Stream stream);
 void qsa_index_select(const QsaIndexSelect& args, Stream stream);
@@ -246,7 +252,7 @@ struct GqaPrefill {
 static_assert(std::is_trivially_copyable_v<GqaPrefill>);
 static_assert(!std::is_polymorphic_v<GqaPrefill>);
 
-inline constexpr int k_gqa_prefill_unpack_max_kv = 262144;
+inline constexpr int k_gqa_prefill_unpack_max_kv = 524288;
 
 std::size_t gqa_prefill_scratch_bytes(kv::Format format, int kv_len,
                                       const GqaShape& shape = {}) noexcept;

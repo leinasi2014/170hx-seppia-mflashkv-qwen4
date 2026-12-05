@@ -31,6 +31,25 @@ constexpr moe::Shape k_shape_full{.hidden = k_hidden, .inter = k_inter_full, .ex
 constexpr moe::Shape k_shape_half{.hidden = k_hidden, .inter = k_inter_half, .experts = k_experts,
                                   .top_k = k_topk, .softcap_act = false};
 
+std::size_t count_bit_diffs(const std::vector<float>& a, const std::vector<float>& b) noexcept {
+    if (a.size() != b.size()) return a.size() + b.size() + 1;
+    std::size_t diffs = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        uint32_t ba = 0, bb = 0;
+        std::memcpy(&ba, &a[i], sizeof(uint32_t));
+        std::memcpy(&bb, &b[i], sizeof(uint32_t));
+        if (ba != bb) ++diffs;
+    }
+    return diffs;
+}
+
+bool all_zeros_u32(const std::vector<uint32_t>& v) noexcept {
+    for (uint32_t x : v) {
+        if (x != 0u) return false;
+    }
+    return true;
+}
+
 struct Raw {
     weights::ExpertFormat fmt = weights::ExpertFormat::bf16;
     int rows = 0;
@@ -384,7 +403,7 @@ bool test_decode(const GpuContext& ctx, Rng& rng, const HalfPair& p, weights::Ga
         ok &= judge((tag + " down: split vs unsplit q8_0").c_str(),
                     compare(o_full, out_raw.download()), decode_bars);
 
-        if (m == 1 && uf == weights::ExpertFormat::q8_0 && df == weights::ExpertFormat::q8_0 &&
+        if (uf == weights::ExpertFormat::q8_0 && df == weights::ExpertFormat::q8_0 &&
             moe::supports_q8_fused_up_down(full.desc, k_shape_full) &&
             moe::supports_q8_fused_up_down(half0.desc, k_shape_half)) {
             DeviceArray<int8_t> dx_i8(static_cast<std::size_t>(m) * k_hidden);
@@ -393,50 +412,89 @@ bool test_decode(const GpuContext& ctx, Rng& rng, const HalfPair& p, weights::Ga
             const auto* x_q8_qs = reinterpret_cast<const int32_t*>(dx_i8.get());
             const float* x_q8_ds = dx_ds.get();
 
+            DeviceArray<moe::MoeRoutePlan> dplan(1);
+            const void* plan_ptr = nullptr;
+            if (m >= 2) {
+                moe::build_route_plan(didx.get(), m, dplan.get(), ctx.stream.get(), k_shape_full);
+                plan_ptr = dplan.get();
+            }
+
             std::vector<uint16_t> nan_f(pairs * k_inter_full, 0x7FC0u);
             std::vector<uint16_t> nan_h(pairs * k_inter_half, 0x7FC0u);
             DeviceArray<uint16_t> dnan_f(nan_f), dnan_h(nan_h);
             DeviceArray<uint16_t> du_f(pairs * k_inter_full), du_h0(pairs * k_inter_half);
             DeviceArray<float> df_fused(static_cast<std::size_t>(m) * k_hidden),
+                df_fused2(static_cast<std::size_t>(m) * k_hidden),
+                df_noplan(static_cast<std::size_t>(m) * k_hidden),
                 df_unfused(static_cast<std::size_t>(m) * k_hidden),
                 dh0_fused(static_cast<std::size_t>(m) * k_hidden),
+                dh0_fused2(static_cast<std::size_t>(m) * k_hidden),
+                dh0_noplan(static_cast<std::size_t>(m) * k_hidden),
                 dh0_unfused(static_cast<std::size_t>(m) * k_hidden),
                 dh1_fused(static_cast<std::size_t>(m) * k_hidden);
 
             moe::up(dx.get(), m, didx.get(), full.desc, dnan_f.get(), ctx.facts, ctx.paths,
-                    ctx.stream.get(), k_shape_full, x_q8_qs, x_q8_ds, ws_f.scratch);
+                    ctx.stream.get(), k_shape_full, x_q8_qs, x_q8_ds, ws_f.scratch, plan_ptr);
             moe::down(dnan_f.get(), m, didx.get(), dwts.get(), full.desc, nullptr, nullptr,
                       df_fused.get(), nullptr, ws_f, ctx.facts, ctx.paths, ctx.stream.get(),
-                      k_shape_full, true);
+                      k_shape_full, true, plan_ptr);
+
+            moe::up(dx.get(), m, didx.get(), full.desc, dnan_f.get(), ctx.facts, ctx.paths,
+                    ctx.stream.get(), k_shape_full, x_q8_qs, x_q8_ds, ws_f.scratch, plan_ptr);
+            moe::down(dnan_f.get(), m, didx.get(), dwts.get(), full.desc, nullptr, nullptr,
+                      df_fused2.get(), nullptr, ws_f, ctx.facts, ctx.paths, ctx.stream.get(),
+                      k_shape_full, true, plan_ptr);
+
+            moe::up(dx.get(), m, didx.get(), full.desc, dnan_f.get(), ctx.facts, ctx.paths,
+                    ctx.stream.get(), k_shape_full, x_q8_qs, x_q8_ds, ws_f.scratch, nullptr);
+            moe::down(dnan_f.get(), m, didx.get(), dwts.get(), full.desc, nullptr, nullptr,
+                      df_noplan.get(), nullptr, ws_f, ctx.facts, ctx.paths, ctx.stream.get(),
+                      k_shape_full, true, nullptr);
 
             moe::up(dx.get(), m, didx.get(), full.desc, du_f.get(), ctx.facts, ctx.paths,
-                    ctx.stream.get(), k_shape_full, x_q8_qs, x_q8_ds, nullptr);
+                    ctx.stream.get(), k_shape_full, x_q8_qs, x_q8_ds, nullptr, plan_ptr);
             moe::down(du_f.get(), m, didx.get(), dwts.get(), full.desc, nullptr, nullptr,
                       df_unfused.get(), nullptr, ws_f, ctx.facts, ctx.paths, ctx.stream.get(),
-                      k_shape_full, false);
+                      k_shape_full, false, plan_ptr);
 
             moe::up(dx.get(), m, didx.get(), half0.desc, dnan_h.get(), ctx.facts, ctx.paths,
-                    ctx.stream.get(), k_shape_half, x_q8_qs, x_q8_ds, ws_h.scratch);
+                    ctx.stream.get(), k_shape_half, x_q8_qs, x_q8_ds, ws_h.scratch, plan_ptr);
             moe::down(dnan_h.get(), m, didx.get(), dwts.get(), half0.desc, nullptr, nullptr,
                       dh0_fused.get(), nullptr, ws_h, ctx.facts, ctx.paths, ctx.stream.get(),
-                      k_shape_half, true);
+                      k_shape_half, true, plan_ptr);
+
+            moe::up(dx.get(), m, didx.get(), half0.desc, dnan_h.get(), ctx.facts, ctx.paths,
+                    ctx.stream.get(), k_shape_half, x_q8_qs, x_q8_ds, ws_h.scratch, plan_ptr);
+            moe::down(dnan_h.get(), m, didx.get(), dwts.get(), half0.desc, nullptr, nullptr,
+                      dh0_fused2.get(), nullptr, ws_h, ctx.facts, ctx.paths, ctx.stream.get(),
+                      k_shape_half, true, plan_ptr);
+
+            moe::up(dx.get(), m, didx.get(), half0.desc, dnan_h.get(), ctx.facts, ctx.paths,
+                    ctx.stream.get(), k_shape_half, x_q8_qs, x_q8_ds, ws_h.scratch, nullptr);
+            moe::down(dnan_h.get(), m, didx.get(), dwts.get(), half0.desc, nullptr, nullptr,
+                      dh0_noplan.get(), nullptr, ws_h, ctx.facts, ctx.paths, ctx.stream.get(),
+                      k_shape_half, true, nullptr);
 
             moe::up(dx.get(), m, didx.get(), half0.desc, du_h0.get(), ctx.facts, ctx.paths,
-                    ctx.stream.get(), k_shape_half, x_q8_qs, x_q8_ds, nullptr);
+                    ctx.stream.get(), k_shape_half, x_q8_qs, x_q8_ds, nullptr, plan_ptr);
             moe::down(du_h0.get(), m, didx.get(), dwts.get(), half0.desc, nullptr, nullptr,
                       dh0_unfused.get(), nullptr, ws_h, ctx.facts, ctx.paths, ctx.stream.get(),
-                      k_shape_half, false);
+                      k_shape_half, false, plan_ptr);
 
             moe::up(dx.get(), m, didx.get(), half1.desc, dnan_h.get(), ctx.facts, ctx.paths,
-                    ctx.stream.get(), k_shape_half, x_q8_qs, x_q8_ds, ws_h.scratch);
+                    ctx.stream.get(), k_shape_half, x_q8_qs, x_q8_ds, ws_h.scratch, plan_ptr);
             moe::down(dnan_h.get(), m, didx.get(), dwts.get(), half1.desc, nullptr, nullptr,
                       dh1_fused.get(), nullptr, ws_h, ctx.facts, ctx.paths, ctx.stream.get(),
-                      k_shape_half, true);
+                      k_shape_half, true, plan_ptr);
             ctx.sync();
 
             const auto ff = df_fused.download();
+            const auto ff2 = df_fused2.download();
+            const auto ff_np = df_noplan.download();
             const auto fu = df_unfused.download();
             const auto h0f = dh0_fused.download();
+            const auto h0f2 = dh0_fused2.download();
+            const auto h0_np = dh0_noplan.download();
             const auto h0u = dh0_unfused.download();
             const auto h1f = dh1_fused.download();
             std::vector<float> hsum(ff.size());
@@ -446,6 +504,14 @@ bool test_decode(const GpuContext& ctx, Rng& rng, const HalfPair& p, weights::Ga
             ok &= judge((tag + " fused Q8 i=256 vs unfused").c_str(), compare(h0f, h0u), fused_bars);
             ok &= judge((tag + " fused Q8 sum(halves) vs i=512").c_str(), compare(hsum, ff),
                         decode_bars);
+            const std::size_t det_f = count_bit_diffs(ff, ff2) + count_bit_diffs(ff, ff_np);
+            const std::size_t det_h = count_bit_diffs(h0f, h0f2) + count_bit_diffs(h0f, h0_np);
+            const bool cnt_ok =
+                all_zeros_u32(counters_f.download()) && all_zeros_u32(counters_h.download());
+            const bool ok_det = det_f == 0 && det_h == 0 && cnt_ok;
+            std::printf("%s %-58s det_i512=%zu det_i256=%zu cnt0=%d\n", ok_det ? "PASS" : "FAIL",
+                        (tag + " fused Q8 det/cnt0").c_str(), det_f, det_h, cnt_ok ? 1 : 0);
+            ok &= ok_det;
         }
     }
 
@@ -598,7 +664,11 @@ int main() {
         for (const Combo& c : combos) {
             for (const auto layout : {weights::GateUpLayout::split, weights::GateUpLayout::interleaved}) {
                 const HalfPair p = make_pair(rng, c.up, c.dn, layout);
-                for (const int m : {1, 2, 4, 8}) ok &= test_decode(ctx, rng, p, layout, m, c.split_q8);
+                if (c.split_q8) {
+                    for (const int m : {1, 2, 4, 7, 8}) ok &= test_decode(ctx, rng, p, layout, m, true);
+                } else {
+                    for (const int m : {1, 2, 4, 8}) ok &= test_decode(ctx, rng, p, layout, m, false);
+                }
                 for (const int t : {16, 130, 700}) {
                     ok &= test_prefill(ctx, rng, p, layout, t, false, c.split_q8);
                     if (moe::wgemm_q8_supported(c.up, layout, true, ctx.facts, k_shape_half) &&

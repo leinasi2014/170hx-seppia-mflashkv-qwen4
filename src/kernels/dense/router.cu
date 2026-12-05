@@ -1,5 +1,6 @@
 #include "kernels/common/topk.cuh"
 #include "kernels/dense/reduce.cuh"
+#include "kernels/moe/moe.h"
 
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
@@ -195,7 +196,8 @@ __device__ __forceinline__ float4 router_ld_cg_f4(const float* p) {
 
 __device__ __forceinline__ void warp_softmax_top8_256_cg(const float* __restrict__ lrow,
                                                          int32_t* __restrict__ irow,
-                                                         float* __restrict__ wrow) {
+                                                         float* __restrict__ wrow,
+                                                         int32_t* __restrict__ s_irow = nullptr) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int e_base = lane * 8;
     const float4 f0 = router_ld_cg_f4(lrow + e_base);
@@ -255,6 +257,115 @@ __device__ __forceinline__ void warp_softmax_top8_256_cg(const float* __restrict
         const float inv = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
         irow[lane] = sel_i;
         wrow[lane] = p * inv;
+        if (s_irow != nullptr) s_irow[lane] = sel_i;
+    }
+}
+
+__device__ __forceinline__ void router_compact_unique_warp0(
+    const int32_t* __restrict__ s_idx, int nslots, int32_t* __restrict__ uexp,
+    uint64_t* __restrict__ umask, int32_t* __restrict__ nuniq, uint8_t* __restrict__ first_lo_slot,
+    uint32_t* __restrict__ hi_for_lo) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int lo = lane < nslots ? s_idx[lane] : -1;
+    const int hi = lane + 32 < nslots ? s_idx[lane + 32] : -1;
+    const uint32_t m_lo = __match_any_sync(0xFFFFFFFFu, lo);
+    const bool first_lo = (lo >= 0) && ((__ffs(m_lo) - 1) == lane);
+    if (nslots <= 32) {
+        const uint32_t b_lo = __ballot_sync(0xFFFFFFFFu, first_lo);
+        if (first_lo) {
+            const int u = __popc(b_lo & ((1u << lane) - 1u));
+            uexp[u] = lo;
+            umask[u] = static_cast<uint64_t>(m_lo);
+        }
+        if (lane == 0) *nuniq = __popc(b_lo);
+        return;
+    }
+    for (int i = lane; i < 64; i += 32) {
+        reinterpret_cast<uint32_t*>(first_lo_slot)[i] = 0xFFFFFFFFu;
+    }
+    hi_for_lo[lane] = 0u;
+    __syncwarp();
+    if (first_lo) first_lo_slot[lo] = static_cast<uint8_t>(lane);
+    __syncwarp();
+    const uint32_t m_hi = __match_any_sync(0xFFFFFFFFu, hi);
+    const bool first_hi_local = (hi >= 0) && ((__ffs(m_hi) - 1) == lane);
+    const uint8_t prev = (hi >= 0) ? first_lo_slot[hi] : 0xFFu;
+    if (first_hi_local && prev != 0xFFu) hi_for_lo[prev] = m_hi;
+    __syncwarp();
+    const bool first_hi = first_hi_local && (prev == 0xFFu);
+    const uint32_t b_lo = __ballot_sync(0xFFFFFFFFu, first_lo);
+    const uint32_t b_hi = __ballot_sync(0xFFFFFFFFu, first_hi);
+    const int n_lo = __popc(b_lo);
+    if (first_lo) {
+        const int u = __popc(b_lo & ((1u << lane) - 1u));
+        uexp[u] = lo;
+        umask[u] = static_cast<uint64_t>(m_lo) | (static_cast<uint64_t>(hi_for_lo[lane]) << 32);
+    }
+    if (first_hi) {
+        const int u = n_lo + __popc(b_hi & ((1u << lane) - 1u));
+        uexp[u] = hi;
+        umask[u] = static_cast<uint64_t>(m_hi) << 32;
+    }
+    if (lane == 0) *nuniq = n_lo + __popc(b_hi);
+}
+
+__device__ __forceinline__ void router_store_route_plan_entry(moe::MoeRoutePlan* __restrict__ plan,
+                                                              int u, int m, int32_t e,
+                                                              uint64_t mask) {
+    plan->uexp[u] = e;
+    plan->umask[u] = mask;
+    int nt = 0;
+    uint64_t tok_id_pack = 0xFFFFFFFFFFFFFFFFULL;
+    uint64_t tok_slot_pack = 0xFFFFFFFFFFFFFFFFULL;
+    uint64_t slot_m_pack = 0xFFFFFFFFFFFFFFFFULL;
+#pragma unroll
+    for (int mi = 0; mi < 8; ++mi) {
+        const uint32_t km = (mi < m) ? static_cast<uint32_t>((mask >> (8 * mi)) & 0xFFu) : 0u;
+        if (km != 0u) {
+            const int sl = mi * 8 + (__ffs(km) - 1);
+            const uint64_t shift_nt = static_cast<uint64_t>(nt * 8);
+            const uint64_t shift_m = static_cast<uint64_t>(mi * 8);
+            tok_id_pack =
+                (tok_id_pack & ~(0xFFULL << shift_nt)) | (static_cast<uint64_t>(mi) << shift_nt);
+            tok_slot_pack =
+                (tok_slot_pack & ~(0xFFULL << shift_nt)) | (static_cast<uint64_t>(sl) << shift_nt);
+            slot_m_pack =
+                (slot_m_pack & ~(0xFFULL << shift_m)) | (static_cast<uint64_t>(sl) << shift_m);
+            ++nt;
+        }
+    }
+    plan->ntok[u] = static_cast<uint8_t>(nt);
+    *reinterpret_cast<uint64_t*>(plan->tok_id[u]) = tok_id_pack;
+    *reinterpret_cast<uint64_t*>(plan->tok_slot[u]) = tok_slot_pack;
+    *reinterpret_cast<uint64_t*>(plan->slot_for_m[u]) = slot_m_pack;
+}
+
+__global__ void __launch_bounds__(64)
+router_build_route_plan_kernel(const int32_t* __restrict__ idx, int m,
+                               moe::MoeRoutePlan* __restrict__ plan) {
+    __shared__ int32_t s_idx[64];
+    __shared__ int32_t s_uexp[64];
+    __shared__ uint64_t s_umask[64];
+    __shared__ uint32_t s_hi_for_lo[32];
+    __shared__ alignas(4) uint8_t s_first_lo[256];
+    __shared__ int32_t s_nuniq;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int nslots = m * 8;
+    if (tid < nslots) s_idx[tid] = __ldg(idx + tid);
+    __syncthreads();
+    if (tid < 32) {
+        router_compact_unique_warp0(s_idx, nslots, s_uexp, s_umask, &s_nuniq, s_first_lo,
+                                    s_hi_for_lo);
+    }
+    __syncthreads();
+    const int nuniq = s_nuniq;
+    if (tid == 0) {
+        *reinterpret_cast<uint4*>(&plan->num_unique) =
+            make_uint4(static_cast<uint32_t>(nuniq), 0u, 0u, 0u);
+    }
+    if (tid < nuniq) {
+        router_store_route_plan_entry(plan, tid, m, s_uexp[tid], s_umask[tid]);
     }
 }
 
@@ -266,11 +377,23 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
                                 __nv_bfloat16* __restrict__ extra_out,
                                 float* __restrict__ ws_logits, uint32_t* __restrict__ cnt_rt,
                                 int32_t* __restrict__ idx, float* __restrict__ wts,
+                                moe::MoeRoutePlan* __restrict__ route_plan,
                                 uint32_t zero_opaque) {
     constexpr int k_hidden_u4 = 256;
     constexpr int k_rows = (M <= 4) ? 8 : 4;
     constexpr int k_grid = 256 / k_rows;
-    __shared__ uint4 sx[M][k_hidden_u4];
+    union SharedScratch {
+        uint4 sx[M][k_hidden_u4];
+        struct {
+            int32_t idx[64];
+            int32_t uexp[64];
+            uint64_t umask[64];
+            uint32_t hi_for_lo[32];
+            alignas(4) uint8_t first_lo[256];
+            int32_t nuniq;
+        } plan;
+    };
+    __shared__ SharedScratch sm;
     __shared__ float s_part[4][2][8];
     __shared__ uint32_t s_last;
 
@@ -282,7 +405,7 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
     const auto* xu4 = reinterpret_cast<const uint4*>(x);
 
     if (rank == k_grid) {
-        auto* red = reinterpret_cast<float*>(&sx[0][0]);
+        auto* red = reinterpret_cast<float*>(&sm.sx[0][0]);
         const uint4 wve =
             l2::ld_stream_256b<Evict>(reinterpret_cast<const uint4*>(extra_w) + tid, wpol);
         pdl_wait_fenced(zero_opaque);
@@ -324,7 +447,7 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
 
 #pragma unroll
         for (int m = 0; m < M; ++m) {
-            sx[m][tid] = __ldg(xu4 + static_cast<std::size_t>(m) * k_hidden_u4 + tid);
+            sm.sx[m][tid] = __ldg(xu4 + static_cast<std::size_t>(m) * k_hidden_u4 + tid);
         }
         __syncthreads();
 
@@ -346,7 +469,7 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
 #pragma unroll
             for (int m = 0; m < M; ++m) {
                 float xf[8];
-                unpack_bf16x8(sx[m][col], xf);
+                unpack_bf16x8(sm.sx[m][col], xf);
                 float a = acc[m];
 #pragma unroll
                 for (int j = 0; j < 8; ++j) a = fmaf(wf[j], xf[j], a);
@@ -362,7 +485,7 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
 #pragma unroll
             for (int m = 0; m < M; ++m) {
                 float xf[8];
-                unpack_bf16x8(sx[m][col], xf);
+                unpack_bf16x8(sm.sx[m][col], xf);
                 float a = acc[m];
 #pragma unroll
                 for (int j = 0; j < 8; ++j) a = fmaf(wf[j], xf[j], a);
@@ -392,7 +515,7 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
 
 #pragma unroll
         for (int m = 0; m < M; ++m) {
-            sx[m][tid] = __ldg(xu4 + static_cast<std::size_t>(m) * k_hidden_u4 + tid);
+            sm.sx[m][tid] = __ldg(xu4 + static_cast<std::size_t>(m) * k_hidden_u4 + tid);
         }
         __syncthreads();
 
@@ -408,7 +531,7 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
 #pragma unroll
             for (int m = 0; m < M; ++m) {
                 float xf[8];
-                unpack_bf16x8(sx[m][col], xf);
+                unpack_bf16x8(sm.sx[m][col], xf);
                 float a = acc[m];
 #pragma unroll
                 for (int j = 0; j < 8; ++j) a = fmaf(wf[j], xf[j], a);
@@ -446,12 +569,33 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
     __syncthreads();
     if (s_last == 0u) return;
 
-    pdl_launch_dependents();
     if (warp < M) {
         warp_softmax_top8_256_cg(ws_logits + static_cast<std::size_t>(warp) * 256,
                                  idx + static_cast<std::size_t>(warp) * 8,
-                                 wts + static_cast<std::size_t>(warp) * 8);
+                                 wts + static_cast<std::size_t>(warp) * 8,
+                                 route_plan != nullptr ? (sm.plan.idx + warp * 8) : nullptr);
     }
+    if (route_plan != nullptr) {
+        __syncthreads();
+        if (warp == 0) {
+            router_compact_unique_warp0(sm.plan.idx, M * 8, sm.plan.uexp, sm.plan.umask,
+                                        &sm.plan.nuniq, sm.plan.first_lo, sm.plan.hi_for_lo);
+        }
+        __syncthreads();
+        const int nuniq = sm.plan.nuniq;
+        if (tid == 0) {
+            *reinterpret_cast<uint4*>(&route_plan->num_unique) =
+                make_uint4(static_cast<uint32_t>(nuniq), 0u, 0u, 0u);
+        }
+        if (tid < nuniq) {
+            router_store_route_plan_entry(route_plan, tid, M, sm.plan.uexp[tid],
+                                          sm.plan.umask[tid]);
+        }
+    }
+    // Flush idx/wts/route_plan writes to L2 before launching dependent MoE kernels via PDL.
+    __threadfence();
+    __syncthreads();
+    pdl_launch_dependents();
 }
 
 template <int M, l2::Evict Evict>
@@ -563,6 +707,12 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
 
     SEPPIA_CHECK((args.extra_row_w_bf16 == nullptr) == (args.extra_row_out_bf16 == nullptr),
                  "dense::router: extra_row_w_bf16 and extra_row_out_bf16 must match");
+    auto* route_plan = static_cast<moe::MoeRoutePlan*>(args.route_plan);
+    if (route_plan != nullptr) {
+        SEPPIA_CHECK(args.experts <= 256 && args.top_k == 8 &&
+                         (reinterpret_cast<std::uintptr_t>(route_plan) & 15u) == 0u,
+                     "dense::router: route_plan requires experts <= 256, top_k == 8, and 16B alignment");
+    }
 
     if (args.use_softmax || args.hidden != k_h || args.experts != k_experts || args.top_k != 8 ||
         args.bias == nullptr) {
@@ -595,11 +745,13 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
                 if (use_l2) {
                     launch_dense(router_softmax_256_fused_kernel<MM, l2::Evict::first>,
                                  dim3(k_grid), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
-                                 ws_logits, args.workspace.counters, args.idx, args.wts, 0u);
+                                 ws_logits, args.workspace.counters, args.idx, args.wts, route_plan,
+                                 0u);
                 } else {
                     launch_dense(router_softmax_256_fused_kernel<MM, l2::Evict::none>,
                                  dim3(k_grid), 256, 0, 1, false, use_pdl, stream, xp, wp, ex_w, ex_o,
-                                 ws_logits, args.workspace.counters, args.idx, args.wts, 0u);
+                                 ws_logits, args.workspace.counters, args.idx, args.wts, route_plan,
+                                 0u);
                 }
             });
             return;
@@ -638,6 +790,10 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
                 ws_logits, args.bias, args.experts, args.top_k, args.idx, args.wts);
         }
         CUDA_CHECK(cudaGetLastError());
+        if (route_plan != nullptr) {
+            router_build_route_plan_kernel<<<1, 64, 0, stream>>>(args.idx, args.m, route_plan);
+            CUDA_CHECK(cudaGetLastError());
+        }
         if (args.extra_row_w_bf16 != nullptr) {
             weights::Dense ex{args.extra_row_w_bf16, nullptr, nullptr, nullptr, 1, args.hidden, 0,
                               weights::DenseFormat::bf16};
@@ -674,6 +830,10 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
         launch_router_sync<16, RouterSync::coop_grid>(args, use_pdl, stream);
     } else {
         detail::launch_router_fast_l2(args, use_pdl, stream);
+    }
+    if (route_plan != nullptr) {
+        router_build_route_plan_kernel<<<1, 64, 0, stream>>>(args.idx, args.m, route_plan);
+        CUDA_CHECK(cudaGetLastError());
     }
 }
 
