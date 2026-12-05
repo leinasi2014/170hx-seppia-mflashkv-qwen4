@@ -226,6 +226,9 @@ struct StageState {
     std::size_t router_scratch_bytes = 0;
     uint32_t* router_counters = nullptr;
     std::size_t router_counter_bytes = 0;
+    float* hc_split_partial = nullptr;
+    uint32_t* hc_split_done = nullptr;
+    std::size_t hc_split_done_bytes = 0;
 
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;
@@ -500,7 +503,7 @@ class Qwen4Runtime final : public ModelRuntime {
                                          nn::Tensor<const __nv_bfloat16> pre_normed,
                                          float* inject_out, bool xn_q8_ready, bool emit_x_q8,
                                          uint16_t* taps, int num_taps, int tap_slot,
-                                         bool& x_q8_ready) const;
+                                         bool& x_q8_ready, const StageState* st = nullptr) const;
     void run_ple_layer(nn::Ctx& c, const StageState& st, const LayerWeights& lw,
                        nn::Tensor<__nv_bfloat16> hc_state, int tokens,
                        bool record_snapshots) const;

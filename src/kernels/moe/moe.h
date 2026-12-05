@@ -149,7 +149,7 @@ constexpr WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Pat
         (facts.sms >= 100 && max_m > 1);
     const int m_clamped = max_m > k_max_decode_m ? k_max_decode_m : max_m;
     const std::size_t q8_dec =
-        (m_clamped > 1 && shape.inter > 0)
+        (m_clamped >= 1 && shape.inter > 0)
             ? math::align_up(static_cast<std::size_t>(m_clamped) * shape.top_k *
                                  static_cast<std::size_t>(shape.inter / 32) * 48u,
                              k_workspace_align_bytes)
@@ -190,14 +190,33 @@ inline RouteWork bind_route_work(const Workspace& ws, int max_prefill_tokens,
     return w;
 }
 
+inline bool supports_q8_fused_up_down(const weights::Expert& expert, const Shape& shape) noexcept {
+    if (shape.hidden != 2048 || (shape.inter != 512 && shape.inter != 256) ||
+        shape.experts != 256 || shape.top_k != 8) {
+        return false;
+    }
+    if (expert.w13_format != weights::ExpertFormat::q8_0 ||
+        expert.w2_format != weights::ExpertFormat::q8_0 || expert.w13 == nullptr ||
+        expert.w13_scale == nullptr || expert.w2 == nullptr || expert.w2_scale == nullptr) {
+        return false;
+    }
+    const auto a13 = reinterpret_cast<std::uintptr_t>(expert.w13);
+    const auto s13 = reinterpret_cast<std::uintptr_t>(expert.w13_scale);
+    const auto a2 = reinterpret_cast<std::uintptr_t>(expert.w2);
+    const auto s2 = reinterpret_cast<std::uintptr_t>(expert.w2_scale);
+    return ((a13 | a2) & 15u) == 0u && ((s13 | s2) & 3u) == 0u;
+}
+
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert& expert,
         uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
-        const Shape& shape = {});
+        const Shape& shape = {}, const int32_t* x_q8_qs = nullptr,
+        const float* x_q8_ds = nullptr, void* out_q8_act = nullptr);
 
 void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
           const weights::Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
           float* conv_hist_f32, const Workspace& ws, const gpu::Facts& facts,
-          const gpu::Paths& paths, Stream stream, const Shape& shape = {});
+          const gpu::Paths& paths, Stream stream, const Shape& shape = {},
+          bool act_q8_ready = false);
 
 void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                const weights::Expert& expert, const float* conv_w, float* conv_state,

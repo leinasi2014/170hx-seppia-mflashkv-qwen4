@@ -607,6 +607,11 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
             rwb.scratch_bytes > 0 ? b.add("rtr_ws", rwb.scratch_bytes, k_align) : 0;
         const std::size_t o_rct =
             rwb.counter_bytes > 0 ? b.add("rtr_cnt", rwb.counter_bytes, k_align) : 0;
+        constexpr std::size_t k_hc_split_partial_bytes =
+            std::size_t{17} * 4 * 16 * k_max_decode_m * sizeof(float);
+        constexpr std::size_t k_hc_split_done_bytes = std::size_t{32} * sizeof(uint32_t);
+        const std::size_t o_hcp = b.add("hc_sp", k_hc_split_partial_bytes, k_align);
+        const std::size_t o_hcd = b.add("hc_sd", k_hc_split_done_bytes, k_align);
 
         st.fixed_io_arena.resize(b.finish());
         if (st.front) {
@@ -627,6 +632,9 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
                                  ? reinterpret_cast<uint32_t*>(st.fixed_io_arena.at(o_rct))
                                  : nullptr;
         st.router_counter_bytes = rwb.counter_bytes;
+        st.hc_split_partial = reinterpret_cast<float*>(st.fixed_io_arena.at(o_hcp));
+        st.hc_split_done = reinterpret_cast<uint32_t*>(st.fixed_io_arena.at(o_hcd));
+        st.hc_split_done_bytes = k_hc_split_done_bytes;
         if (st.head) {
             state_->dev_hc_mid = st.dev_hc_mid;
             state_->dev_logits = reinterpret_cast<float*>(st.fixed_io_arena.at(o_log));
@@ -801,6 +809,9 @@ void Qwen4Runtime::reset_state() {
         }
         if (st.router_counters && st.router_counter_bytes > 0) {
             CUDA_CHECK(cudaMemsetAsync(st.router_counters, 0, st.router_counter_bytes, s));
+        }
+        if (st.hc_split_done && st.hc_split_done_bytes > 0) {
+            CUDA_CHECK(cudaMemsetAsync(st.hc_split_done, 0, st.hc_split_done_bytes, s));
         }
     }
     state_->token_history.clear();
