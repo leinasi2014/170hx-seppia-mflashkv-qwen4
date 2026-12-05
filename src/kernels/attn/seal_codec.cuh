@@ -492,11 +492,11 @@ __device__ __forceinline__ void write_seal_row(float (&x)[4], __nv_bfloat16* out
 template <int B>
 struct ViterbiWarpSmem {
     static constexpr int k_ns = 1 << (10 - B);
-    // +4 floats per 32 states shifts B=2/B=4 cost banks to avoid LDS.128 bank conflicts.
-    static constexpr int k_cost_stride = (B == 2 || B == 4) ? (k_ns + (k_ns >> 3)) : k_ns;
+    static constexpr int k_cost_stride = (B == 4) ? (k_ns + 4) : k_ns;
     static constexpr int k_bp_row_bytes = (B == 4) ? 32 : 64;
     static constexpr int k_cost_off = 0;
-    static constexpr int k_bp_off = k_cost_off + 2 * k_cost_stride * 4;
+    static constexpr int k_z_off = k_cost_off + 2 * k_cost_stride * 4;
+    static constexpr int k_bp_off = k_z_off + ((B == 2) ? (128 * 4) : 0);
     static constexpr int k_bytes = k_bp_off + 128 * k_bp_row_bytes;
     static_assert(k_bp_off % 16 == 0);
     static_assert(k_bytes % 16 == 0);
@@ -504,11 +504,174 @@ struct ViterbiWarpSmem {
 
 template <int B>
 __device__ __forceinline__ int viterbi_cost_idx(int s) {
-    if constexpr (B == 2 || B == 4) {
+    if constexpr (B == 4) {
         return s + ((s >> 5) << 2);
     } else {
         return s;
     }
+}
+
+__device__ __forceinline__ void seal_viterbi_warp_b2(const float (&z_lane)[4], uint32_t* dst_words,
+                                                     char* smem_warp, int lane) {
+    constexpr int k_ns = 256;
+    constexpr int k_smask = k_ns - 1;
+    constexpr int k_nb = 4;
+    constexpr int k_spl = k_ns / 32;
+    constexpr int k_pad = 12;
+    using V = ViterbiWarpSmem<2>;
+
+    auto* const cost_buf = reinterpret_cast<float*>(smem_warp + V::k_cost_off);
+    auto* const s_z = reinterpret_cast<float*>(smem_warp + V::k_z_off);
+    auto* const bp_raw = reinterpret_cast<uint8_t*>(smem_warp + V::k_bp_off);
+
+#pragma unroll
+    for (int e = 0; e < 4; ++e) s_z[4 * lane + e] = z_lane[e];
+
+    uint32_t cb[16];
+#pragma unroll
+    for (int q = 0; q < 16; ++q) {
+        const int idx0 = 2 * q;
+        const int idx1 = 2 * q + 1;
+        const int sp0 = lane + 32 * (idx0 >> 2);
+        const int p0 = idx0 & (k_nb - 1);
+        const int sp1 = lane + 32 * (idx1 >> 2);
+        const int p1 = idx1 & (k_nb - 1);
+        const uint16_t h0 = cptc10_f16(static_cast<uint32_t>((sp0 << 2) | p0));
+        const uint16_t h1 = cptc10_f16(static_cast<uint32_t>((sp1 << 2) | p1));
+        cb[q] = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+    }
+
+    auto dp_step = [&](const float* cur_c, float* nxt_c, float zd, int bp_row) {
+        uint32_t bp_pack = 0u;
+#pragma unroll
+        for (int k = 0; k < k_spl; ++k) {
+            const int sp = lane + 32 * k;
+            const int base = (sp << 2) & k_smask;
+            float best_c = 1e30f;
+            uint32_t best_p = 0u;
+            const float4 cv = *reinterpret_cast<const float4*>(cur_c + base);
+            const int q0 = k * 2;
+            const float2 c01 = unpack_f16x2(cb[q0]);
+            const float2 c23 = unpack_f16x2(cb[q0 + 1]);
+            const float d0 = zd - c01.x;
+            const float d1 = zd - c01.y;
+            const float d2 = zd - c23.x;
+            const float d3 = zd - c23.y;
+            const float cand0 = fmaf(d0, d0, cv.x);
+            const float cand1 = fmaf(d1, d1, cv.y);
+            const float cand2 = fmaf(d2, d2, cv.z);
+            const float cand3 = fmaf(d3, d3, cv.w);
+            if (cand0 < best_c) {
+                best_c = cand0;
+                best_p = 0u;
+            }
+            if (cand1 < best_c) {
+                best_c = cand1;
+                best_p = 1u;
+            }
+            if (cand2 < best_c) {
+                best_c = cand2;
+                best_p = 2u;
+            }
+            if (cand3 < best_c) {
+                best_c = cand3;
+                best_p = 3u;
+            }
+            nxt_c[sp] = best_c;
+            bp_pack |= (best_p << (2 * k));
+        }
+        if (bp_row >= 0) {
+            reinterpret_cast<uint16_t*>(bp_raw)[bp_row * 32 + lane] = static_cast<uint16_t>(bp_pack);
+        }
+    };
+
+    auto read_bp = [&](int row, int s) -> uint32_t {
+        const int l = s & 31;
+        const int k = s >> 5;
+        return (static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(bp_raw)[row * 32 + l]) >>
+                (2 * k)) &
+               0x3u;
+    };
+
+#pragma unroll
+    for (int k = 0; k < k_spl; ++k) cost_buf[lane + 32 * k] = 0.0f;
+    __syncwarp();
+
+    int ping = 0;
+#pragma unroll 1
+    for (int step = 0; step < 2 * k_pad; ++step) {
+        const int d = (128 - k_pad + step) & 127;
+        dp_step(cost_buf + ping * V::k_cost_stride, cost_buf + (1 - ping) * V::k_cost_stride,
+                s_z[d], step >= k_pad ? (step - k_pad) : -1);
+        ping = 1 - ping;
+        __syncwarp();
+    }
+
+    float best_end = 1e30f;
+    int best_s = 0;
+#pragma unroll
+    for (int k = 0; k < k_spl; ++k) {
+        const int s = lane + 32 * k;
+        const float c = cost_buf[ping * V::k_cost_stride + s];
+        if (c < best_end) {
+            best_end = c;
+            best_s = s;
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float oc = __shfl_xor_sync(0xFFFFFFFFu, best_end, o);
+        const int os = __shfl_xor_sync(0xFFFFFFFFu, best_s, o);
+        if (oc < best_end || (oc == best_end && os < best_s)) {
+            best_end = oc;
+            best_s = os;
+        }
+    }
+
+    int s_init = best_s;
+    if (lane == 0) {
+        for (int step = k_pad - 1; step >= 0; --step) {
+            const uint32_t p = read_bp(step, s_init);
+            s_init = ((s_init << 2) | static_cast<int>(p)) & k_smask;
+        }
+    }
+    s_init = __shfl_sync(0xFFFFFFFFu, s_init, 0);
+
+#pragma unroll
+    for (int k = 0; k < k_spl; ++k) {
+        const int s = lane + 32 * k;
+        cost_buf[s] = (s == s_init) ? 0.0f : 1e30f;
+    }
+    __syncwarp();
+
+    ping = 0;
+#pragma unroll 1
+    for (int d = 0; d < 128; ++d) {
+        dp_step(cost_buf + ping * V::k_cost_stride, cost_buf + (1 - ping) * V::k_cost_stride,
+                s_z[d], d);
+        ping = 1 - ping;
+        __syncwarp();
+    }
+
+    auto* const s_out = reinterpret_cast<uint32_t*>(cost_buf);
+    if (lane < 8) s_out[lane] = 0u;
+    __syncwarp();
+
+    if (lane == 0) {
+        int s = s_init;
+        for (int d = 127; d >= 0; --d) {
+            const uint32_t p = read_bp(d, s);
+            const int bit = 2 * d;
+            const int wi = bit >> 5;
+            const int sh = bit & 31;
+            s_out[wi] |= (p << sh);
+            s = ((s << 2) | static_cast<int>(p)) & k_smask;
+        }
+    }
+    __syncwarp();
+
+    if (lane < 8) dst_words[lane] = s_out[lane];
+    __syncwarp();
 }
 
 template <int B>
@@ -527,6 +690,7 @@ template <int B>
 __device__ __forceinline__ void seal_viterbi_warp(const float (&z_lane)[4],
                                                   const float (&cb_f32)[32], uint32_t* dst_words,
                                                   char* smem_warp, int lane) {
+    static_assert(B == 3 || B == 4);
     constexpr int k_ns = 1 << (10 - B);
     constexpr int k_smask = k_ns - 1;
     constexpr int k_nb = 1 << B;
@@ -537,7 +701,6 @@ __device__ __forceinline__ void seal_viterbi_warp(const float (&z_lane)[4],
     auto* const cost_buf = reinterpret_cast<float*>(smem_warp + V::k_cost_off);
     auto* const bp_raw = reinterpret_cast<uint8_t*>(smem_warp + V::k_bp_off);
 
-    // Constant-indexed SEL mux before shuffle keeps z_lane[4] in registers with zero local spills.
     auto fetch_z = [&](int d) -> float {
         const int e = d & 3;
         const float z01 = (e & 1) ? z_lane[1] : z_lane[0];
@@ -582,10 +745,7 @@ __device__ __forceinline__ void seal_viterbi_warp(const float (&z_lane)[4],
             }
             float tc = 0.0f;
             uint32_t tp = 0u;
-            if constexpr (k_nb == 4) {
-                tc = grp_c[0];
-                tp = grp_p[0];
-            } else if constexpr (k_nb == 8) {
+            if constexpr (k_nb == 8) {
                 const bool lt = (grp_c[1] < grp_c[0]);
                 tc = lt ? grp_c[1] : grp_c[0];
                 tp = lt ? grp_p[1] : grp_p[0];
@@ -605,11 +765,7 @@ __device__ __forceinline__ void seal_viterbi_warp(const float (&z_lane)[4],
             const float best_c = valid ? tc : 1e30f;
             const uint32_t best_p = valid ? tp : 0u;
             nxt_c[viterbi_cost_idx<B>(sp)] = best_c;
-            if constexpr (B == 2) {
-                bp_pack |= (best_p << (2 * k));
-            } else {
-                bp_pack |= (best_p << (4 * k));
-            }
+            bp_pack |= (best_p << (4 * k));
         }
         if (bp_row >= 0) {
             if constexpr (B == 4) {
@@ -626,14 +782,10 @@ __device__ __forceinline__ void seal_viterbi_warp(const float (&z_lane)[4],
         const int k = s >> 5;
         if constexpr (B == 4) {
             return (static_cast<uint32_t>(bp_raw[row * 32 + l]) >> (4 * k)) & 0xFu;
-        } else if constexpr (B == 3) {
+        } else {
             return (static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(bp_raw)[row * 32 + l]) >>
                     (4 * k)) &
                    0x7u;
-        } else {
-            return (static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(bp_raw)[row * 32 + l]) >>
-                    (2 * k)) &
-                   0x3u;
         }
     };
 
@@ -700,7 +852,7 @@ __device__ __forceinline__ void seal_viterbi_warp(const float (&z_lane)[4],
     auto* const s_out = reinterpret_cast<uint32_t*>(cost_buf);
     if (lane == 0) {
         int s = s_init;
-        if constexpr (B == 2 || B == 4) {
+        if constexpr (B == 4) {
             constexpr int k_per_word = 32 / B;
             for (int wi = 4 * B - 1; wi >= 0; --wi) {
                 uint32_t w = 0u;
@@ -743,9 +895,13 @@ __device__ __forceinline__ void seal_viterbi_warp(const float (&z_lane)[4],
 template <int B>
 __device__ __forceinline__ void seal_viterbi_warp(const float (&z_lane)[4], uint32_t* dst_words,
                                                   char* smem_warp, int lane) {
-    float cb_f32[32];
-    predecode_viterbi_cb<B>(lane, cb_f32);
-    seal_viterbi_warp<B>(z_lane, cb_f32, dst_words, smem_warp, lane);
+    if constexpr (B == 2) {
+        seal_viterbi_warp_b2(z_lane, dst_words, smem_warp, lane);
+    } else {
+        float cb_f32[32];
+        predecode_viterbi_cb<B>(lane, cb_f32);
+        seal_viterbi_warp<B>(z_lane, cb_f32, dst_words, smem_warp, lane);
+    }
 }
 
 __device__ __forceinline__ void quantize_bms_mean(const float (&mu)[4], uint16_t& m_bf16,

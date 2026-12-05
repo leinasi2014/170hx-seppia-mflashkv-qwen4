@@ -1,7 +1,5 @@
 #include "l0_common.h"
 
-#include "kernels/blas/blas.h"
-#include "kernels/dense/dense.h"
 #include "models/qwen4/kernels/vision/vision.h"
 #include "models/qwen4/qwen4_kernels.h"
 #include "models/qwen4/vision.h"
@@ -567,160 +565,6 @@ bool test_imrope(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
-bool test_hc_up_pre_mix_int8_prefill(const GpuContext& ctx, Rng& rng) {
-    constexpr int k_hidden = 2048;
-    constexpr int k_hc = 4;
-    constexpr int k_rank = 256;
-    constexpr int k_rows = k_hc * k_hidden;
-    constexpr int k_num_taps = 3;
-    constexpr int k_tap_slot = 1;
-    constexpr uint16_t k_tap_sentinel = 0x55AAu;
-
-    std::vector<int8_t> w_raw(static_cast<std::size_t>(k_rows) * k_rank);
-    std::vector<uint8_t> w_packed(static_cast<std::size_t>(k_rows) * k_rank);
-    std::vector<float> scales(static_cast<std::size_t>(k_rows));
-    for (int r = 0; r < k_rows; ++r) {
-        scales[static_cast<std::size_t>(r)] =
-            static_cast<float>(0.002 + 0.006 * rng.uniform());
-        for (int k = 0; k < k_rank; k += 4) {
-            int q[4];
-            for (int j = 0; j < 4; ++j) {
-                const int v = static_cast<int>(rng.next() % 255u) - 127;
-                q[j] = v;
-                w_raw[static_cast<std::size_t>(r) * k_rank + k + j] = static_cast<int8_t>(v);
-            }
-            pack_int8_sm(q, w_packed.data() + static_cast<std::size_t>(r) * k_rank + k);
-        }
-    }
-
-    DeviceArray<uint8_t> d_w_i8(w_packed);
-    DeviceArray<float> d_scales(scales);
-    DeviceArray<uint16_t> d_w_bf16(static_cast<std::size_t>(k_rows) * k_rank);
-    DeviceArray<uint8_t> d_ws(std::size_t{8} << 20);
-
-    weights::Dense w_up{};
-    w_up.data = d_w_i8.get();
-    w_up.scales = d_scales.get();
-    w_up.rows = k_rows;
-    w_up.cols = k_rank;
-    w_up.format = weights::DenseFormat::int8;
-
-    kernels::dense::dequant_rows(w_up, d_w_bf16.get(), ctx.stream.get());
-
-    const std::array<int, 5> token_cases{9, 16, 64, 130, 512};
-    bool all_ok = true;
-    for (const int tokens : token_cases) {
-        const auto lo_f = randn(rng, static_cast<std::size_t>(tokens) * k_rank, 0.5);
-        const auto xn_f = randn(rng, static_cast<std::size_t>(tokens) * k_rows, 0.5);
-        const auto lo_bf16 = to_bf16(lo_f);
-        const auto xn_bf16 = to_bf16(xn_f);
-
-        DeviceArray<uint16_t> d_lo(lo_bf16);
-        DeviceArray<uint16_t> d_xn(xn_bf16);
-        DeviceArray<uint16_t> d_gate(static_cast<std::size_t>(tokens) * k_rows);
-        DeviceArray<uint16_t> d_ref(static_cast<std::size_t>(tokens) * k_hidden);
-
-        kernels::blas::bf16_gemm(d_lo.get(), k_rank, d_w_bf16.get(), k_rank, d_gate.get(), k_rows,
-                                 false, tokens, k_rows, k_rank, d_ws.get(), d_ws.bytes(),
-                                 ctx.stream.get(), gpu::PrefillGemmPath::heuristic, ctx.facts.sms);
-        q4k::hc_pre_mix(reinterpret_cast<const __nv_bfloat16*>(d_xn.get()),
-                        reinterpret_cast<const __nv_bfloat16*>(d_gate.get()),
-                        reinterpret_cast<__nv_bfloat16*>(d_ref.get()), tokens, k_hidden, k_hc,
-                        ctx.stream.get());
-        ctx.sync();
-        const auto ref = d_ref.download();
-
-        for (const bool with_taps : {false, true}) {
-            DeviceArray<uint16_t> d_out(
-                std::vector<uint16_t>(static_cast<std::size_t>(tokens) * k_hidden, 0xFFFFu));
-            DeviceArray<uint16_t> d_taps;
-            if (with_taps) {
-                d_taps = DeviceArray<uint16_t>(std::vector<uint16_t>(
-                    static_cast<std::size_t>(tokens) * k_num_taps * k_hidden, k_tap_sentinel));
-            }
-            const bool dispatched = q4k::hc_up_pre_mix_int8(
-                w_up, reinterpret_cast<const __nv_bfloat16*>(d_lo.get()),
-                reinterpret_cast<const __nv_bfloat16*>(d_xn.get()),
-                reinterpret_cast<__nv_bfloat16*>(d_out.get()), tokens, k_hidden, k_hc, false,
-                ctx.stream.get(), with_taps ? d_taps.get() : nullptr, with_taps ? k_num_taps : 0,
-                with_taps ? k_tap_slot : -1);
-            ctx.sync();
-            const auto got = d_out.download();
-
-            double max_abs = 0.0;
-            for (std::size_t i = 0; i < got.size(); ++i) {
-                max_abs = std::max(
-                    max_abs, std::fabs(static_cast<double>(bf16_to_f32(got[i])) -
-                                       static_cast<double>(bf16_to_f32(ref[i]))));
-            }
-            const double cos = cosine_bf16(got, ref);
-            std::size_t tap_bad = 0;
-            if (with_taps) {
-                const auto taps_got = d_taps.download();
-                for (int t = 0; t < tokens; ++t) {
-                    for (int s = 0; s < k_num_taps; ++s) {
-                        for (int d = 0; d < k_hidden; ++d) {
-                            const std::size_t toff =
-                                (static_cast<std::size_t>(t) * k_num_taps + s) * k_hidden + d;
-                            const uint16_t want =
-                                (s == k_tap_slot)
-                                    ? got[static_cast<std::size_t>(t) * k_hidden + d]
-                                    : k_tap_sentinel;
-                            if (taps_got[toff] != want) ++tap_bad;
-                        }
-                    }
-                }
-            }
-            bool ok = dispatched && max_abs < 2e-2 && cos > 0.9999 && tap_bad == 0;
-
-            if (tokens == 9 && !with_taps) {
-                std::vector<uint16_t> cpu_ref(got.size());
-                for (int t = 0; t < tokens; ++t) {
-                    for (int d = 0; d < k_hidden; ++d) {
-                        float acc = 0.0f;
-                        for (int c = 0; c < k_hc; ++c) {
-                            const int row = c * k_hidden + d;
-                            double dot = 0.0;
-                            for (int k = 0; k < k_rank; ++k) {
-                                dot += static_cast<double>(bf16_to_f32(
-                                           lo_bf16[static_cast<std::size_t>(t) * k_rank + k])) *
-                                       static_cast<double>(
-                                           w_raw[static_cast<std::size_t>(row) * k_rank + k]);
-                            }
-                            const float g = round_bf16_f32(
-                                static_cast<float>(dot * scales[static_cast<std::size_t>(row)]));
-                            const float sig = 1.0f / (1.0f + std::exp(-g));
-                            const float xv = bf16_to_f32(
-                                xn_bf16[static_cast<std::size_t>(t) * k_rows + row]);
-                            acc = std::fmaf(xv, sig, acc);
-                        }
-                        cpu_ref[static_cast<std::size_t>(t) * k_hidden + d] =
-                            f32_to_bf16(acc * 0.25f);
-                    }
-                }
-                double cpu_max = 0.0;
-                for (std::size_t i = 0; i < got.size(); ++i) {
-                    cpu_max = std::max(
-                        cpu_max, std::fabs(static_cast<double>(bf16_to_f32(got[i])) -
-                                           static_cast<double>(bf16_to_f32(cpu_ref[i]))));
-                }
-                const double cpu_cos = cosine_bf16(got, cpu_ref);
-                ok = ok && cpu_max < 2e-2 && cpu_cos > 0.9999;
-                std::printf("%s hc_up_pre_mix_int8 prefill cpu_oracle tok=%d: max_abs=%.5f "
-                            "cos=%.7f\n",
-                            (cpu_max < 2e-2 && cpu_cos > 0.9999) ? "PASS" : "FAIL", tokens,
-                            cpu_max, cpu_cos);
-            }
-
-            std::printf("%s hc_up_pre_mix_int8 prefill tok=%d taps=%d: max_abs=%.5f cos=%.7f "
-                        "tap_bad=%zu\n",
-                        ok ? "PASS" : "FAIL", tokens, with_taps ? 1 : 0, max_abs, cos, tap_bad);
-            all_ok &= ok;
-        }
-    }
-    return all_ok;
-}
-
 bool test_hc_post_combine_parity(const GpuContext& ctx, Rng& rng) {
     struct CombineCase {
         bool has_shared;
@@ -908,6 +752,7 @@ bool test_hc_post_combine_parity(const GpuContext& ctx, Rng& rng) {
         }
     }
     all_ok &= run_config(16, 2, CombineCase{true, false, true, true});
+    all_ok &= run_config(64, 2, CombineCase{true, false, true, true});
     return all_ok;
 }
 
@@ -928,7 +773,6 @@ int main() {
         ok &= test_qkv_and_attention(ctx, rng, 3, 7);
         ok &= test_w4a8_mlp_parity(ctx, rng);
         ok &= test_imrope(ctx, rng);
-        ok &= test_hc_up_pre_mix_int8_prefill(ctx, rng);
         ok &= test_hc_post_combine_parity(ctx, rng);
         if (const char* mmproj = std::getenv("SEPPIA_QWEN4_MMPROJ"); mmproj && *mmproj) {
             using seppia::models::qwen4::VisionEncoder;

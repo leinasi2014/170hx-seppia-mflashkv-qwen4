@@ -624,9 +624,9 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
     }
 
     bool fused_up = false;
-    if (!c.is_measuring()) {
-        const bool want_q8 = emit_x_q8 && tokens <= k_max_decode_m && ((hidden & 255) == 0) &&
-                             (q8.qs != nullptr) && (q8.ds != nullptr);
+    if (!c.is_measuring() && tokens <= k_max_decode_m) {
+        const bool want_q8 = emit_x_q8 && ((hidden & 255) == 0) && (q8.qs != nullptr) &&
+                             (q8.ds != nullptr);
         fused_up = kernels_q4::hc_up_pre_mix_int8(
             hc.up, lo.data, xn.data, mixed.data, tokens, hidden, hc_count, evict_first, c.stream,
             taps, num_taps, tap_slot, want_q8 ? q8.qs : nullptr, want_q8 ? q8.ds : nullptr);

@@ -222,19 +222,30 @@ pack_gqa_seal_blocks_kernel(const uint16_t* __restrict__ k_src, const uint16_t* 
 #pragma unroll
     for (int e = 0; e < 4; ++e) mu_hat[e] = s_mu[4 * lane + e];
 
-    float cb_f32[32];
-    predecode_viterbi_cb<B>(lane, cb_f32);
-
     char* const blk = cache + hb * k_blk_bytes;
     char* const vit_smem = smc + S::k_vit_off + warp * ViterbiWarpSmem<B>::k_bytes;
-    for (int slot = warp; slot < k_seal_blk; slot += k_pack_nw) {
-        float x[4], z[4];
-        load_bf16x4(s_rows + slot * 128 + 4 * lane, x);
-        uint16_t a_bf16 = 0u;
-        prepare_residual(x, mu_hat, z, a_bf16);
-        auto* const dst_words = reinterpret_cast<uint32_t*>(blk + slot * B * 16);
-        seal_viterbi_warp<B>(z, cb_f32, dst_words, vit_smem, lane);
-        if (lane == 0) reinterpret_cast<uint16_t*>(blk + B * 256)[slot] = a_bf16;
+    if constexpr (B == 2) {
+        for (int slot = warp; slot < k_seal_blk; slot += k_pack_nw) {
+            float x[4], z[4];
+            load_bf16x4(s_rows + slot * 128 + 4 * lane, x);
+            uint16_t a_bf16 = 0u;
+            prepare_residual(x, mu_hat, z, a_bf16);
+            auto* const dst_words = reinterpret_cast<uint32_t*>(blk + slot * B * 16);
+            seal_viterbi_warp<2>(z, dst_words, vit_smem, lane);
+            if (lane == 0) reinterpret_cast<uint16_t*>(blk + B * 256)[slot] = a_bf16;
+        }
+    } else {
+        float cb_f32[32];
+        predecode_viterbi_cb<B>(lane, cb_f32);
+        for (int slot = warp; slot < k_seal_blk; slot += k_pack_nw) {
+            float x[4], z[4];
+            load_bf16x4(s_rows + slot * 128 + 4 * lane, x);
+            uint16_t a_bf16 = 0u;
+            prepare_residual(x, mu_hat, z, a_bf16);
+            auto* const dst_words = reinterpret_cast<uint32_t*>(blk + slot * B * 16);
+            seal_viterbi_warp<B>(z, cb_f32, dst_words, vit_smem, lane);
+            if (lane == 0) reinterpret_cast<uint16_t*>(blk + B * 256)[slot] = a_bf16;
+        }
     }
 }
 
