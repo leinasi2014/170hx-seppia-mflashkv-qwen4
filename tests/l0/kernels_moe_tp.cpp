@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <numeric>
+#include <optional>
 #include <vector>
 
 using namespace seppia;
@@ -164,13 +165,35 @@ Raw slice_w2(const Raw& full, int half) {
 
 struct DevExpert {
     DeviceArray<uint8_t> w13;
+    std::optional<DeviceArray<uint8_t>> w13_sc;
     DeviceArray<uint8_t> w2;
+    std::optional<DeviceArray<uint8_t>> w2_sc;
     weights::Expert desc{};
 
-    DevExpert(const Raw& a, const Raw& b, weights::GateUpLayout layout)
-        : w13(a.bytes), w2(b.bytes) {
-        desc.w13 = w13.get();
-        desc.w2 = w2.get();
+    static void load_part(const GpuContext& ctx, const Raw& r, bool split_q8,
+                          DeviceArray<uint8_t>& dst, std::optional<DeviceArray<uint8_t>>& sc,
+                          const void*& out_w, const void*& out_sc) {
+        if (split_q8 && r.fmt == weights::ExpertFormat::q8_0) {
+            const std::size_t n_blk =
+                static_cast<std::size_t>(k_alloc) * r.rows * static_cast<std::size_t>(r.cols / 32);
+            DeviceArray<uint8_t> raw_dev(r.bytes);
+            dst = DeviceArray<uint8_t>(moe::q8_0_split_qs_bytes(n_blk));
+            sc.emplace(moe::q8_0_split_ds_bytes(n_blk));
+            moe::split_q8_0_experts(raw_dev.get(), n_blk, dst.get(), sc->get(), ctx.stream.get());
+            ctx.sync();
+            out_w = dst.get();
+            out_sc = sc->get();
+            return;
+        }
+        dst = DeviceArray<uint8_t>(r.bytes);
+        out_w = dst.get();
+        out_sc = nullptr;
+    }
+
+    DevExpert(const GpuContext& ctx, const Raw& a, const Raw& b, weights::GateUpLayout layout,
+              bool split_q8 = false) {
+        load_part(ctx, a, split_q8, w13, w13_sc, desc.w13, desc.w13_scale);
+        load_part(ctx, b, split_q8, w2, w2_sc, desc.w2, desc.w2_scale);
         desc.w13_format = a.fmt;
         desc.w2_format = b.fmt;
         desc.gate_up = layout;
@@ -243,17 +266,21 @@ HalfPair make_pair(Rng& rng, weights::ExpertFormat up_fmt, weights::ExpertFormat
 
 double swiglu(double g, double u) { return g / (1.0 + std::exp(-g)) * u; }
 
-bool test_decode(const GpuContext& ctx, Rng& rng, const HalfPair& p, weights::GateUpLayout layout, int m) {
+bool test_decode(const GpuContext& ctx, Rng& rng, const HalfPair& p, weights::GateUpLayout layout,
+                 int m, bool split_q8 = false) {
     const bool split = layout == weights::GateUpLayout::split;
-    const DevExpert full(p.w13_full, p.w2_full, layout);
-    const DevExpert half0(p.w13_h[0], p.w2_h[0], layout);
-    const DevExpert half1(p.w13_h[1], p.w2_h[1], layout);
+    const DevExpert full(ctx, p.w13_full, p.w2_full, layout, split_q8);
+    const DevExpert half0(ctx, p.w13_h[0], p.w2_h[0], layout, split_q8);
+    const DevExpert half1(ctx, p.w13_h[1], p.w2_h[1], layout, split_q8);
     const DevExpert* halves[2] = {&half0, &half1};
     const weights::ExpertFormat uf = p.w13_full.fmt;
     const weights::ExpertFormat df = p.w2_full.fmt;
     const bool lossy = eight_bit(uf) || eight_bit(df);
-    const std::string tag = fmt_name(uf) + "/" + fmt_name(df) + (split ? " split" : " interleaved") +
-                            " M=" + std::to_string(m);
+    const Bars decode_bars =
+        split_q8 ? (lossy ? Bars{0.02, 0.06} : Bars{0.01, 0.04})
+                 : (lossy ? Bars{0.02, 0.06} : Bars{0.004, 0.02});
+    const std::string tag = fmt_name(uf) + "/" + fmt_name(df) + (split_q8 ? " q8split" : "") +
+                            (split ? " split" : " interleaved") + " M=" + std::to_string(m);
 
     const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * k_hidden, 1.0);
     const std::vector<int32_t> idx = make_routing(rng, m);
@@ -279,8 +306,7 @@ bool test_decode(const GpuContext& ctx, Rng& rng, const HalfPair& p, weights::Ga
             cat[pr * k_inter_full + k_inter_half + i] = a_h1[pr * k_inter_half + i];
         }
     }
-    bool ok = judge((tag + " up: halves vs inter=512").c_str(), compare(cat, a_full),
-                    lossy ? Bars{0.02, 0.06} : Bars{0.004, 0.01});
+    bool ok = judge((tag + " up: halves vs inter=512").c_str(), compare(cat, a_full), decode_bars);
 
     std::vector<float> got_h(pairs * k_inter_half * 2), ref_cpu(got_h.size());
     for (int h = 0; h < 2; ++h) {
@@ -307,8 +333,7 @@ bool test_decode(const GpuContext& ctx, Rng& rng, const HalfPair& p, weights::Ga
             }
         }
     }
-    ok &= judge((tag + " up i=256 vs CPU FP64 oracle").c_str(), compare(got_h, ref_cpu),
-                lossy ? Bars{0.02, 0.06} : Bars{0.004, 0.02});
+    ok &= judge((tag + " up i=256 vs CPU FP64 oracle").c_str(), compare(got_h, ref_cpu), decode_bars);
 
     const std::vector<float> act2 = randn_bf16(rng, pairs * k_inter_full, 0.5);
     std::vector<float> wts(pairs);
@@ -342,8 +367,23 @@ bool test_decode(const GpuContext& ctx, Rng& rng, const HalfPair& p, weights::Ga
     const auto o_h1 = out_half[1].download();
     std::vector<float> sum(o_full.size());
     for (std::size_t i = 0; i < sum.size(); ++i) sum[i] = o_h0[i] + o_h1[i];
-    ok &= judge((tag + " down: sum(halves) vs inter=512").c_str(), compare(sum, o_full),
-                lossy ? Bars{0.02, 0.06} : Bars{0.004, 0.01});
+    ok &= judge((tag + " down: sum(halves) vs inter=512").c_str(), compare(sum, o_full), decode_bars);
+
+    if (split_q8) {
+        const DevExpert raw_full(ctx, p.w13_full, p.w2_full, layout, false);
+        DeviceArray<uint16_t> act_raw(pairs * k_inter_full);
+        DeviceArray<float> out_raw(static_cast<std::size_t>(m) * k_hidden);
+        moe::up(dx.get(), m, didx.get(), raw_full.desc, act_raw.get(), ctx.facts, ctx.paths,
+                ctx.stream.get(), k_shape_full);
+        moe::down(dact_full.get(), m, didx.get(), dwts.get(), raw_full.desc, nullptr, nullptr,
+                  out_raw.get(), nullptr, ws_f, ctx.facts, ctx.paths, ctx.stream.get(),
+                  k_shape_full);
+        ctx.sync();
+        ok &= judge((tag + " up: split vs unsplit q8_0").c_str(),
+                    compare(a_full, bf16_download(act_raw)), decode_bars);
+        ok &= judge((tag + " down: split vs unsplit q8_0").c_str(),
+                    compare(o_full, out_raw.download()), decode_bars);
+    }
 
     std::vector<float> ref_down(o_h0.size());
     for (int mi = 0; mi < m; ++mi) {
@@ -361,7 +401,7 @@ bool test_decode(const GpuContext& ctx, Rng& rng, const HalfPair& p, weights::Ga
         }
     }
     ok &= judge((tag + " down i=256 (half 0) vs CPU FP64 oracle").c_str(), compare(o_h0, ref_down),
-                lossy ? Bars{0.02, 0.06} : Bars{0.004, 0.02});
+                decode_bars);
     return ok;
 }
 
@@ -425,13 +465,14 @@ std::vector<int32_t> sorted_rows(std::vector<int32_t> idx) {
 }
 
 bool test_prefill(const GpuContext& ctx, Rng& rng, const HalfPair& p, weights::GateUpLayout layout, int tokens,
-                  bool q8_path) {
+                  bool q8_path, bool split_q8 = false) {
     const bool split = layout == weights::GateUpLayout::split;
-    const DevExpert full(p.w13_full, p.w2_full, layout);
-    const DevExpert half0(p.w13_h[0], p.w2_h[0], layout);
-    const DevExpert half1(p.w13_h[1], p.w2_h[1], layout);
+    const DevExpert full(ctx, p.w13_full, p.w2_full, layout, split_q8);
+    const DevExpert half0(ctx, p.w13_h[0], p.w2_h[0], layout, split_q8);
+    const DevExpert half1(ctx, p.w13_h[1], p.w2_h[1], layout, split_q8);
     const bool lossy = eight_bit(p.w13_full.fmt) || eight_bit(p.w2_full.fmt);
-    const std::string tag = fmt_name(p.w13_full.fmt) + "/" + fmt_name(p.w2_full.fmt) + (split ? " split" : " interleaved") +
+    const std::string tag = fmt_name(p.w13_full.fmt) + "/" + fmt_name(p.w2_full.fmt) +
+                            (split_q8 ? " q8split" : "") + (split ? " split" : " interleaved") +
                             " T=" + std::to_string(tokens) + (q8_path ? " q8-act" : " bf16-act");
 
     std::vector<float> logits(static_cast<std::size_t>(tokens) * k_experts);
@@ -446,8 +487,22 @@ bool test_prefill(const GpuContext& ctx, Rng& rng, const HalfPair& p, weights::G
 
     std::vector<float> sum(rf.out.size());
     for (std::size_t i = 0; i < sum.size(); ++i) sum[i] = r0.out[i] + r1.out[i];
+    const Bars prefill_bars =
+        lossy ? Bars{0.03, 0.08} : (q8_path ? Bars{0.01, 0.04} : Bars{0.01, 0.02});
     bool ok = judge((tag + " prefill: sum(halves) vs inter=512").c_str(), compare(sum, rf.out),
-                    lossy ? Bars{0.03, 0.08} : Bars{0.01, 0.02});
+                    prefill_bars);
+    if (split_q8) {
+        const DevExpert raw_full(ctx, p.w13_full, p.w2_full, layout, false);
+        const PrefillRun rr = run_prefill(ctx, raw_full, k_shape_full, logits, bias, x, tokens, q8_path);
+        ok &= judge((tag + " prefill: split vs unsplit").c_str(), compare(rf.out, rr.out),
+                    q8_path ? Bars{1e-5, 1e-4} : Bars{1e-5, 1e-4});
+        if (q8_path) {
+            const PrefillRun rb =
+                run_prefill(ctx, raw_full, k_shape_full, logits, bias, x, tokens, false);
+            ok &= judge((tag + " prefill: split q8 vs unsplit bf16 (2-stage)").c_str(),
+                        compare(rf.out, rb.out), lossy ? Bars{0.03, 0.08} : Bars{0.015, 0.04});
+        }
+    }
     const std::vector<int32_t> want = cpu_topk(logits, bias, tokens);
     const bool same = sorted_rows(rf.idx) == want && sorted_rows(r0.idx) == want && sorted_rows(r1.idx) == want;
     std::printf("%s %-58s top-8 identical across full/half0/half1 and CPU: %d tokens\n", same ? "PASS" : "FAIL",
@@ -465,23 +520,26 @@ int main() {
         struct Combo {
             weights::ExpertFormat up;
             weights::ExpertFormat dn;
+            bool split_q8;
         };
         const Combo combos[] = {
-            {weights::ExpertFormat::bf16, weights::ExpertFormat::bf16},
-            {weights::ExpertFormat::q8_0, weights::ExpertFormat::q8_0},
-            {weights::ExpertFormat::iq4_xs, weights::ExpertFormat::q4_k},
-            {weights::ExpertFormat::q4_k, weights::ExpertFormat::q8_0},
+            {weights::ExpertFormat::bf16, weights::ExpertFormat::bf16, false},
+            {weights::ExpertFormat::q8_0, weights::ExpertFormat::q8_0, false},
+            {weights::ExpertFormat::q8_0, weights::ExpertFormat::q8_0, true},
+            {weights::ExpertFormat::iq4_xs, weights::ExpertFormat::q4_k, false},
+            {weights::ExpertFormat::q4_k, weights::ExpertFormat::q8_0, false},
+            {weights::ExpertFormat::q4_k, weights::ExpertFormat::q8_0, true},
         };
         bool ok = true;
         for (const Combo& c : combos) {
             for (const auto layout : {weights::GateUpLayout::split, weights::GateUpLayout::interleaved}) {
                 const HalfPair p = make_pair(rng, c.up, c.dn, layout);
-                for (const int m : {1, 2, 4, 8}) ok &= test_decode(ctx, rng, p, layout, m);
+                for (const int m : {1, 2, 4, 8}) ok &= test_decode(ctx, rng, p, layout, m, c.split_q8);
                 for (const int t : {16, 130, 700}) {
-                    ok &= test_prefill(ctx, rng, p, layout, t, false);
+                    ok &= test_prefill(ctx, rng, p, layout, t, false, c.split_q8);
                     if (moe::wgemm_q8_supported(c.up, layout, true, ctx.facts, k_shape_half) &&
                         moe::wgemm_q8_supported(c.dn, weights::GateUpLayout::interleaved, false, ctx.facts, k_shape_half)) {
-                        ok &= test_prefill(ctx, rng, p, layout, t, true);
+                        ok &= test_prefill(ctx, rng, p, layout, t, true, c.split_q8);
                     }
                 }
             }

@@ -209,6 +209,17 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
                      const int32_t* experts, int n, int rows, int cols,
                      weights::ExpertFormat format, uint16_t* out_bf16, Stream stream);
 
+constexpr std::size_t q8_0_split_qs_bytes(std::size_t num_blocks) noexcept {
+    return num_blocks * 32;
+}
+
+constexpr std::size_t q8_0_split_ds_bytes(std::size_t num_blocks) noexcept {
+    return num_blocks * sizeof(uint16_t);
+}
+
+void split_q8_0_experts(const void* src_raw, std::size_t num_blocks, void* dst_qs, void* dst_ds,
+                        Stream stream);
+
 void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* idx, float* wts,
           int32_t* counts, Stream stream, const Shape& shape = {}, bool use_softmax = false);
 

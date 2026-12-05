@@ -19,7 +19,7 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
                       const float* __restrict__ wfactor, int m, uint16_t* __restrict__ out) {
     using D = MoeDims<kH, kI, kExperts>;
     constexpr int k_k = kH;
-    constexpr std::size_t k_rb = expert_row_bytes(k_fmt, k_k);
+    const std::size_t rb = expert_row_bytes(k_fmt, k_k, ws);
     __shared__ float red[D::k_up_warps][32][4];
     __shared__ float tile_out[k_tile][k_max_m + 1];
 
@@ -43,8 +43,8 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
 
         uint32_t a0[16];
         uint32_t a1[16];
-        decode_row_chunk32<k_fmt>(w + row0 * k_rb, ws, wfactor, e, row0, k_k, chunk, a0);
-        decode_row_chunk32<k_fmt>(w + row1 * k_rb, ws, wfactor, e, row1, k_k, chunk, a1);
+        decode_row_chunk32<k_fmt>(w + row0 * rb, ws, wfactor, e, row0, k_k, chunk, a0);
+        decode_row_chunk32<k_fmt>(w + row1 * rb, ws, wfactor, e, row1, k_k, chunk, a1);
 
         uint32_t xv[16];
         load_x_chunk_or_zero(on ? x + static_cast<std::size_t>(g) * k_k : nullptr, chunk, xv);
@@ -185,6 +185,49 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
                     }
                 });
             });
+        } else if constexpr (kH == 2048 && (kI == 512 || kI == 256) && kExperts == 256 &&
+                             std::decay_t<decltype(fmt_tag)>::value ==
+                                 weights::ExpertFormat::q8_0) {
+            if (is_q8_0_split_aligned(expert.w13, expert.w13_scale, 4)) {
+                const auto* w_qs = static_cast<const uint8_t*>(expert.w13);
+                const auto* w_ds = static_cast<const uint16_t*>(expert.w13_scale);
+                dispatch_bool(split, [&](auto split_c) {
+                    dispatch_evict(evict_first, [&](auto evict_c) {
+                        constexpr bool k_sp = std::decay_t<decltype(split_c)>::value;
+                        constexpr l2::Evict k_e = std::decay_t<decltype(evict_c)>::value;
+                        if (m == 1) {
+                            constexpr int k_pairs = kI == 512 ? 2 : 1;
+                            CUDA_CHECK(pdl_launch(
+                                moe_up_q8_split_m1_kernel<kH, kI, 4, k_pairs, k_sp, k_softcap, k_e>,
+                                dim3(kI / (4 * k_pairs), k_topk), dim3(128), 0, stream, enable_pdl,
+                                x_bf16, idx, w_qs, w_ds, out_bf16));
+                        } else {
+                            auto* fn =
+                                moe_up_q8_split_multi_kernel<kH, kI, kExperts, 2, k_sp, k_softcap,
+                                                             k_e>;
+                            static const cudaError_t attr = cudaFuncSetAttribute(
+                                fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                cudaSharedmemCarveoutMaxShared);
+                            CUDA_CHECK(attr);
+                            CUDA_CHECK(pdl_launch(fn, dim3(kI / 16, m * k_topk), dim3(256), 0,
+                                                  stream, enable_pdl, x_bf16, idx, w_qs, w_ds, m,
+                                                  out_bf16));
+                        }
+                    });
+                });
+                return;
+            }
+            const auto* w = static_cast<const uint8_t*>(expert.w13);
+            dispatch_bool(split, [&](auto split_c) {
+                dispatch_bool(loop, [&](auto loop_c) {
+                    CUDA_CHECK(pdl_launch(
+                        moe_up_generic_kernel<kH, kI, kExperts, weights::ExpertFormat::q8_0,
+                                              std::decay_t<decltype(split_c)>::value,
+                                              std::decay_t<decltype(loop_c)>::value, k_softcap>,
+                        grid, dim3(D::k_up_warps * 32), 0, stream, enable_pdl, x_bf16, idx, w,
+                        expert.w13_scale, expert.w13_factor, m, out_bf16));
+                });
+            });
         } else if constexpr (kH % expert_block_qk(std::decay_t<decltype(fmt_tag)>::value) == 0) {
             const auto* w = static_cast<const uint8_t*>(expert.w13);
             dispatch_bool(split, [&](auto split_c) {
@@ -278,7 +321,7 @@ __global__ void dequant_chunk32_kernel(const uint8_t* __restrict__ codes,
     const int chunk = static_cast<int>(rem % chunks_per_row);
     const int e = experts[slot];
     const std::size_t global_row = static_cast<std::size_t>(e) * rows + row;
-    const std::size_t rb = expert_row_bytes(k_fmt, cols);
+    const std::size_t rb = expert_row_bytes(k_fmt, cols, scales);
 
     uint32_t packed[16];
     decode_row_chunk32<k_fmt>(codes + global_row * rb, scales, factor, e, global_row, cols, chunk,
@@ -377,6 +420,83 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
             SEPPIA_UNREACHABLE();
         }
     });
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// 32 Q8_0 blocks = 1088 B = 272 u32 words; warp SMEM unpack avoids unaligned global u32 loads.
+__global__ void __launch_bounds__(256) split_q8_0_experts_kernel(const uint8_t* __restrict__ src_raw,
+                                                                 int64_t num_blocks,
+                                                                 bool src_u32_aligned,
+                                                                 uint8_t* __restrict__ dst_qs,
+                                                                 uint16_t* __restrict__ dst_ds) {
+    __shared__ uint32_t smem[8][272];
+    const int warp_id = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int64_t base_blk = (static_cast<int64_t>(blockIdx.x) * 8 + warp_id) * 32;
+    if (base_blk >= num_blocks) return;
+
+    if (src_u32_aligned && base_blk + 32 <= num_blocks) {
+        uint32_t* s = smem[warp_id];
+        const auto* src_u32 = reinterpret_cast<const uint32_t*>(src_raw + base_blk * 34);
+#pragma unroll
+        for (int i = lane; i < 272; i += 32) {
+            s[i] = src_u32[i];
+        }
+        __syncwarp();
+        const auto* s16 = reinterpret_cast<const uint16_t*>(s);
+        dst_ds[base_blk + lane] = s16[lane * 17];
+        auto* qs_u32 = reinterpret_cast<uint32_t*>(dst_qs) + base_blk * 8;
+#pragma unroll
+        for (int w = lane; w < 256; w += 32) {
+            const int blk = w >> 3;
+            const int word = w & 7;
+            const int off16 = blk * 17 + 1 + word * 2;
+            const uint32_t lo = s16[off16];
+            const uint32_t hi = s16[off16 + 1];
+            qs_u32[w] = lo | (hi << 16);
+        }
+        return;
+    }
+
+    const int64_t rem64 = num_blocks - base_blk;
+    const int rem = rem64 < 32 ? static_cast<int>(rem64) : 32;
+    if (lane < rem) {
+        const auto* blk16 = reinterpret_cast<const uint16_t*>(src_raw + (base_blk + lane) * 34);
+        dst_ds[base_blk + lane] = blk16[0];
+        auto* q16 = reinterpret_cast<uint16_t*>(dst_qs + (base_blk + lane) * 32);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            q16[j] = blk16[1 + j];
+        }
+    }
+}
+
+void split_q8_0_experts(const void* src_raw, std::size_t num_blocks, void* dst_qs, void* dst_ds,
+                        Stream stream) {
+    if (num_blocks == 0) return;
+    SEPPIA_CHECK(src_raw != nullptr && dst_qs != nullptr && dst_ds != nullptr,
+                 "moe::split_q8_0_experts: null pointer");
+    const auto src_a = reinterpret_cast<std::uintptr_t>(src_raw);
+    const auto qs_a = reinterpret_cast<std::uintptr_t>(dst_qs);
+    const auto ds_a = reinterpret_cast<std::uintptr_t>(dst_ds);
+    SEPPIA_CHECK((src_a & 1u) == 0 && (qs_a & 3u) == 0 && (ds_a & 1u) == 0,
+                 "moe::split_q8_0_experts: misaligned buffer");
+    const std::size_t src_bytes = num_blocks * 34;
+    const std::size_t qs_bytes = q8_0_split_qs_bytes(num_blocks);
+    const std::size_t ds_bytes = q8_0_split_ds_bytes(num_blocks);
+    auto overlaps = [](std::uintptr_t a, std::size_t al, std::uintptr_t b, std::size_t bl) {
+        return a < b + bl && b < a + al;
+    };
+    SEPPIA_CHECK(!overlaps(src_a, src_bytes, qs_a, qs_bytes) &&
+                     !overlaps(src_a, src_bytes, ds_a, ds_bytes) &&
+                     !overlaps(qs_a, qs_bytes, ds_a, ds_bytes),
+                 "moe::split_q8_0_experts: overlapping buffers");
+    const int64_t n = static_cast<int64_t>(num_blocks);
+    const int64_t warps = (n + 31) / 32;
+    const unsigned grid = static_cast<unsigned>((warps + 7) / 8);
+    split_q8_0_experts_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const uint8_t*>(src_raw), n, (src_a & 3u) == 0,
+        static_cast<uint8_t*>(dst_qs), static_cast<uint16_t*>(dst_ds));
     CUDA_CHECK(cudaGetLastError());
 }
 
