@@ -188,7 +188,8 @@ class Engine {
         const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
         std::span<const int32_t> stop_ids,
         const std::function<bool(std::span<const int32_t>)>& on_tokens,
-        CancelToken cancel = {}) = 0;
+        CancelToken cancel = {},
+        std::atomic<int>* reused_tokens_out = nullptr) = 0;
 };
 
 std::unique_ptr<Engine> open_engine(const Options& options);

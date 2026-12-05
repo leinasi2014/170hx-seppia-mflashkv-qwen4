@@ -1,6 +1,7 @@
 #include "engine/host/fake.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <stdexcept>
 #include <thread>
@@ -78,7 +79,8 @@ GenerateStats FakeEngine::generate(
     const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids,
     const std::function<bool(std::span<const int32_t>)>& on_tokens,
-    CancelToken cancel) {
+    CancelToken cancel,
+    std::atomic<int>* reused_tokens_out) {
     if (!config_.has_vision && !prompt.images.empty()) {
         throw std::invalid_argument("vision is disabled on this engine");
     }
@@ -108,6 +110,9 @@ GenerateStats FakeEngine::generate(
             reused = static_cast<int>(last_seq_.size());
             reuse = ReuseMode::extend;
         }
+    }
+    if (reused_tokens_out != nullptr) {
+        reused_tokens_out->store(reused, std::memory_order_release);
     }
 
     if (config_.on_start) config_.on_start();

@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <span>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -162,6 +164,72 @@ void test_close_fails_waiting_jobs() {
     SEPPIA_TEST_CHECK(err->find("shutting down") != std::string::npos);
 }
 
+struct LegacyReusedEngine final : Engine {
+    std::string_view model_id() const noexcept override { return "legacy-reused"; }
+    int max_ctx_tokens() const noexcept override { return 1024; }
+    bool has_vision() const noexcept override { return false; }
+    LiveStats live_stats() const override { return LiveStats{}; }
+
+    GenerateStats generate(
+        const Prompt& prompt, int, const Sampling&, std::span<const int32_t>,
+        const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken,
+        std::atomic<int>*) override {
+        const int32_t tok = 42;
+        if (on_tokens) (void)on_tokens(std::span<const int32_t>(&tok, 1));
+        GenerateStats st{};
+        st.prompt_tokens = static_cast<int>(prompt.ids.size());
+        st.reused_tokens = 17;
+        st.generated_tokens = 1;
+        st.reuse = ReuseMode::checkpoint;
+        st.finish = FinishReason::stop;
+        return st;
+    }
+};
+
+void test_reused_tokens_atomic_publication() {
+    FakeConfig cfg;
+    cfg.token_delay_s = 0.015;
+    cfg.chunk_tokens = 1;
+    int call_num = 0;
+    cfg.responder = [&](const Prompt&) {
+        if (call_num++ == 0) return std::vector<int32_t>{10, 20};
+        return std::vector<int32_t>(200, 77);
+    };
+
+    FakeEngine engine(std::move(cfg));
+    Scheduler sched(engine, {}, 2);
+
+    auto j1 = std::make_shared<Job>(std::vector<int32_t>{1, 2, 3, 4}, 8, Sampling{});
+    SEPPIA_TEST_CHECK(sched.submit(j1));
+    const auto out1 = drain_job(*j1);
+    SEPPIA_TEST_EQ(out1.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(j1->reused_tokens(), 0);
+
+    auto j2 = std::make_shared<Job>(std::vector<int32_t>{1, 2, 3, 4, 10, 20, 30, 40}, 200, Sampling{});
+    SEPPIA_TEST_CHECK(sched.submit(j2));
+    bool saw_mid_run_reused = false;
+    for (;;) {
+        JobBatch b = j2->take(std::chrono::milliseconds(100));
+        if (!b.tokens.empty() && !b.end) {
+            SEPPIA_TEST_CHECK(!j2->stats().has_value());
+            SEPPIA_TEST_EQ(j2->reused_tokens(), 6);
+            saw_mid_run_reused = true;
+            sched.withdraw(j2);
+        }
+        if (b.end) break;
+    }
+    SEPPIA_TEST_CHECK(saw_mid_run_reused);
+    SEPPIA_TEST_EQ(j2->reused_tokens(), 6);
+
+    LegacyReusedEngine legacy;
+    Scheduler legacy_sched(legacy, {}, 1);
+    auto j3 = std::make_shared<Job>(std::vector<int32_t>(32, 1), 8, Sampling{});
+    SEPPIA_TEST_CHECK(legacy_sched.submit(j3));
+    const auto out3 = drain_job(*j3);
+    SEPPIA_TEST_EQ(out3.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(j3->reused_tokens(), 17);
+}
+
 }  // namespace
 
 int main() {
@@ -170,5 +238,6 @@ int main() {
         test_fifo_and_bounded_queue();
         test_mid_run_cancel_token();
         test_close_fails_waiting_jobs();
+        test_reused_tokens_atomic_publication();
     });
 }

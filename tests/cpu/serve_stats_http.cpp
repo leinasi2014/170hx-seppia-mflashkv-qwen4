@@ -1,6 +1,7 @@
 #include "core/host/log.h"
 #include "engine/host/fake.h"
 #include "serve/http.h"
+#include "serve/openai.h"
 #include "text/chat.h"
 #include "test_support.h"
 
@@ -884,6 +885,312 @@ void test_qwen4_openai_sampling_and_timeout() {
     }
 }
 
+struct SseResult {
+    std::string content;
+    std::string finish;
+    bool saw_done = false;
+    bool saw_usage = false;
+    Json usage;
+};
+
+SseResult parse_sse_response(const std::string& body) {
+    SseResult out;
+    std::size_t pos = 0;
+    while (pos < body.size()) {
+        const std::size_t nl = body.find('\n', pos);
+        const std::string line =
+            body.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = nl == std::string::npos ? body.size() : nl + 1;
+        if (!line.starts_with("data: ")) continue;
+        const std::string payload = line.substr(6);
+        if (payload == "[DONE]") {
+            out.saw_done = true;
+            break;
+        }
+        const Json chunk = Json::parse(payload);
+        if (chunk.contains("usage") && !chunk["usage"].is_null()) {
+            out.saw_usage = true;
+            out.usage = chunk["usage"];
+        }
+        if (chunk.at("choices").empty()) continue;
+        const Json& c0 = chunk.at("choices")[0];
+        if (!c0.at("finish_reason").is_null()) out.finish = c0.at("finish_reason").get<std::string>();
+        const Json& d = c0.at("delta");
+        if (d.contains("content") && d["content"].is_string()) {
+            out.content += d["content"].get<std::string>();
+        }
+    }
+    return out;
+}
+
+void test_usage_cache_hit_json() {
+    auto check_usage = [](const serve::Json& u, int prompt, int completion, int hit, int miss) {
+        SEPPIA_TEST_EQ(u.at("prompt_tokens").get<int>(), prompt);
+        SEPPIA_TEST_EQ(u.at("completion_tokens").get<int>(), completion);
+        SEPPIA_TEST_EQ(u.at("total_tokens").get<int>(), prompt + completion);
+        SEPPIA_TEST_CHECK(u.at("prompt_tokens_details").is_object());
+        SEPPIA_TEST_EQ(u.at("prompt_tokens_details").at("cached_tokens").get<int>(), hit);
+        SEPPIA_TEST_EQ(u.at("prompt_cache_hit_tokens").get<int>(), hit);
+        SEPPIA_TEST_EQ(u.at("prompt_cache_miss_tokens").get<int>(), miss);
+    };
+
+    check_usage(serve::usage_json(50, 12), 50, 12, 0, 50);
+    check_usage(serve::usage_json(50, 12, 0), 50, 12, 0, 50);
+    check_usage(serve::usage_json(100, 25, 64), 100, 25, 64, 36);
+    check_usage(serve::usage_json(80, 10, 80), 80, 10, 80, 0);
+    check_usage(serve::usage_json(40, 5, -7), 40, 5, 0, 40);
+    check_usage(serve::usage_json(40, 5, 999), 40, 5, 40, 0);
+    check_usage(serve::usage_json(-5, 3, 10), -5, 3, 0, 0);
+    check_usage(serve::usage_json(0, 0, 0), 0, 0, 0, 0);
+
+    text::Completion comp;
+    comp.content = "ok";
+    comp.finish_reason = "stop";
+    const serve::Json full_default =
+        serve::completion_json("id-1", 123, "model-x", comp, 100, 20);
+    check_usage(full_default.at("usage"), 100, 20, 0, 100);
+
+    const serve::Json full_partial =
+        serve::completion_json("id-2", 123, "model-x", comp, 100, 20, 75);
+    check_usage(full_partial.at("usage"), 100, 20, 75, 25);
+
+    const serve::Json full_exact =
+        serve::completion_json("id-3", 123, "model-x", comp, 100, 20, 100);
+    check_usage(full_exact.at("usage"), 100, 20, 100, 0);
+
+    const serve::Json chunk_partial =
+        serve::usage_chunk_json("id-4", 123, "model-x", 120, 15, 90);
+    SEPPIA_TEST_CHECK(chunk_partial.at("choices").is_array() && chunk_partial.at("choices").empty());
+    check_usage(chunk_partial.at("usage"), 120, 15, 90, 30);
+
+    const serve::Json chunk_clamped =
+        serve::usage_chunk_json("id-5", 123, "model-x", 120, 15, 500);
+    check_usage(chunk_clamped.at("usage"), 120, 15, 120, 0);
+}
+
+void test_http_prompt_cache_hit_usage() {
+    const text::ChatFormat fmt = make_test_chat_format();
+
+    {
+        int turn = 0;
+        FakeConfig cfg;
+        cfg.model_id = "inkling-cache-sync";
+        cfg.max_ctx_tokens = 32768;
+        cfg.has_vision = false;
+        cfg.responder = [&](const Prompt&) {
+            const int cur = turn++;
+            std::string reply;
+            reply.append(text::k_message_model).append(text::k_content_text);
+            reply.append(cur == 0 ? "First reply." : "Second reply.").append(text::k_end_message);
+            return fmt.tokenizer().encode(reply, true);
+        };
+
+        FakeEngine engine(std::move(cfg));
+        serve::ServerOptions opts;
+        opts.model_id = "inkling-cache-sync";
+        serve::Server server(engine, fmt, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_read_timeout(5, 0);
+
+        const Json req1 = {
+            {"model", "inkling-cache-sync"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "Hello cache"}}})},
+            {"stream", false},
+        };
+        const auto res1 = cli.Post("/v1/chat/completions", req1.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res1 != nullptr);
+        SEPPIA_TEST_EQ(res1->status, 200);
+        const Json j1 = Json::parse(res1->body);
+        const Json& u1 = j1.at("usage");
+        const int p1 = u1.at("prompt_tokens").get<int>();
+        const int c1 = u1.at("completion_tokens").get<int>();
+        SEPPIA_TEST_CHECK(p1 > 0);
+        SEPPIA_TEST_CHECK(c1 > 0);
+        SEPPIA_TEST_EQ(u1.at("total_tokens").get<int>(), p1 + c1);
+        SEPPIA_TEST_EQ(u1.at("prompt_tokens_details").at("cached_tokens").get<int>(), 0);
+        SEPPIA_TEST_EQ(u1.at("prompt_cache_hit_tokens").get<int>(), 0);
+        SEPPIA_TEST_EQ(u1.at("prompt_cache_miss_tokens").get<int>(), p1);
+
+        const Json req2 = {
+            {"model", "inkling-cache-sync"},
+            {"messages",
+             Json::array({
+                 {{"role", "user"}, {"content", "Hello cache"}},
+                 {{"role", "assistant"}, {"content", "First reply."}},
+                 {{"role", "user"}, {"content", "Follow up"}},
+             })},
+            {"stream", false},
+        };
+        const auto res2 = cli.Post("/v1/chat/completions", req2.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res2 != nullptr);
+        SEPPIA_TEST_EQ(res2->status, 200);
+        const Json j2 = Json::parse(res2->body);
+        const Json& u2 = j2.at("usage");
+        const int p2 = u2.at("prompt_tokens").get<int>();
+        const int c2 = u2.at("completion_tokens").get<int>();
+        const int cached2 = u2.at("prompt_tokens_details").at("cached_tokens").get<int>();
+        const int hit2 = u2.at("prompt_cache_hit_tokens").get<int>();
+        const int miss2 = u2.at("prompt_cache_miss_tokens").get<int>();
+        SEPPIA_TEST_CHECK(p2 > p1 + c1);
+        SEPPIA_TEST_CHECK(c2 > 0);
+        SEPPIA_TEST_EQ(u2.at("total_tokens").get<int>(), p2 + c2);
+        SEPPIA_TEST_CHECK(cached2 > 0);
+        SEPPIA_TEST_EQ(cached2, p1 + c1);
+        SEPPIA_TEST_EQ(hit2, cached2);
+        SEPPIA_TEST_EQ(hit2 + miss2, p2);
+        SEPPIA_TEST_CHECK(miss2 > 0);
+
+        server.stop();
+    }
+
+    {
+        int turn = 0;
+        FakeConfig cfg;
+        cfg.model_id = "inkling-cache-sse";
+        cfg.max_ctx_tokens = 32768;
+        cfg.has_vision = false;
+        cfg.responder = [&](const Prompt&) {
+            const int cur = turn++;
+            std::string reply;
+            reply.append(text::k_message_model).append(text::k_content_text);
+            reply.append(cur == 0 ? "First stream." : "Second stream.").append(text::k_end_message);
+            return fmt.tokenizer().encode(reply, true);
+        };
+
+        FakeEngine engine(std::move(cfg));
+        serve::ServerOptions opts;
+        opts.model_id = "inkling-cache-sse";
+        serve::Server server(engine, fmt, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_read_timeout(5, 0);
+
+        const Json req1 = {
+            {"model", "inkling-cache-sse"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "Stream turn one"}}})},
+            {"stream", true},
+            {"stream_options", {{"include_usage", true}}},
+        };
+        const auto res1 = cli.Post("/v1/chat/completions", req1.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res1 != nullptr);
+        SEPPIA_TEST_EQ(res1->status, 200);
+        const SseResult s1 = parse_sse_response(res1->body);
+        SEPPIA_TEST_CHECK(s1.saw_done && s1.saw_usage);
+        SEPPIA_TEST_EQ(s1.content, std::string("First stream."));
+        const int p1 = s1.usage.at("prompt_tokens").get<int>();
+        const int c1 = s1.usage.at("completion_tokens").get<int>();
+        SEPPIA_TEST_CHECK(p1 > 0);
+        SEPPIA_TEST_CHECK(c1 > 0);
+        SEPPIA_TEST_EQ(s1.usage.at("total_tokens").get<int>(), p1 + c1);
+        SEPPIA_TEST_EQ(s1.usage.at("prompt_tokens_details").at("cached_tokens").get<int>(), 0);
+        SEPPIA_TEST_EQ(s1.usage.at("prompt_cache_hit_tokens").get<int>(), 0);
+        SEPPIA_TEST_EQ(s1.usage.at("prompt_cache_miss_tokens").get<int>(), p1);
+
+        const Json req2 = {
+            {"model", "inkling-cache-sse"},
+            {"messages",
+             Json::array({
+                 {{"role", "user"}, {"content", "Stream turn one"}},
+                 {{"role", "assistant"}, {"content", "First stream."}},
+                 {{"role", "user"}, {"content", "Stream turn two"}},
+             })},
+            {"stream", true},
+            {"stream_options", {{"include_usage", true}}},
+        };
+        const auto res2 = cli.Post("/v1/chat/completions", req2.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res2 != nullptr);
+        SEPPIA_TEST_EQ(res2->status, 200);
+        const SseResult s2 = parse_sse_response(res2->body);
+        SEPPIA_TEST_CHECK(s2.saw_done && s2.saw_usage);
+        SEPPIA_TEST_EQ(s2.content, std::string("Second stream."));
+        const int p2 = s2.usage.at("prompt_tokens").get<int>();
+        const int c2 = s2.usage.at("completion_tokens").get<int>();
+        const int cached2 = s2.usage.at("prompt_tokens_details").at("cached_tokens").get<int>();
+        const int hit2 = s2.usage.at("prompt_cache_hit_tokens").get<int>();
+        const int miss2 = s2.usage.at("prompt_cache_miss_tokens").get<int>();
+        SEPPIA_TEST_CHECK(p2 > p1 + c1);
+        SEPPIA_TEST_CHECK(c2 > 0);
+        SEPPIA_TEST_EQ(s2.usage.at("total_tokens").get<int>(), p2 + c2);
+        SEPPIA_TEST_CHECK(cached2 > 0);
+        SEPPIA_TEST_EQ(cached2, p1 + c1);
+        SEPPIA_TEST_EQ(hit2, cached2);
+        SEPPIA_TEST_EQ(hit2 + miss2, p2);
+        SEPPIA_TEST_CHECK(miss2 > 0);
+
+        server.stop();
+    }
+
+    {
+        int turn = 0;
+        FakeConfig cfg;
+        cfg.model_id = "inkling-cache-stop";
+        cfg.max_ctx_tokens = 32768;
+        cfg.has_vision = false;
+        cfg.token_delay_s = 0.01;
+        cfg.chunk_tokens = 1;
+        cfg.responder = [&](const Prompt&) {
+            const int cur = turn++;
+            std::string reply;
+            reply.append(text::k_message_model).append(text::k_content_text);
+            reply.append(cur == 0 ? "Beta" : "OK STOP trailing extra words").append(text::k_end_message);
+            return fmt.tokenizer().encode(reply, true);
+        };
+
+        FakeEngine engine(std::move(cfg));
+        serve::ServerOptions opts;
+        opts.model_id = "inkling-cache-stop";
+        serve::Server server(engine, fmt, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_read_timeout(5, 0);
+
+        const Json req1 = {
+            {"model", "inkling-cache-stop"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "Alpha"}}})},
+            {"stream", false},
+        };
+        const auto res1 = cli.Post("/v1/chat/completions", req1.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res1 != nullptr);
+        SEPPIA_TEST_EQ(res1->status, 200);
+        const Json u1 = Json::parse(res1->body).at("usage");
+        const int p1 = u1.at("prompt_tokens").get<int>();
+        const int c1 = u1.at("completion_tokens").get<int>();
+
+        const Json req2 = {
+            {"model", "inkling-cache-stop"},
+            {"messages",
+             Json::array({
+                 {{"role", "user"}, {"content", "Alpha"}},
+                 {{"role", "assistant"}, {"content", "Beta"}},
+                 {{"role", "user"}, {"content", "Gamma"}},
+             })},
+            {"stop", Json::array({"STOP"})},
+            {"stream", true},
+            {"stream_options", {{"include_usage", true}}},
+        };
+        const auto res2 = cli.Post("/v1/chat/completions", req2.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res2 != nullptr);
+        SEPPIA_TEST_EQ(res2->status, 200);
+        const SseResult s2 = parse_sse_response(res2->body);
+        SEPPIA_TEST_CHECK(s2.saw_done && s2.saw_usage);
+        SEPPIA_TEST_EQ(s2.finish, std::string("stop"));
+        SEPPIA_TEST_EQ(s2.content, std::string("OK "));
+        const int p2 = s2.usage.at("prompt_tokens").get<int>();
+        const int cached2 = s2.usage.at("prompt_tokens_details").at("cached_tokens").get<int>();
+        const int hit2 = s2.usage.at("prompt_cache_hit_tokens").get<int>();
+        const int miss2 = s2.usage.at("prompt_cache_miss_tokens").get<int>();
+        SEPPIA_TEST_EQ(cached2, p1 + c1);
+        SEPPIA_TEST_EQ(hit2, cached2);
+        SEPPIA_TEST_EQ(hit2 + miss2, p2);
+
+        server.stop();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -893,5 +1200,7 @@ int main() {
         test_max_images_truncation();
         test_adversarial_http_and_sse_boundaries();
         test_qwen4_openai_sampling_and_timeout();
+        test_usage_cache_hit_json();
+        test_http_prompt_cache_hit_usage();
     });
 }

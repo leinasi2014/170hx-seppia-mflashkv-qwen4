@@ -70,6 +70,7 @@ void Job::push(const std::vector<int32_t>& tokens) {
 }
 
 void Job::record_stats(const GenerateStats& stats) {
+    reused_tokens_.store(stats.reused_tokens, std::memory_order_release);
     std::lock_guard lock(mu_);
     stats_ = stats;
 }
@@ -199,7 +200,8 @@ void Scheduler::run_job(Job& job) {
     try {
         const Prompt prompt{job.prompt_ids, job.images};
         const GenerateStats st = engine_.generate(
-            prompt, job.max_new_tokens, job.sampling, stop_list_, on_tokens, job.cancel_token());
+            prompt, job.max_new_tokens, job.sampling, stop_list_, on_tokens, job.cancel_token(),
+            &job.reused_tokens_);
         job.record_stats(st);
         char fields[256];
         std::snprintf(fields, sizeof(fields),

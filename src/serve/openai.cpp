@@ -241,14 +241,6 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
     ids = std::move(expanded);
 }
 
-Json usage_json(int prompt_tokens, int completion_tokens) {
-    return Json{
-        {"prompt_tokens", prompt_tokens},
-        {"completion_tokens", completion_tokens},
-        {"total_tokens", prompt_tokens + completion_tokens},
-    };
-}
-
 Json tier_usage_json(const std::optional<tier::Usage>& u) {
     if (!u.has_value()) return nullptr;
     return Json{
@@ -573,19 +565,33 @@ Json chunk_json(std::string_view id, int64_t created, std::string_view model_id,
     return c;
 }
 
+Json usage_json(int prompt_tokens, int completion_tokens, int cached_tokens) {
+    const int hit = std::clamp(cached_tokens, 0, std::max(0, prompt_tokens));
+    const int miss = std::max(0, prompt_tokens - hit);
+    return Json{
+        {"prompt_tokens", prompt_tokens},
+        {"completion_tokens", completion_tokens},
+        {"total_tokens", prompt_tokens + completion_tokens},
+        {"prompt_tokens_details", Json{{"cached_tokens", hit}}},
+        {"prompt_cache_hit_tokens", hit},
+        {"prompt_cache_miss_tokens", miss},
+    };
+}
+
 Json usage_chunk_json(std::string_view id, int64_t created, std::string_view model_id,
-                      int prompt_tokens, int completion_tokens) {
+                      int prompt_tokens, int completion_tokens, int cached_tokens) {
     return Json{{"id", id},
                 {"object", "chat.completion.chunk"},
                 {"created", created},
                 {"model", model_id},
                 {"system_fingerprint", nullptr},
                 {"choices", Json::array()},
-                {"usage", usage_json(prompt_tokens, completion_tokens)}};
+                {"usage", usage_json(prompt_tokens, completion_tokens, cached_tokens)}};
 }
 
 Json completion_json(std::string_view id, int64_t created, std::string_view model_id,
-                     const text::Completion& result, int prompt_tokens, int completion_tokens) {
+                     const text::Completion& result, int prompt_tokens, int completion_tokens,
+                     int cached_tokens) {
     Json message{{"role", "assistant"},
                  {"content", !result.content.empty() || result.tool_calls.empty() ? Json(result.content) : Json()},
                  {"reasoning_content", result.reasoning_content.empty() ? Json() : Json(result.reasoning_content)},
@@ -610,7 +616,7 @@ Json completion_json(std::string_view id, int64_t created, std::string_view mode
                                    {"logprobs", nullptr},
                                    {"finish_reason",
                                     result.finish_reason.has_value() ? Json(*result.finish_reason) : Json()}}})},
-                {"usage", usage_json(prompt_tokens, completion_tokens)}};
+                {"usage", usage_json(prompt_tokens, completion_tokens, cached_tokens)}};
 }
 
 template <class T>

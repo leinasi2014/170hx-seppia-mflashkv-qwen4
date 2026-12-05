@@ -45,6 +45,7 @@ class Job {
     void cancel() noexcept { cancel_.store(true, std::memory_order_release); }
     bool is_cancelled() const noexcept { return cancel_.load(std::memory_order_acquire); }
     CancelToken cancel_token() const noexcept { return CancelToken{&cancel_}; }
+    int reused_tokens() const noexcept { return reused_tokens_.load(std::memory_order_acquire); }
 
     std::optional<Clock::time_point> started_at() const;
     std::optional<GenerateStats> stats() const;
@@ -60,6 +61,7 @@ class Job {
     void finish();
 
     std::atomic<bool> cancel_{false};
+    std::atomic<int> reused_tokens_{0};
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::deque<int32_t> tokens_;

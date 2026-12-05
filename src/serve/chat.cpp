@@ -330,7 +330,8 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
         const text::Completion result = x->parser.result();
         send_json(res, 200,
                   completion_json(x->job->id, x->created, model_id_, result,
-                                  static_cast<int>(x->job->prompt_ids.size()), x->parser.num_tokens()));
+                                  static_cast<int>(x->job->prompt_ids.size()), x->parser.num_tokens(),
+                                  x->job->reused_tokens()));
         return;
     }
 
@@ -386,7 +387,8 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                         if (ex.include_usage) {
                             transport.write(sse_frame(dump(usage_chunk_json(
                                 ex.job->id, ex.created, model_id_,
-                                static_cast<int>(ex.job->prompt_ids.size()), ex.parser.num_tokens()))));
+                                static_cast<int>(ex.job->prompt_ids.size()), ex.parser.num_tokens(),
+                                ex.job->reused_tokens()))));
                         }
                     }
                     transport.write(sse_frame("[DONE]"));

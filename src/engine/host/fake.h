@@ -2,6 +2,7 @@
 
 #include "seppia/engine.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -49,7 +50,8 @@ class FakeEngine final : public Engine {
         const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
         std::span<const int32_t> stop_ids,
         const std::function<bool(std::span<const int32_t>)>& on_tokens,
-        CancelToken cancel = {}) override;
+        CancelToken cancel = {},
+        std::atomic<int>* reused_tokens_out = nullptr) override;
 
     std::vector<Call> calls() const;
 
