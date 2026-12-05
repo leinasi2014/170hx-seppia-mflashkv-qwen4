@@ -181,6 +181,9 @@ struct StageState {
     std::vector<int> gdn_layers;
 
     cuda::OwnedStream stream;
+    cuda::OwnedStream aux_stream;
+    mutable cuda::Event aux_fork_event;
+    mutable cuda::Event aux_join_event;
     std::unique_ptr<model::GraphCache<GraphKey, std::monostate, 96>> graphs;
 
     cuda::Arena kv_arena;

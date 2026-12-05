@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
@@ -1565,17 +1566,23 @@ gemv_mma_q5q6_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
     }
 }
 
-// Stride 132 (4 mod 32, 16B aligned) enables aligned STS.128 writes and conflict-free MMA reads.
+// w stride 132 (4 mod 32) and d stride 24 (12 banks mod 32) keep 16B cp.async alignment and 0 SMEM bank conflicts.
 struct alignas(16) MmaQ8TileStage {
     uint32_t w[16][132];
-    float d[16][17];
+    uint16_t d[16][24];
 };
+
+static_assert(sizeof(MmaQ8TileStage) == 9216);
+static_assert(alignof(MmaQ8TileStage) == 16);
+static_assert((offsetof(MmaQ8TileStage, d) & 15u) == 0u);
 
 template <int M>
 union MmaQ8TileSmem {
-    MmaQ8TileStage q;
+    MmaQ8TileStage q[2];
     float red[4][M][17];
 };
+
+static_assert(sizeof(MmaQ8TileSmem<8>) == 18432);
 
 template <int M>
 union SwigluQ8TileSmem {
@@ -1584,35 +1591,83 @@ union SwigluQ8TileSmem {
     float red2[2][4][M][17];
 };
 
-template <l2::Evict Evict>
-__device__ __forceinline__ void mma_q8_issue_stage(const uint4* __restrict__ qs_u4,
-                                                   const uint32_t* __restrict__ ds_u32,
-                                                   const int (&phys_rows)[4], int c, int nchunks512,
-                                                   int lane, uint64_t wpol, uint4 (&qw)[4],
-                                                   uint32_t (&dp)[4]) {
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const std::size_t gb =
-            static_cast<std::size_t>(phys_rows[k]) * static_cast<std::size_t>(nchunks512) +
-            static_cast<std::size_t>(c);
-        qw[k] = l2::ld_stream_256b<Evict>(qs_u4 + gb * 32u + static_cast<std::size_t>(lane), wpol);
-        dp[k] = (lane < 8)
-                    ? detail::ld_u32_stream<Evict>(
-                          ds_u32 + gb * 8u + static_cast<std::size_t>(lane), wpol)
-                    : 0u;
-    }
-}
+template <int M>
+union MmaQ8K512InlineSmem {
+    struct {
+        MmaQ8TileStage q;
+        // Stride 132 (4 mod 32, 16B aligned) avoids 8-way SMEM bank conflicts across rg=0..M-1.
+        alignas(16) int32_t x_qs[M][132];
+        float x_d[M][17];
+    } s;
+    float red[4][M][17];
+};
 
-__device__ __forceinline__ void mma_q8_commit_stage(MmaQ8TileStage& st, const uint4 (&qw)[4],
-                                                    const uint32_t (&dp)[4], int warp, int lane) {
+static_assert(sizeof(MmaQ8K512InlineSmem<8>) == 13984);
+
+template <l2::Evict Evict>
+__device__ __forceinline__ void mma_q8_cp_stage(MmaQ8TileStage& st, const uint4* __restrict__ qs_u4,
+                                                const uint4* __restrict__ ds_u4,
+                                                const int (&phys_rows)[4], int c, int nchunks512,
+                                                int warp, int lane, uint64_t wpol) {
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         const int r_local = warp * 4 + k;
-        *reinterpret_cast<uint4*>(st.w[r_local] + lane * 4) = qw[k];
-        if (lane < 8) {
-            st.d[r_local][lane * 2] = quant_f16_to_f32(static_cast<uint16_t>(dp[k] & 0xFFFFu));
-            st.d[r_local][lane * 2 + 1] = quant_f16_to_f32(static_cast<uint16_t>(dp[k] >> 16));
+        const std::size_t gb =
+            static_cast<std::size_t>(phys_rows[k]) * static_cast<std::size_t>(nchunks512) +
+            static_cast<std::size_t>(c);
+        l2::cp_async16<Evict>(st.w[r_local] + lane * 4,
+                              qs_u4 + gb * 32u + static_cast<std::size_t>(lane), wpol);
+        if (lane < 2) {
+            l2::cp_async16<Evict>(&st.d[r_local][lane * 8],
+                                  ds_u4 + gb * 2u + static_cast<std::size_t>(lane), wpol);
         }
+    }
+}
+
+template <int M, bool SmemX>
+__device__ __forceinline__ void mma_q8_accum_stage_core(
+    const MmaQ8TileStage& st, int blk_base, int nblocks, const int32_t* __restrict__ q8_qs,
+    const float2* __restrict__ q8_ds, const int32_t (*sx_qs)[132], const float (*sx_d)[17],
+    int warp, int rg, int t, float (&acc)[4]) {
+#pragma unroll
+    for (int ws = 0; ws < 4; ++ws) {
+        const int sb = warp * 4 + ws;
+        const uint32_t a_op[4] = {st.w[rg][sb * 8 + t], st.w[rg + 8][sb * 8 + t],
+                                  st.w[rg][sb * 8 + 4 + t], st.w[rg + 8][sb * 8 + 4 + t]};
+        uint32_t b0 = 0u;
+        uint32_t b1 = 0u;
+        float xd0 = 0.0f;
+        float xd1 = 0.0f;
+        if constexpr (SmemX) {
+            (void)blk_base;
+            (void)nblocks;
+            (void)q8_qs;
+            (void)q8_ds;
+            if (rg < M) {
+                b0 = static_cast<uint32_t>(sx_qs[rg][sb * 8 + t]);
+                b1 = static_cast<uint32_t>(sx_qs[rg][sb * 8 + 4 + t]);
+            }
+            if (2 * t < M) xd0 = sx_d[2 * t][sb];
+            if (2 * t + 1 < M) xd1 = sx_d[2 * t + 1][sb];
+        } else {
+            (void)sx_qs;
+            (void)sx_d;
+            if (rg < M) {
+                const int qoff = (rg * nblocks + blk_base + sb) * 8 + t;
+                b0 = static_cast<uint32_t>(__ldg(q8_qs + qoff));
+                b1 = static_cast<uint32_t>(__ldg(q8_qs + qoff + 4));
+            }
+            if (2 * t < M) xd0 = __ldg(q8_ds + (2 * t) * nblocks + blk_base + sb).x;
+            if (2 * t + 1 < M) xd1 = __ldg(q8_ds + (2 * t + 1) * nblocks + blk_base + sb).x;
+        }
+        int32_t d_int[4] = {0, 0, 0, 0};
+        mma_m16n8k32_s8(d_int, a_op, b0, b1);
+        const float d_a = quant_f16_to_f32(st.d[rg][sb]);
+        const float d_b = quant_f16_to_f32(st.d[rg + 8][sb]);
+        acc[0] = fmaf(d_a * xd0, static_cast<float>(d_int[0]), acc[0]);
+        acc[1] = fmaf(d_a * xd1, static_cast<float>(d_int[1]), acc[1]);
+        acc[2] = fmaf(d_b * xd0, static_cast<float>(d_int[2]), acc[2]);
+        acc[3] = fmaf(d_b * xd1, static_cast<float>(d_int[3]), acc[3]);
     }
 }
 
@@ -1621,51 +1676,59 @@ __device__ __forceinline__ void mma_q8_accum_stage(const MmaQ8TileStage& st, int
                                                    int nblocks, const int32_t* __restrict__ q8_qs,
                                                    const float2* __restrict__ q8_ds, int warp,
                                                    int rg, int t, float (&acc)[4]) {
-#pragma unroll
-    for (int ws = 0; ws < 4; ++ws) {
-        const int sb = warp * 4 + ws;
-        const uint32_t a_op[4] = {st.w[rg][sb * 8 + t], st.w[rg + 8][sb * 8 + t],
-                                  st.w[rg][sb * 8 + 4 + t], st.w[rg + 8][sb * 8 + 4 + t]};
-        const uint32_t b0 =
-            (rg < M)
-                ? static_cast<uint32_t>(__ldg(q8_qs + (rg * nblocks + blk_base + sb) * 8 + t))
-                : 0u;
-        const uint32_t b1 =
-            (rg < M)
-                ? static_cast<uint32_t>(__ldg(q8_qs + (rg * nblocks + blk_base + sb) * 8 + 4 + t))
-                : 0u;
-        int32_t d_int[4] = {0, 0, 0, 0};
-        mma_m16n8k32_s8(d_int, a_op, b0, b1);
-        const float d_a = st.d[rg][sb];
-        const float d_b = st.d[rg + 8][sb];
-        const float xd0 = (2 * t < M) ? __ldg(q8_ds + (2 * t) * nblocks + blk_base + sb).x : 0.0f;
-        const float xd1 =
-            (2 * t + 1 < M) ? __ldg(q8_ds + (2 * t + 1) * nblocks + blk_base + sb).x : 0.0f;
-        acc[0] = fmaf(d_a * xd0, static_cast<float>(d_int[0]), acc[0]);
-        acc[1] = fmaf(d_a * xd1, static_cast<float>(d_int[1]), acc[1]);
-        acc[2] = fmaf(d_b * xd0, static_cast<float>(d_int[2]), acc[2]);
-        acc[3] = fmaf(d_b * xd1, static_cast<float>(d_int[3]), acc[3]);
-    }
+    mma_q8_accum_stage_core<M, false>(st, blk_base, nblocks, q8_qs, q8_ds, nullptr, nullptr, warp,
+                                      rg, t, acc);
+}
+
+template <int M>
+__device__ __forceinline__ void mma_q8_accum_stage_smem(const MmaQ8TileStage& st,
+                                                        const int32_t (&sx_qs)[M][132],
+                                                        const float (&sx_d)[M][17], int warp,
+                                                        int rg, int t, float (&acc)[4]) {
+    mma_q8_accum_stage_core<M, true>(st, 0, 0, nullptr, nullptr, sx_qs, sx_d, warp, rg, t, acc);
 }
 
 template <int M, int SplitK, l2::Evict Evict>
 __device__ __forceinline__ void mma_q8_split_reduce(
     const weights::Dense& w, const int (&phys_rows)[4], int sk, int nblocks, int nchunks512,
     const int32_t* __restrict__ q8_qs, const float2* __restrict__ q8_ds, uint64_t wpol,
-    int warp, int lane, MmaQ8TileStage& q_stage, float (&red)[4][M][17]) {
+    int warp, int lane, MmaQ8TileStage (&q_stage)[2], float (&red)[4][M][17]) {
     const int rg = lane >> 2;
     const int t = lane & 3;
     const auto* qs_u4 = reinterpret_cast<const uint4*>(w.data);
-    const auto* ds_u32 = reinterpret_cast<const uint32_t*>(w.scales);
+    const auto* ds_u4 = reinterpret_cast<const uint4*>(w.scales);
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    // 2-stage cp.async pipeline keeps up to two 512-K chunks in flight across q_stage[0..1].
+    if (sk < nchunks512) {
+        mma_q8_cp_stage<Evict>(q_stage[0], qs_u4, ds_u4, phys_rows, sk, nchunks512, warp, lane,
+                               wpol);
+        cp_async_commit();
+        if (sk + SplitK < nchunks512) {
+            mma_q8_cp_stage<Evict>(q_stage[1], qs_u4, ds_u4, phys_rows, sk + SplitK, nchunks512,
+                                   warp, lane, wpol);
+            cp_async_commit();
+        }
+    }
+
+    int stage = 0;
+#pragma unroll 1
     for (int c = sk; c < nchunks512; c += SplitK) {
-        uint4 qw[4];
-        uint32_t dp[4];
-        mma_q8_issue_stage<Evict>(qs_u4, ds_u32, phys_rows, c, nchunks512, lane, wpol, qw, dp);
-        mma_q8_commit_stage(q_stage, qw, dp, warp, lane);
+        if (c + SplitK < nchunks512) {
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
         __syncthreads();
-        mma_q8_accum_stage<M>(q_stage, c << 4, nblocks, q8_qs, q8_ds, warp, rg, t, acc);
-        if (c + SplitK < nchunks512) __syncthreads();
+        mma_q8_accum_stage<M>(q_stage[stage], c << 4, nblocks, q8_qs, q8_ds, warp, rg, t, acc);
+        const int prefetch_c = c + 2 * SplitK;
+        if (prefetch_c < nchunks512) {
+            __syncthreads();
+            mma_q8_cp_stage<Evict>(q_stage[stage], qs_u4, ds_u4, phys_rows, prefetch_c, nchunks512,
+                                   warp, lane, wpol);
+            cp_async_commit();
+        }
+        stage ^= 1;
     }
     __syncthreads();
 
@@ -1823,6 +1886,107 @@ gemv_q8_split_k512_vec_kernel(weights::Dense w, uint32_t zero_opaque, Epi epi) {
     }
 }
 
+template <int M>
+__device__ __forceinline__ void quantize_x_k512_smem(const __nv_bfloat16* __restrict__ x_base,
+                                                     int32_t (&sx_qs)[M][132],
+                                                     float (&sx_d)[M][17], int warp, int lane) {
+    const int q_id = lane >> 2;
+    const int q_lane = lane & 3;
+    // Unroll 1 keeps xf[8] scoped to a single half-row iteration so peak regs stay under 64.
+#pragma unroll 1
+    for (int wb = warp; wb < M * 2; wb += 4) {
+        const int m = wb >> 1;
+        const int half = wb & 1;
+        const int b = (half << 3) + q_id;
+        const uint4 xv = load_x_u4(x_base + static_cast<std::size_t>(m) * 512u +
+                                   static_cast<std::size_t>(half) * 256u +
+                                   static_cast<std::size_t>(lane) * 8u);
+        float xf[8];
+        unpack_bf16x8(xv, xf);
+        float amax = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
+        amax = fmaxf(amax,
+                     fmaxf(fmaxf(fabsf(xf[4]), fabsf(xf[5])), fmaxf(fabsf(xf[6]), fabsf(xf[7]))));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+        const float d = amax * (1.0f / 127.0f);
+        const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        uint32_t w0 = 0u;
+        uint32_t w1 = 0u;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int32_t q0 = max(-127, min(127, __float2int_rn(xf[j] * inv_d)));
+            const int32_t q1 = max(-127, min(127, __float2int_rn(xf[j + 4] * inv_d)));
+            w0 |= (static_cast<uint32_t>(q0) & 0xFFu) << (8 * j);
+            w1 |= (static_cast<uint32_t>(q1) & 0xFFu) << (8 * j);
+        }
+        *reinterpret_cast<int2*>(sx_qs[m] + b * 8 + q_lane * 2) =
+            make_int2(static_cast<int32_t>(w0), static_cast<int32_t>(w1));
+        if (q_lane == 0) sx_d[m][b] = d;
+    }
+}
+
+template <int M, class Epi, l2::Evict Evict>
+__global__ void __launch_bounds__(128, 8)
+gemv_mma_q8_split_k512_inline_kernel(weights::Dense w, uint32_t zero_opaque, Epi epi) {
+    static_assert(M >= 3 && M <= k_q8_max_m);
+    static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
+    constexpr int k_tile_rows = 16;
+
+    __shared__ MmaQ8K512InlineSmem<M> sm;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = lane >> 2;
+    const int t = lane & 3;
+    const int r0 = static_cast<int>(blockIdx.x) * k_tile_rows;
+    if (r0 >= w.rows) return;
+
+    const uint64_t wpol = l2::policy<Evict>();
+    const auto* qs_u4 = reinterpret_cast<const uint4*>(w.data);
+    const auto* ds_u4 = reinterpret_cast<const uint4*>(w.scales);
+
+    int phys_rows[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int row = r0 + warp * 4 + k;
+        phys_rows[k] = (row < w.rows) ? row : 0;
+    }
+
+    mma_q8_cp_stage<Evict>(sm.s.q, qs_u4, ds_u4, phys_rows, 0, 1, warp, lane, wpol);
+    cp_async_commit();
+
+    pdl_fence_and_launch(zero_opaque);
+
+    quantize_x_k512_smem<M>(epi.x_of(0), sm.s.x_qs, sm.s.x_d, warp, lane);
+    cp_async_wait<0>();
+    __syncthreads();
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    mma_q8_accum_stage_smem<M>(sm.s.q, sm.s.x_qs, sm.s.x_d, warp, rg, t, acc);
+    __syncthreads();
+
+    const int m0 = 2 * t;
+    const int m1 = 2 * t + 1;
+    if (m0 < M) {
+        sm.red[warp][m0][rg] = acc[0];
+        sm.red[warp][m0][rg + 8] = acc[2];
+    }
+    if (m1 < M) {
+        sm.red[warp][m1][rg] = acc[1];
+        sm.red[warp][m1][rg + 8] = acc[3];
+    }
+    __syncthreads();
+
+    const int pm = tid >> 4;
+    const int pr = tid & 15;
+    if (pm < M && (r0 + pr) < w.rows) {
+        const float sum =
+            sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] + sm.red[3][pm][pr];
+        epi.store1(r0 + pr, pm, sum);
+    }
+}
+
 template <weights::DenseFormat Fmt, int M, class Epi, bool Gather, l2::Evict Evict>
 void launch_mma_q5q6_fmt(const weights::Dense& w, const Q8ScratchDev& q8, int sms, bool use_pdl,
                          cudaStream_t stream, Epi epi) {
@@ -1832,12 +1996,28 @@ void launch_mma_q5q6_fmt(const weights::Dense& w, const Q8ScratchDev& q8, int sm
                  stream, w, q8.qs, q8.ds, 0u, epi);
 }
 
+template <int M, int SplitK, class Epi, bool Gather, l2::Evict Evict>
+void launch_mma_q8_split_stage(dim3 grid, bool use_pdl, cudaStream_t stream,
+                               const weights::Dense& w, const int32_t* q8_qs, const float2* q8_ds,
+                               float* split_partial, uint32_t* split_done, Epi epi) {
+    auto* fn = gemv_mma_q8_split_kernel<M, SplitK, Epi, Gather, Evict>;
+    static cuda::DeviceCache<bool> carveout;
+    (void)carveout.get([fn] {
+        CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                        cudaSharedmemCarveoutMaxShared));
+        return true;
+    });
+    launch_dense(fn, grid, 128, 0, 1, false, use_pdl, stream, w, q8_qs, q8_ds, split_partial,
+                 split_done, 0u, epi);
+}
+
 template <int M, class Epi, bool Gather, l2::Evict Evict>
 bool try_launch_mma_q8_split(const weights::Dense& w, const Q8ScratchDev& q8, int sms, bool use_pdl,
                              cudaStream_t stream, Epi epi) {
     const int nchunks = w.cols >> 8;
     if (w.scales == nullptr || (nchunks & 1) != 0 ||
-        (reinterpret_cast<std::uintptr_t>(w.data) & 15u) != 0u) {
+        (reinterpret_cast<std::uintptr_t>(w.data) & 15u) != 0u ||
+        (reinterpret_cast<std::uintptr_t>(w.scales) & 15u) != 0u) {
         return false;
     }
     const int nchunks512 = nchunks >> 1;
@@ -1845,24 +2025,22 @@ bool try_launch_mma_q8_split(const weights::Dense& w, const Q8ScratchDev& q8, in
     if constexpr (Epi::k_allow_splitk && !Gather) {
         if (n_tiles <= k_q8_splitk_max_tiles && nchunks512 >= k_q8_splitk) {
             const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(k_q8_splitk));
-            launch_dense(gemv_mma_q8_split_kernel<M, k_q8_splitk, Epi, Gather, Evict>, grid, 128,
-                         0, 1, false, false, stream, w, q8.qs, q8.ds, q8.split_partial,
-                         q8.split_done, 0u, epi);
+            launch_mma_q8_split_stage<M, k_q8_splitk, Epi, Gather, Evict>(
+                grid, false, stream, w, q8.qs, q8.ds, q8.split_partial, q8.split_done, epi);
             return true;
         }
         if (n_tiles >= 64 && n_tiles <= k_q8_splitk2_max_tiles && nchunks512 >= 4 && sms > 0 &&
             n_tiles < 2 * sms && (n_tiles % sms) != 0) {
             const dim3 grid(static_cast<unsigned>(n_tiles), 2u);
-            launch_dense(gemv_mma_q8_split_kernel<M, 2, Epi, Gather, Evict>, grid, 128, 0, 1,
-                         false, false, stream, w, q8.qs, q8.ds, q8.split_partial, q8.split_done, 0u,
-                         epi);
+            launch_mma_q8_split_stage<M, 2, Epi, Gather, Evict>(
+                grid, false, stream, w, q8.qs, q8.ds, q8.split_partial, q8.split_done, epi);
             return true;
         }
     }
     if (n_tiles >= 64) {
         const dim3 grid(static_cast<unsigned>(n_tiles));
-        launch_dense(gemv_mma_q8_split_kernel<M, 1, Epi, Gather, Evict>, grid, 128, 0, 1, false,
-                     use_pdl, stream, w, q8.qs, q8.ds, nullptr, nullptr, 0u, epi);
+        launch_mma_q8_split_stage<M, 1, Epi, Gather, Evict>(grid, use_pdl, stream, w, q8.qs, q8.ds,
+                                                            nullptr, nullptr, epi);
         return true;
     }
     return false;
@@ -1981,19 +2159,19 @@ gemv_swiglu_mma_q8_split_kernel(weights::Dense w_gate, weights::Dense w_up,
         const int m0 = 2 * t;
         const int m1 = 2 * t + 1;
         const auto* g_qs = reinterpret_cast<const uint4*>(w_gate.data);
-        const auto* g_ds = reinterpret_cast<const uint32_t*>(w_gate.scales);
+        const auto* g_ds = reinterpret_cast<const uint4*>(w_gate.scales);
         const auto* u_qs = reinterpret_cast<const uint4*>(w_up.data);
-        const auto* u_ds = reinterpret_cast<const uint32_t*>(w_up.scales);
-        uint4 gqw[4], uqw[4];
-        uint32_t gdp[4], udp[4];
-        mma_q8_issue_stage<Evict>(g_qs, g_ds, phys_rows, sk, nchunks512, lane, wpol, gqw, gdp);
-        mma_q8_commit_stage(sm.q[0], gqw, gdp, warp, lane);
+        const auto* u_ds = reinterpret_cast<const uint4*>(w_up.scales);
+        mma_q8_cp_stage<Evict>(sm.q[0], g_qs, g_ds, phys_rows, sk, nchunks512, warp, lane, wpol);
+        cp_async_commit();
+        mma_q8_cp_stage<Evict>(sm.q[1], u_qs, u_ds, phys_rows, sk, nchunks512, warp, lane, wpol);
+        cp_async_commit();
+        cp_async_wait<1>();
         __syncthreads();
 
-        mma_q8_issue_stage<Evict>(u_qs, u_ds, phys_rows, sk, nchunks512, lane, wpol, uqw, udp);
         float g_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         mma_q8_accum_stage<M>(sm.q[0], sk << 4, nblocks, q8_qs, q8_ds, warp, rg, t, g_acc);
-        mma_q8_commit_stage(sm.q[1], uqw, udp, warp, lane);
+        cp_async_wait<0>();
         __syncthreads();
 
         float u_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -2029,7 +2207,7 @@ gemv_swiglu_mma_q8_split_kernel(weights::Dense w_gate, weights::Dense w_up,
     } else {
         auto run_half = [&](const weights::Dense& w, int slot) {
             mma_q8_split_reduce<M, k_sk, Evict>(w, phys_rows, sk, nblocks, nchunks512, q8_qs, q8_ds,
-                                                wpol, warp, lane, sm.q[0], sm.red);
+                                                wpol, warp, lane, sm.q, sm.red);
             if (pm < M) {
                 const float sum = sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] +
                                   sm.red[3][pm][pr];
@@ -2096,7 +2274,9 @@ void launch_swiglu_dp4a_evict(const weights::Dense& w_gate, const weights::Dense
             w_up.scales != nullptr && (nchunks & 1) == 0 && (nchunks >> 1) >= 4 &&
             n_tiles <= k_q8_splitk_max_tiles &&
             (reinterpret_cast<std::uintptr_t>(w_gate.data) & 15u) == 0u &&
-            (reinterpret_cast<std::uintptr_t>(w_up.data) & 15u) == 0u) {
+            (reinterpret_cast<std::uintptr_t>(w_up.data) & 15u) == 0u &&
+            (reinterpret_cast<std::uintptr_t>(w_gate.scales) & 15u) == 0u &&
+            (reinterpret_cast<std::uintptr_t>(w_up.scales) & 15u) == 0u) {
             auto* fn = gemv_swiglu_mma_q8_split_kernel<M, Evict>;
             static cuda::DeviceCache<bool> carveout_swiglu;
             (void)carveout_swiglu.get([fn] {
@@ -2139,28 +2319,39 @@ void launch_swiglu_dp4a(const weights::Dense& w_gate, const weights::Dense& w_up
 }
 
 template <int M, class Epi, l2::Evict Evict>
-void launch_q8_split_k512_vec(const weights::Dense& w, bool use_pdl, cudaStream_t stream, Epi epi) {
-    const dim3 grid(static_cast<unsigned>((w.rows + 7) / 8));
-    launch_dense(gemv_q8_split_k512_vec_kernel<M, Epi, Evict>, grid, 256, 0, 1, false, use_pdl,
-                 stream, w, 0u, epi);
+void launch_q8_split_k512_inline(const weights::Dense& w, bool use_pdl, cudaStream_t stream,
+                                 Epi epi) {
+    if constexpr (M <= 2) {
+        const dim3 grid(static_cast<unsigned>((w.rows + 7) / 8));
+        launch_dense(gemv_q8_split_k512_vec_kernel<M, Epi, Evict>, grid, 256, 0, 1, false, use_pdl,
+                     stream, w, 0u, epi);
+    } else {
+        auto* fn = gemv_mma_q8_split_k512_inline_kernel<M, Epi, Evict>;
+        static cuda::DeviceCache<bool> carveout;
+        (void)carveout.get([fn] {
+            CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                            cudaSharedmemCarveoutMaxShared));
+            return true;
+        });
+        const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
+        launch_dense(fn, grid, 128, 0, 1, false, use_pdl, stream, w, 0u, epi);
+    }
 }
 
 template <int M, class Epi, bool Gather>
 void launch_tile_format(const weights::Dense& w, int sms, bool use_pdl, bool use_l2,
                         cudaStream_t stream, Epi epi) {
-    if constexpr (M <= 2 && Epi::k_inputs == 1 && Epi::k_scatter && !Gather) {
-        if (w.format == weights::DenseFormat::q8_0 && w.scales != nullptr && w.cols == 512 &&
-            w.rows > 0 && (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u &&
-            (reinterpret_cast<std::uintptr_t>(w.scales) & 3u) == 0u) {
+    if constexpr (Epi::k_inputs == 1 && Epi::k_scatter && !Gather) {
+        if (supports_inline_k512_q8_split(w, M)) {
 #if SEPPIA_L2_HINTS
             if constexpr (Epi::k_allow_splitk) {
                 if (use_l2) {
-                    launch_q8_split_k512_vec<M, Epi, l2::Evict::first>(w, use_pdl, stream, epi);
+                    launch_q8_split_k512_inline<M, Epi, l2::Evict::first>(w, use_pdl, stream, epi);
                     return;
                 }
             }
 #endif
-            launch_q8_split_k512_vec<M, Epi, l2::Evict::none>(w, use_pdl, stream, epi);
+            launch_q8_split_k512_inline<M, Epi, l2::Evict::none>(w, use_pdl, stream, epi);
             return;
         }
     }
@@ -2601,6 +2792,16 @@ Q8Scratch q8_1_scratch() {
 
 bool can_prepare_q8_1(const weights::Dense& w, int m) noexcept {
     return m >= 1 && m <= k_q8_max_m && dp4a_eligible(w);
+}
+
+bool supports_inline_k512_q8_split(const weights::Dense& w, int m) noexcept {
+    if (m < 1 || m > k_q8_max_m || w.format != weights::DenseFormat::q8_0 || w.data == nullptr ||
+        w.scales == nullptr || w.rows <= 0 || w.cols != 512 || w.row_map != nullptr) {
+        return false;
+    }
+    if ((reinterpret_cast<std::uintptr_t>(w.data) & 15u) != 0u) return false;
+    const std::uintptr_t scale_align = (m <= 2) ? 3u : 15u;
+    return (reinterpret_cast<std::uintptr_t>(w.scales) & scale_align) == 0u;
 }
 
 void prepare_q8_1(const void* x_bf16, int m, int cols, bool needs_sum, Stream stream) {

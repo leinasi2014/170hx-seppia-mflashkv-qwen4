@@ -337,12 +337,15 @@ qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
 
 union TopkShared {
     uint32_t hist0[k_topk_h0_bins];
+    int32_t warp_out[8][k_qsa_max_top_blocks];
     struct {
         uint32_t key[k_topk_cand_cap];
         int32_t idx[k_topk_cand_cap];
     } cand;
 };
 static_assert(sizeof(TopkShared) == 16384u);
+static_assert(8 * k_qsa_max_top_blocks * sizeof(int32_t) == sizeof(TopkShared));
+static_assert(k_topk_cand_cap <= 8 * 8 * 32);
 
 __device__ __forceinline__ uint32_t float_to_ordered_u32(float x) {
     const uint32_t raw = __float_as_uint(x);
@@ -360,21 +363,75 @@ __device__ __forceinline__ void zero_u32x4(uint32_t* dst, int tid) {
     }
 }
 
-__device__ __forceinline__ void hist_add_warp(uint32_t* hist, uint32_t bin, int lane) {
-    const uint32_t active = __activemask();
-    const uint32_t peers = __match_any_sync(active, bin);
+__device__ __forceinline__ void hist_add_masked(uint32_t* hist, uint32_t bin, uint32_t active_mask,
+                                                int lane) {
+    const uint32_t peers = __match_any_sync(active_mask, bin);
     if (lane == (__ffs(static_cast<int>(peers)) - 1)) {
         atomicAdd(&hist[bin], static_cast<uint32_t>(__popc(peers)));
     }
 }
 
-__device__ __forceinline__ uint32_t warp_alloc_slot(bool take, uint32_t* counter, int lane) {
-    const uint32_t ballot = __ballot_sync(0xFFFFFFFFu, take);
-    const uint32_t cnt = static_cast<uint32_t>(__popc(ballot));
-    uint32_t base = 0u;
-    if (lane == 0 && cnt > 0u) base = atomicAdd(counter, cnt);
-    base = __shfl_sync(0xFFFFFFFFu, base, 0);
-    return base + static_cast<uint32_t>(__popc(ballot & ((1u << lane) - 1u)));
+__device__ __forceinline__ int smem_lower_bound(const int32_t* arr, int n, int32_t val) {
+    int lo = 0;
+    int hi = n;
+    while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (arr[mid] < val) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+template <int kShift>
+__device__ __forceinline__ void emit_ascending_ge(
+    const float* __restrict__ score_row, int n_blocks, uint32_t thresh,
+    int32_t (*s_warp_out)[k_qsa_max_top_blocks], uint32_t* s_warp_cnt,
+    int32_t* __restrict__ out_row, int warp, int lane) {
+    const int w_chunk = (((n_blocks + 7) >> 3) + 31) & ~31;
+    const int b_lo = (warp * w_chunk < n_blocks) ? (warp * w_chunk) : n_blocks;
+    const int b_hi = (b_lo + w_chunk < n_blocks) ? (b_lo + w_chunk) : n_blocks;
+    const uint32_t lane_mask = (1u << lane) - 1u;
+
+    uint32_t w_cnt = 0u;
+    for (int base = b_lo; base < b_hi; base += 128) {
+        float f[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int b = base + s * 32 + lane;
+            f[s] = (b < b_hi) ? __ldg(&score_row[b]) : 0.0f;
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int b = base + s * 32 + lane;
+            bool take = false;
+            if (b < b_hi) {
+                const uint32_t key = float_to_ordered_u32(f[s]);
+                if constexpr (kShift > 0) {
+                    take = (key >> kShift) >= thresh;
+                } else {
+                    take = key >= thresh;
+                }
+            }
+            const uint32_t bal = __ballot_sync(0xFFFFFFFFu, take);
+            if (bal != 0u) {
+                if (take) {
+                    s_warp_out[warp][w_cnt + static_cast<uint32_t>(__popc(bal & lane_mask))] = b;
+                }
+                w_cnt += static_cast<uint32_t>(__popc(bal));
+            }
+        }
+    }
+    if (lane == 0) s_warp_cnt[warp] = w_cnt;
+    __syncthreads();
+
+    uint32_t w_base = 0u;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (w < warp) w_base += s_warp_cnt[w];
+    }
+    for (uint32_t i = static_cast<uint32_t>(lane); i < w_cnt; i += 32u) {
+        out_row[w_base + i] = s_warp_out[warp][i];
+    }
 }
 
 template <int kBins>
@@ -441,8 +498,9 @@ qsa_select_topk_kernel(const float* __restrict__ scores, int compress_ratio, int
                        int32_t* __restrict__ selected_counts) {
     __shared__ __align__(16) TopkShared s_buf;
     __shared__ __align__(16) uint32_t s_hist1[k_topk_h1_bins];
-    __shared__ uint32_t s_warp_cnt[8];
-    __shared__ uint32_t s_meta[6];
+    __shared__ __align__(16) int32_t s_sel[k_qsa_max_top_blocks];
+    __shared__ uint32_t s_warp_cnt[2][8];
+    __shared__ uint32_t s_meta[4];
 
     const int mi = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -466,257 +524,365 @@ qsa_select_topk_kernel(const float* __restrict__ scores, int compress_ratio, int
     const float* const score_row = scores + static_cast<std::size_t>(mi) * max_blocks;
 
     zero_u32x4<k_topk_h0_bins>(s_buf.hist0, tid);
-    if (tid == 0) {
-        s_meta[4] = 0u;
-        s_meta[5] = 0u;
-    }
+    zero_u32x4<k_topk_h1_bins>(s_hist1, tid);
     __syncthreads();
 
-    for (int base = 0; base < n_blocks; base += k_topk_nt) {
-        const int b = base + tid;
-        if (b < n_blocks) {
-            const uint32_t bin = float_to_ordered_u32(__ldg(&score_row[b])) >> 20;
-            hist_add_warp(s_buf.hist0, bin, lane);
+    for (int base = 0; base < n_blocks; base += 4 * k_topk_nt) {
+        float f[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int b = base + s * k_topk_nt + tid;
+            f[s] = (b < n_blocks) ? __ldg(&score_row[b]) : 0.0f;
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int b = base + s * k_topk_nt + tid;
+            const bool valid = (b < n_blocks);
+            const uint32_t vmask = __ballot_sync(0xFFFFFFFFu, valid);
+            if (valid) {
+                hist_add_masked(s_buf.hist0, float_to_ordered_u32(f[s]) >> 20, vmask, lane);
+            }
         }
     }
     __syncthreads();
 
-    find_hist_pivot_desc<k_topk_h0_bins>(s_buf.hist0, static_cast<uint32_t>(k), s_warp_cnt, s_meta,
-                                         warp, lane);
+    find_hist_pivot_desc<k_topk_h0_bins>(s_buf.hist0, static_cast<uint32_t>(k), s_warp_cnt[0],
+                                         s_meta, warp, lane);
     const uint32_t pivot0 = s_meta[0];
     const uint32_t rem0 = s_meta[2];
     const uint32_t pcnt0 = s_meta[3];
 
     if (pcnt0 == rem0) {
-        for (int base = 0; base < n_blocks; base += k_topk_nt) {
-            const int b = base + tid;
-            const bool take =
-                (b < n_blocks) && ((float_to_ordered_u32(__ldg(&score_row[b])) >> 20) >= pivot0);
-            const uint32_t slot = warp_alloc_slot(take, &s_meta[4], lane);
-            if (take) out_row[slot] = b;
-        }
+        emit_ascending_ge<20>(score_row, n_blocks, pivot0, s_buf.warp_out, s_warp_cnt[0], out_row,
+                              warp, lane);
         return;
     }
 
+    const uint32_t lane_mask = (1u << lane) - 1u;
+
     if (pcnt0 <= static_cast<uint32_t>(k_topk_cand_cap)) {
-        for (int base = 0; base < n_blocks; base += k_topk_nt) {
-            const int b = base + tid;
-            uint32_t key = 0u;
-            uint32_t bin = 0u;
-            const bool valid = (b < n_blocks);
-            if (valid) {
-                key = float_to_ordered_u32(__ldg(&score_row[b]));
-                bin = key >> 20;
+        uint32_t gt_total = 0u;
+        uint32_t eq_total = 0u;
+        int parity = 0;
+        for (int base = 0; base < n_blocks; base += 1024) {
+            const int w_base_b = base + warp * 128;
+            float f[4];
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int b = w_base_b + s * 32 + lane;
+                f[s] = (b < n_blocks) ? __ldg(&score_row[b]) : 0.0f;
             }
-            const bool is_gt = valid && (bin > pivot0);
-            const bool is_eq = valid && (bin == pivot0);
-            const uint32_t oslot = warp_alloc_slot(is_gt, &s_meta[4], lane);
-            if (is_gt) out_row[oslot] = b;
-            const uint32_t cslot = warp_alloc_slot(is_eq, &s_meta[5], lane);
-            if (is_eq) {
-                s_buf.cand.key[cslot] = key;
-                s_buf.cand.idx[cslot] = b;
+            uint32_t key[4];
+            uint32_t gt_mask[4];
+            uint32_t eq_mask[4];
+            uint32_t w_gt = 0u;
+            uint32_t w_eq = 0u;
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int b = w_base_b + s * 32 + lane;
+                const bool valid = (b < n_blocks);
+                key[s] = valid ? float_to_ordered_u32(f[s]) : 0u;
+                const uint32_t bin = key[s] >> 20;
+                const bool is_gt = valid && (bin > pivot0);
+                const bool is_eq = valid && (bin == pivot0);
+                gt_mask[s] = __ballot_sync(0xFFFFFFFFu, is_gt);
+                eq_mask[s] = __ballot_sync(0xFFFFFFFFu, is_eq);
+                w_gt += static_cast<uint32_t>(__popc(gt_mask[s]));
+                w_eq += static_cast<uint32_t>(__popc(eq_mask[s]));
+                if (is_eq) {
+                    hist_add_masked(s_hist1, (key[s] >> 10) & 0x3FFu, eq_mask[s], lane);
+                }
             }
+            // Double-buffered s_warp_cnt[parity] prevents WAR race with only one barrier per chunk.
+            if (lane == 0) s_warp_cnt[parity][warp] = (w_gt << 16) | w_eq;
+            if (__syncthreads_or((w_gt | w_eq) != 0u)) {
+                uint32_t pref = 0u;
+                uint32_t tot = 0u;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    const uint32_t c = s_warp_cnt[parity][w];
+                    if (w < warp) pref += c;
+                    tot += c;
+                }
+                uint32_t gt_pos = gt_total + (pref >> 16);
+                uint32_t eq_pos = eq_total + (pref & 0xFFFFu);
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const int b = w_base_b + s * 32 + lane;
+                    if (gt_mask[s] != 0u) {
+                        if ((gt_mask[s] >> lane) & 1u) {
+                            s_sel[gt_pos + static_cast<uint32_t>(__popc(gt_mask[s] & lane_mask))] =
+                                b;
+                        }
+                        gt_pos += static_cast<uint32_t>(__popc(gt_mask[s]));
+                    }
+                    if (eq_mask[s] != 0u) {
+                        if ((eq_mask[s] >> lane) & 1u) {
+                            const uint32_t slot =
+                                eq_pos + static_cast<uint32_t>(__popc(eq_mask[s] & lane_mask));
+                            s_buf.cand.key[slot] = key[s];
+                            s_buf.cand.idx[slot] = b;
+                        }
+                        eq_pos += static_cast<uint32_t>(__popc(eq_mask[s]));
+                    }
+                }
+                gt_total += (tot >> 16);
+                eq_total += (tot & 0xFFFFu);
+            }
+            parity ^= 1;
         }
         __syncthreads();
 
-        zero_u32x4<k_topk_h1_bins>(s_hist1, tid);
-        __syncthreads();
-        for (uint32_t base = 0u; base < pcnt0; base += k_topk_nt) {
-            const uint32_t i = base + tid;
-            if (i < pcnt0) {
-                hist_add_warp(s_hist1, (s_buf.cand.key[i] >> 10) & 0x3FFu, lane);
-            }
-        }
-        __syncthreads();
-
-        find_hist_pivot_desc<k_topk_h1_bins>(s_hist1, rem0, s_warp_cnt, s_meta, warp, lane);
+        find_hist_pivot_desc<k_topk_h1_bins>(s_hist1, rem0, s_warp_cnt[0], s_meta, warp, lane);
         const uint32_t pivot1 = s_meta[0];
         const uint32_t rem1 = s_meta[2];
         const uint32_t pcnt1 = s_meta[3];
 
-        const bool exact1 = (pcnt1 == rem1);
-        for (uint32_t base = 0u; base < pcnt0; base += k_topk_nt) {
-            const uint32_t i = base + tid;
-            bool take = false;
-            int32_t b_val = -1;
-            if (i < pcnt0) {
-                const uint32_t b1 = (s_buf.cand.key[i] >> 10) & 0x3FFu;
-                if (b1 > pivot1 || (exact1 && b1 == pivot1)) {
-                    take = true;
-                    b_val = s_buf.cand.idx[i];
-                }
-            }
-            const uint32_t slot = warp_alloc_slot(take, &s_meta[4], lane);
-            if (take) out_row[slot] = b_val;
-        }
-        if (exact1) return;
-
-        zero_u32x4<k_topk_h1_bins>(s_hist1, tid);
-        __syncthreads();
-        for (uint32_t base = 0u; base < pcnt0; base += k_topk_nt) {
-            const uint32_t i = base + tid;
-            if (i < pcnt0) {
-                const uint32_t key = s_buf.cand.key[i];
-                if (((key >> 10) & 0x3FFu) == pivot1) {
-                    hist_add_warp(s_hist1, key & 0x3FFu, lane);
-                }
-            }
-        }
-        __syncthreads();
-
-        find_hist_pivot_desc<k_topk_h1_bins>(s_hist1, rem1, s_warp_cnt, s_meta, warp, lane);
-        const uint32_t pivot2 = s_meta[0];
-        const uint32_t rem2 = s_meta[2];
-        const uint32_t pcnt2 = s_meta[3];
-
-        const bool exact2 = (pcnt2 == rem2);
-        for (uint32_t base = 0u; base < pcnt0; base += k_topk_nt) {
-            const uint32_t i = base + tid;
-            bool take = false;
-            int32_t b_val = -1;
-            if (i < pcnt0) {
-                const uint32_t key = s_buf.cand.key[i];
-                if (((key >> 10) & 0x3FFu) == pivot1) {
-                    const uint32_t b2 = key & 0x3FFu;
-                    if (b2 > pivot2 || (exact2 && b2 == pivot2)) {
-                        take = true;
-                        b_val = s_buf.cand.idx[i];
-                    }
-                }
-            }
-            const uint32_t slot = warp_alloc_slot(take, &s_meta[4], lane);
-            if (take) out_row[slot] = b_val;
-        }
-        if (exact2) return;
-
-        const uint32_t thresh = (pivot0 << 20) | (pivot1 << 10) | pivot2;
-        uint32_t idx_prefix = 0u;
-        uint32_t idx_mask = 0u;
-        uint32_t idx_rem = rem2;
-        for (int shift = 20; shift >= 0; shift -= 10) {
+        uint32_t thresh = (pivot0 << 20) | (pivot1 << 10);
+        uint32_t rem_eq = 0u;
+        bool cmp_ge_only = (pcnt1 == rem1);
+        if (!cmp_ge_only) {
             zero_u32x4<k_topk_h1_bins>(s_hist1, tid);
             __syncthreads();
             for (uint32_t base = 0u; base < pcnt0; base += k_topk_nt) {
-                const uint32_t i = base + tid;
-                if (i < pcnt0 && s_buf.cand.key[i] == thresh) {
-                    const uint32_t inv = 0x3FFFFFFFu - static_cast<uint32_t>(s_buf.cand.idx[i]);
-                    if ((inv & idx_mask) == idx_prefix) {
-                        hist_add_warp(s_hist1, (inv >> shift) & 0x3FFu, lane);
-                    }
+                const uint32_t i = base + static_cast<uint32_t>(tid);
+                uint32_t key = 0u;
+                bool match = false;
+                if (i < pcnt0) {
+                    key = s_buf.cand.key[i];
+                    match = (((key >> 10) & 0x3FFu) == pivot1);
                 }
+                const uint32_t mmask = __ballot_sync(0xFFFFFFFFu, match);
+                if (match) hist_add_masked(s_hist1, key & 0x3FFu, mmask, lane);
             }
             __syncthreads();
-            find_hist_pivot_desc<k_topk_h1_bins>(s_hist1, idx_rem, s_warp_cnt, s_meta, warp, lane);
-            idx_prefix |= s_meta[0] << shift;
-            idx_mask |= 0x3FFu << shift;
-            idx_rem = s_meta[2];
+            find_hist_pivot_desc<k_topk_h1_bins>(s_hist1, rem1, s_warp_cnt[0], s_meta, warp, lane);
+            thresh |= s_meta[0];
+            rem_eq = s_meta[2];
+            cmp_ge_only = (s_meta[3] == rem_eq);
         }
 
-        for (uint32_t base = 0u; base < pcnt0; base += k_topk_nt) {
-            const uint32_t i = base + tid;
-            bool take = false;
-            int32_t b_val = -1;
-            if (i < pcnt0 && s_buf.cand.key[i] == thresh) {
-                const uint32_t inv = 0x3FFFFFFFu - static_cast<uint32_t>(s_buf.cand.idx[i]);
-                if (inv >= idx_prefix) {
-                    take = true;
-                    b_val = s_buf.cand.idx[i];
+        const int pcnt = static_cast<int>(pcnt0);
+        const int c_chunk = (((pcnt + 7) >> 3) + 31) & ~31;
+        const int c_lo = (warp * c_chunk < pcnt) ? (warp * c_chunk) : pcnt;
+        const int c_hi = (c_lo + c_chunk < pcnt) ? (c_lo + c_chunk) : pcnt;
+
+        uint32_t gt_bits = 0u;
+        uint32_t eq_bits = 0u;
+        for (int step = 0; step < 8; ++step) {
+            const int base = c_lo + step * 32;
+            if (base >= c_hi) break;
+            const int i = base + lane;
+            if (i < c_hi) {
+                const uint32_t key = s_buf.cand.key[i];
+                if (cmp_ge_only ? (key >= thresh) : (key > thresh)) {
+                    gt_bits |= (1u << step);
+                } else if (!cmp_ge_only && key == thresh) {
+                    eq_bits |= (1u << step);
                 }
             }
-            const uint32_t slot = warp_alloc_slot(take, &s_meta[4], lane);
-            if (take) out_row[slot] = b_val;
+        }
+
+        uint32_t w_gt = static_cast<uint32_t>(__popc(gt_bits));
+        uint32_t w_eq = static_cast<uint32_t>(__popc(eq_bits));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            w_gt += __shfl_xor_sync(0xFFFFFFFFu, w_gt, o);
+            w_eq += __shfl_xor_sync(0xFFFFFFFFu, w_eq, o);
+        }
+        if (lane == 0) s_warp_cnt[0][warp] = (w_gt << 16) | w_eq;
+        __syncthreads();
+
+        uint32_t pos = gt_total;
+        uint32_t eq_cur = 0u;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const uint32_t packed = s_warp_cnt[0][w];
+            const uint32_t wg = packed >> 16;
+            const uint32_t we = packed & 0xFFFFu;
+            const uint32_t take_e =
+                (eq_cur < rem_eq) ? ((rem_eq - eq_cur < we) ? (rem_eq - eq_cur) : we) : 0u;
+            if (w < warp) pos += wg + take_e;
+            if (w == warp) break;
+            eq_cur += we;
+        }
+
+        for (int step = 0; step < 8; ++step) {
+            const int base = c_lo + step * 32;
+            if (base >= c_hi) break;
+            const bool is_gt = ((gt_bits >> step) & 1u) != 0u;
+            const bool is_eq = ((eq_bits >> step) & 1u) != 0u;
+            const uint32_t eq_bal = __ballot_sync(0xFFFFFFFFu, is_eq);
+            const uint32_t eq_rank = eq_cur + static_cast<uint32_t>(__popc(eq_bal & lane_mask));
+            const bool take = is_gt || (is_eq && eq_rank < rem_eq);
+            const uint32_t take_bal = __ballot_sync(0xFFFFFFFFu, take);
+            if (take) {
+                s_sel[pos + static_cast<uint32_t>(__popc(take_bal & lane_mask))] =
+                    s_buf.cand.idx[base + lane];
+            }
+            pos += static_cast<uint32_t>(__popc(take_bal));
+            eq_cur += static_cast<uint32_t>(__popc(eq_bal));
+        }
+        __syncthreads();
+
+        const int n_gt = static_cast<int>(gt_total);
+        const int n_eq = k - n_gt;
+        for (int i = tid; i < k; i += k_topk_nt) {
+            const int32_t val = s_sel[i];
+            const int rank = (i < n_gt)
+                                 ? (i + smem_lower_bound(s_sel + n_gt, n_eq, val))
+                                 : ((i - n_gt) + smem_lower_bound(s_sel, n_gt, val));
+            s_buf.warp_out[0][rank] = val;
+        }
+        __syncthreads();
+        for (int i = tid; i < k; i += k_topk_nt) {
+            out_row[i] = s_buf.warp_out[0][i];
         }
         return;
     }
 
-    zero_u32x4<k_topk_h1_bins>(s_hist1, tid);
-    __syncthreads();
-    for (int base = 0; base < n_blocks; base += k_topk_nt) {
-        const int b = base + tid;
-        if (b < n_blocks) {
-            const uint32_t key = float_to_ordered_u32(__ldg(&score_row[b]));
-            if ((key >> 20) == pivot0) {
-                hist_add_warp(s_hist1, (key >> 10) & 0x3FFu, lane);
+    for (int base = 0; base < n_blocks; base += 4 * k_topk_nt) {
+        float f[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int b = base + s * k_topk_nt + tid;
+            f[s] = (b < n_blocks) ? __ldg(&score_row[b]) : 0.0f;
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int b = base + s * k_topk_nt + tid;
+            uint32_t key = 0u;
+            bool match = false;
+            if (b < n_blocks) {
+                key = float_to_ordered_u32(f[s]);
+                match = ((key >> 20) == pivot0);
             }
+            const uint32_t mmask = __ballot_sync(0xFFFFFFFFu, match);
+            if (match) hist_add_masked(s_hist1, (key >> 10) & 0x3FFu, mmask, lane);
         }
     }
     __syncthreads();
 
-    find_hist_pivot_desc<k_topk_h1_bins>(s_hist1, rem0, s_warp_cnt, s_meta, warp, lane);
+    find_hist_pivot_desc<k_topk_h1_bins>(s_hist1, rem0, s_warp_cnt[0], s_meta, warp, lane);
     const uint32_t pivot1 = s_meta[0];
     const uint32_t rem1 = s_meta[2];
     const uint32_t pcnt1 = s_meta[3];
     const uint32_t prefix22 = (pivot0 << 10) | pivot1;
 
     if (pcnt1 == rem1) {
-        for (int base = 0; base < n_blocks; base += k_topk_nt) {
-            const int b = base + tid;
-            const bool take =
-                (b < n_blocks) && ((float_to_ordered_u32(__ldg(&score_row[b])) >> 10) >= prefix22);
-            const uint32_t slot = warp_alloc_slot(take, &s_meta[4], lane);
-            if (take) out_row[slot] = b;
-        }
+        emit_ascending_ge<10>(score_row, n_blocks, prefix22, s_buf.warp_out, s_warp_cnt[0], out_row,
+                              warp, lane);
         return;
     }
 
     zero_u32x4<k_topk_h1_bins>(s_hist1, tid);
     __syncthreads();
-    for (int base = 0; base < n_blocks; base += k_topk_nt) {
-        const int b = base + tid;
-        if (b < n_blocks) {
-            const uint32_t key = float_to_ordered_u32(__ldg(&score_row[b]));
-            if ((key >> 10) == prefix22) {
-                hist_add_warp(s_hist1, key & 0x3FFu, lane);
+    for (int base = 0; base < n_blocks; base += 4 * k_topk_nt) {
+        float f[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int b = base + s * k_topk_nt + tid;
+            f[s] = (b < n_blocks) ? __ldg(&score_row[b]) : 0.0f;
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int b = base + s * k_topk_nt + tid;
+            uint32_t key = 0u;
+            bool match = false;
+            if (b < n_blocks) {
+                key = float_to_ordered_u32(f[s]);
+                match = ((key >> 10) == prefix22);
             }
+            const uint32_t mmask = __ballot_sync(0xFFFFFFFFu, match);
+            if (match) hist_add_masked(s_hist1, key & 0x3FFu, mmask, lane);
         }
     }
     __syncthreads();
 
-    find_hist_pivot_desc<k_topk_h1_bins>(s_hist1, rem1, s_warp_cnt, s_meta, warp, lane);
+    find_hist_pivot_desc<k_topk_h1_bins>(s_hist1, rem1, s_warp_cnt[0], s_meta, warp, lane);
     const uint32_t thresh = (prefix22 << 10) | s_meta[0];
     const uint32_t need_eq = s_meta[2];
     const uint32_t eq_cnt = s_meta[3];
 
-    const int w_chunk = (n_blocks + 7) >> 3;
-    const int b_lo = warp * w_chunk;
+    if (eq_cnt == need_eq) {
+        emit_ascending_ge<0>(score_row, n_blocks, thresh, s_buf.warp_out, s_warp_cnt[0], out_row,
+                             warp, lane);
+        return;
+    }
+
+    const int w_chunk = (((n_blocks + 7) >> 3) + 31) & ~31;
+    const int b_lo = (warp * w_chunk < n_blocks) ? (warp * w_chunk) : n_blocks;
     const int b_hi = (b_lo + w_chunk < n_blocks) ? (b_lo + w_chunk) : n_blocks;
+
+    uint32_t my_gt = 0u;
     uint32_t my_eq = 0u;
-    for (int base = b_lo; base < b_hi; base += 32) {
+    for (int base = b_lo; base < b_hi; base += 128) {
+        float f[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int b = base + s * 32 + lane;
+            f[s] = (b < b_hi) ? __ldg(&score_row[b]) : 0.0f;
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int b = base + s * 32 + lane;
+            if (b < b_hi) {
+                const uint32_t key = float_to_ordered_u32(f[s]);
+                if (key > thresh) ++my_gt;
+                else if (key == thresh) ++my_eq;
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        my_gt += __shfl_xor_sync(0xFFFFFFFFu, my_gt, o);
+        my_eq += __shfl_xor_sync(0xFFFFFFFFu, my_eq, o);
+    }
+    if (lane == 0) {
+        s_warp_cnt[0][warp] = my_gt;
+        s_warp_cnt[1][warp] = my_eq;
+    }
+    __syncthreads();
+
+    uint32_t out_off = 0u;
+    uint32_t eq_cur = 0u;
+    uint32_t my_take = 0u;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        const uint32_t wg = s_warp_cnt[0][w];
+        const uint32_t we = s_warp_cnt[1][w];
+        const uint32_t take_e =
+            (eq_cur < need_eq) ? ((need_eq - eq_cur < we) ? (need_eq - eq_cur) : we) : 0u;
+        if (w < warp) {
+            out_off += wg + take_e;
+            eq_cur += we;
+        } else if (w == warp) {
+            my_take = wg + take_e;
+            break;
+        }
+    }
+    if (my_take == 0u) return;
+
+    uint32_t w_cnt = 0u;
+    for (int base = b_lo; base < b_hi && w_cnt < my_take; base += 32) {
         const int b = base + lane;
         const bool valid = (b < b_hi);
         const uint32_t key = valid ? float_to_ordered_u32(__ldg(&score_row[b])) : 0u;
-        const bool take = valid && (eq_cnt == need_eq ? (key >= thresh) : (key > thresh));
-        if (valid && key == thresh) ++my_eq;
-        const uint32_t slot = warp_alloc_slot(take, &s_meta[4], lane);
-        if (take) out_row[slot] = b;
+        const bool is_gt = valid && (key > thresh);
+        const bool is_eq = valid && (key == thresh);
+        const uint32_t eq_bal = __ballot_sync(0xFFFFFFFFu, is_eq);
+        const uint32_t eq_rank = eq_cur + static_cast<uint32_t>(__popc(eq_bal & lane_mask));
+        const bool take = is_gt || (is_eq && eq_rank < need_eq);
+        const uint32_t take_bal = __ballot_sync(0xFFFFFFFFu, take);
+        if (take) {
+            s_buf.warp_out[warp][w_cnt + static_cast<uint32_t>(__popc(take_bal & lane_mask))] = b;
+        }
+        w_cnt += static_cast<uint32_t>(__popc(take_bal));
+        eq_cur += static_cast<uint32_t>(__popc(eq_bal));
     }
-    if (eq_cnt == need_eq) return;
-
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        my_eq += __shfl_xor_sync(0xFFFFFFFFu, my_eq, o);
-    }
-    if (lane == 0) s_warp_cnt[warp] = my_eq;
-    __syncthreads();
-
-    uint32_t eq_pos = 0u;
-#pragma unroll
-    for (int w = 0; w < 8; ++w) {
-        if (w < warp) eq_pos += s_warp_cnt[w];
-    }
-    if (eq_pos >= need_eq) return;
-
-    const uint32_t out_eq_base = static_cast<uint32_t>(k) - need_eq;
-    for (int base = b_lo; base < b_hi && eq_pos < need_eq; base += 32) {
-        const int b = base + lane;
-        const bool is_eq =
-            (b < b_hi) && (float_to_ordered_u32(__ldg(&score_row[b])) == thresh);
-        const uint32_t ballot = __ballot_sync(0xFFFFFFFFu, is_eq);
-        const uint32_t rank =
-            eq_pos + static_cast<uint32_t>(__popc(ballot & ((1u << lane) - 1u)));
-        if (is_eq && rank < need_eq) out_row[out_eq_base + rank] = b;
-        eq_pos += static_cast<uint32_t>(__popc(ballot));
+    __syncwarp();
+    for (uint32_t i = static_cast<uint32_t>(lane); i < w_cnt; i += 32u) {
+        out_row[out_off + i] = s_buf.warp_out[warp][i];
     }
 }
 

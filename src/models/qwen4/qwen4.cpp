@@ -288,6 +288,7 @@ void Qwen4Runtime::drain_all() noexcept {
     for (StageState& st : state_->stages) {
         (void)cudaSetDevice(st.spec.device);
         if (st.ple_copy_stream) cuda::drain_teardown(st.ple_copy_stream.get());
+        if (st.aux_stream) cuda::drain_teardown(st.aux_stream.get());
         if (st.stream) cuda::drain_teardown(st.stream.get());
     }
     if (prev >= 0) (void)cudaSetDevice(prev);
@@ -414,6 +415,9 @@ void Qwen4Runtime::bind_drafter(draft::Drafter* drafter) {
 
 void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
     const cuda::ScopedDevice guard(st.spec.device);
+    if (!st.aux_stream) st.aux_stream = cuda::OwnedStream::create(true);
+    if (!st.aux_fork_event) st.aux_fork_event = cuda::Event::create();
+    if (!st.aux_join_event) st.aux_join_event = cuda::Event::create();
     const int iv = full_interval(model_);
     const int ratio =
         model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
@@ -879,6 +883,7 @@ void Qwen4Runtime::reset_state() {
     if (ar_ && !ar_.poll().ok()) {
         for (StageState& st : state_->stages) {
             const cuda::ScopedDevice guard(st.spec.device);
+            if (st.aux_stream) cuda::drain_teardown(st.aux_stream.get());
             cuda::drain_teardown(st.stream.get());
         }
         ar_.recover();

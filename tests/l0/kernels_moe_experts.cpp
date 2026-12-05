@@ -1039,6 +1039,254 @@ bool test_prefill_moe_q8(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
     return ok;
 }
 
+std::vector<float> dequant_q8_0_exact(const ExpertMatrix& raw) {
+    const auto raw_bytes = raw.codes->download();
+    const std::size_t row_bytes =
+        weights::storage_bytes(weights::Storage::q8_0, static_cast<std::size_t>(raw.cols)).value();
+    std::vector<float> out(static_cast<std::size_t>(k_e_alloc) * raw.rows * raw.cols);
+    for (int e = 0; e < k_e_alloc; ++e) {
+        for (int r = 0; r < raw.rows; ++r) {
+            const std::size_t row_idx = static_cast<std::size_t>(e) * raw.rows + r;
+            model::dequant_row_f32(weights::Storage::q8_0, raw_bytes.data() + row_idx * row_bytes,
+                                   raw.cols, &out[row_idx * raw.cols]);
+        }
+    }
+    return out;
+}
+
+bool test_prefill_wgemm_q8_0_uneven(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w13_sp,
+                                    const ExpertMatrix& w2_sp, const ExpertMatrix& w13_raw,
+                                    const ExpertMatrix& w2_raw,
+                                    const std::vector<float>& w13_exact,
+                                    const std::vector<float>& w2_exact,
+                                    weights::GateUpLayout layout, int tokens,
+                                    const moe::Shape& sh) {
+    if (!moe::wgemm_q8_supported(w13_sp.fmt, layout, true, ctx.facts, sh) ||
+        !moe::wgemm_q8_supported(w2_sp.fmt, weights::GateUpLayout::interleaved, false, ctx.facts,
+                                 sh)) {
+        return true;
+    }
+    constexpr int k_uneven[9] = {0, 1, 63, 64, 65, 127, 128, 129, 200};
+    constexpr int k_uneven_sum = 0 + 1 + 63 + 64 + 65 + 127 + 128 + 129 + 200;
+    const int total_pairs = tokens * sh.top_k;
+    SEPPIA_TEST_CHECK(total_pairs >= k_uneven_sum);
+
+    std::vector<int32_t> idx;
+    idx.reserve(static_cast<std::size_t>(total_pairs));
+    for (int e = 0; e < 9; ++e) {
+        idx.insert(idx.end(), static_cast<std::size_t>(k_uneven[e]), e);
+    }
+    idx.insert(idx.end(), static_cast<std::size_t>(total_pairs - k_uneven_sum), 9);
+    for (int i = total_pairs - 1; i > 0; --i) {
+        const int j = static_cast<int>(rng.next() % static_cast<uint64_t>(i + 1));
+        std::swap(idx[static_cast<std::size_t>(i)], idx[static_cast<std::size_t>(j)]);
+    }
+
+    const bool split = (layout == weights::GateUpLayout::split);
+    const weights::Expert ex_sp = make_expert_desc(w13_sp, w2_sp, layout);
+    const weights::Expert ex_raw = make_expert_desc(w13_raw, w2_raw, layout);
+    const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(tokens) * sh.hidden, 0.15);
+
+    DeviceArray<int32_t> d_idx(idx);
+    DeviceArray<uint16_t> d_x(to_bf16(x)),
+        d_act(static_cast<std::size_t>(total_pairs) * sh.inter),
+        d_down(static_cast<std::size_t>(total_pairs) * sh.hidden),
+        d_act_raw(static_cast<std::size_t>(total_pairs) * sh.inter),
+        d_down_raw(static_cast<std::size_t>(total_pairs) * sh.hidden);
+    DeviceArray<int8_t> d_x_i8(static_cast<std::size_t>(tokens) * sh.hidden),
+        d_act_i8(static_cast<std::size_t>(total_pairs) * sh.inter);
+    DeviceArray<float> d_x_ds(static_cast<std::size_t>(tokens) * (sh.hidden / 32) * 2),
+        d_act_ds(static_cast<std::size_t>(total_pairs) * (sh.inter / 32) * 2);
+
+    const moe::WorkspaceBytes wb = moe::workspace_bytes(ctx.facts, ctx.paths, 8, tokens, sh);
+    DeviceArray<uint8_t> scratch(wb.scratch_bytes);
+    DeviceArray<uint32_t> counters(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64));
+    moe::Workspace ws{scratch.get(), scratch.bytes(), counters.get(), counters.bytes()};
+    const moe::RouteWork work = moe::bind_route_work(ws, tokens, sh);
+
+    moe::route(d_idx.get(), tokens, work, ctx.stream.get());
+    moe::quantize_q8(d_x.get(), tokens, sh.hidden, d_x_i8.get(), d_x_ds.get(), ctx.stream.get());
+    moe::wgemm_gate_up_q8(ex_sp, d_x_i8.get(), d_x_ds.get(), tokens, work, d_act.get(), ctx.facts,
+                          ctx.stream.get());
+    moe::quantize_q8(d_act.get(), total_pairs, sh.inter, d_act_i8.get(), d_act_ds.get(),
+                     ctx.stream.get());
+    moe::wgemm_down_q8(ex_sp, d_act_i8.get(), d_act_ds.get(), tokens, work, d_down.get(), ctx.facts,
+                       ctx.stream.get());
+    moe::wgemm_gate_up_q8(ex_raw, d_x_i8.get(), d_x_ds.get(), tokens, work, d_act_raw.get(),
+                          ctx.facts, ctx.stream.get());
+    moe::wgemm_down_q8(ex_raw, d_act_i8.get(), d_act_ds.get(), tokens, work, d_down_raw.get(),
+                       ctx.facts, ctx.stream.get());
+    ctx.sync();
+
+    int nt = 0;
+    CUDA_CHECK(cudaMemcpy(&nt, work.tiles_n, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    std::vector<moe::TileDesc> tiles(static_cast<std::size_t>(nt));
+    if (nt > 0) {
+        CUDA_CHECK(cudaMemcpy(tiles.data(), work.tiles, tiles.size() * sizeof(moe::TileDesc),
+                              cudaMemcpyDeviceToHost));
+    }
+    std::vector<int32_t> ptok(static_cast<std::size_t>(total_pairs)),
+        pdst(static_cast<std::size_t>(total_pairs));
+    CUDA_CHECK(cudaMemcpy(ptok.data(), work.pair_token, ptok.size() * sizeof(int32_t),
+                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(pdst.data(), work.pair_dst, pdst.size() * sizeof(int32_t),
+                          cudaMemcpyDeviceToHost));
+
+    std::vector<int> exp_begin(static_cast<std::size_t>(sh.experts), -1);
+    std::vector<int> exp_count(static_cast<std::size_t>(sh.experts), 0);
+    bool ok = true;
+    for (const auto& tl : tiles) {
+        if (tl.expert < 0 || tl.expert >= sh.experts || tl.pairs <= 0 || tl.pairs > work.tile_rows) {
+            ok = false;
+            continue;
+        }
+        const auto ei = static_cast<std::size_t>(tl.expert);
+        if (exp_begin[ei] < 0) {
+            exp_begin[ei] = tl.pair_begin;
+        } else if (tl.pair_begin != exp_begin[ei] + exp_count[ei]) {
+            ok = false;
+        }
+        exp_count[ei] += tl.pairs;
+    }
+    for (int e = 0; e < 9; ++e) {
+        if (exp_count[static_cast<std::size_t>(e)] != k_uneven[e]) ok = false;
+    }
+    if (exp_count[9] != total_pairs - k_uneven_sum) ok = false;
+    for (int e = 10; e < sh.experts; ++e) {
+        if (exp_count[static_cast<std::size_t>(e)] != 0) ok = false;
+    }
+
+    const auto x_i8 = d_x_i8.download();
+    const auto x_ds = d_x_ds.download();
+    const auto act_i8 = d_act_i8.download();
+    const auto act_ds = d_act_ds.download();
+    const auto act_g = bf16_download(d_act);
+    const auto down_g = bf16_download(d_down);
+    const auto act_raw_g = bf16_download(d_act_raw);
+    const auto down_raw_g = bf16_download(d_down_raw);
+
+    auto pair_stats = [](const std::vector<float>& a, const std::vector<float>& b, double& rel_l2,
+                         double& max_abs) {
+        double num = 0.0;
+        double den = 0.0;
+        max_abs = 0.0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const double av = static_cast<double>(a[i]);
+            const double bv = static_cast<double>(b[i]);
+            const double d = av - bv;
+            num += d * d;
+            den += bv * bv;
+            max_abs = std::max(max_abs, std::fabs(d));
+        }
+        rel_l2 = std::sqrt(num / std::max(1e-30, den));
+    };
+
+    double l2_sp_up = 0.0;
+    double max_sp_up = 0.0;
+    double l2_sp_dn = 0.0;
+    double max_sp_dn = 0.0;
+    pair_stats(act_g, act_raw_g, l2_sp_up, max_sp_up);
+    pair_stats(down_g, down_raw_g, l2_sp_dn, max_sp_dn);
+
+    const int h_blk = sh.hidden / 32;
+    const int i_blk = sh.inter / 32;
+    std::vector<double> act_ref;
+    std::vector<double> dn_ref;
+    std::vector<float> act_got;
+    std::vector<float> dn_got;
+    double max_abs_up = 0.0;
+    double max_abs_dn = 0.0;
+
+    for (int e = 1; e < k_e_alloc; ++e) {
+        const int cnt = exp_count[static_cast<std::size_t>(e)];
+        if (cnt <= 0) continue;
+        const int base_pp = exp_begin[static_cast<std::size_t>(e)];
+        const int probes[11] = {0, 1, 62, 63, 64, 65, 126, 127, 128, 199, cnt - 1};
+        std::vector<int> locals;
+        for (int p : probes) {
+            if (p >= 0 && p < cnt &&
+                std::find(locals.begin(), locals.end(), p) == locals.end()) {
+                locals.push_back(p);
+            }
+        }
+        for (int loc : locals) {
+            const int pp = base_pp + loc;
+            const int tok = ptok[static_cast<std::size_t>(pp)];
+            const int dst = pdst[static_cast<std::size_t>(pp)];
+            for (int i = 0; i < sh.inter; i += 5) {
+                const int gr = split ? i : (2 * i);
+                const int ur = split ? (sh.inter + i) : (2 * i + 1);
+                const float* grow =
+                    &w13_exact[(static_cast<std::size_t>(e) * 2 * sh.inter + gr) * sh.hidden];
+                const float* urow =
+                    &w13_exact[(static_cast<std::size_t>(e) * 2 * sh.inter + ur) * sh.hidden];
+                double g = 0.0;
+                double u = 0.0;
+                for (int b = 0; b < h_blk; ++b) {
+                    const double dx =
+                        static_cast<double>(x_ds[(static_cast<std::size_t>(tok) * h_blk + b) * 2]);
+                    double gb = 0.0;
+                    double ub = 0.0;
+                    for (int j = 0; j < 32; ++j) {
+                        const int h = b * 32 + j;
+                        const double qv =
+                            static_cast<double>(x_i8[static_cast<std::size_t>(tok) * sh.hidden + h]);
+                        gb += static_cast<double>(grow[h]) * qv;
+                        ub += static_cast<double>(urow[h]) * qv;
+                    }
+                    g += gb * dx;
+                    u += ub * dx;
+                }
+                const double gr_bf = rbf(g);
+                const double ur_bf = rbf(u);
+                const double ref_v = (gr_bf / (1.0 + std::exp(-gr_bf))) * ur_bf;
+                const float got_v = act_g[static_cast<std::size_t>(pp) * sh.inter + i];
+                act_ref.push_back(ref_v);
+                act_got.push_back(got_v);
+                max_abs_up = std::max(max_abs_up, std::fabs(static_cast<double>(got_v) - ref_v));
+            }
+            for (int c = 0; c < sh.hidden; c += 7) {
+                const float* drow =
+                    &w2_exact[(static_cast<std::size_t>(e) * sh.hidden + c) * sh.inter];
+                double y = 0.0;
+                for (int b = 0; b < i_blk; ++b) {
+                    const double da = static_cast<double>(
+                        act_ds[(static_cast<std::size_t>(pp) * i_blk + b) * 2]);
+                    double yb = 0.0;
+                    for (int j = 0; j < 32; ++j) {
+                        const int i = b * 32 + j;
+                        const double qv = static_cast<double>(
+                            act_i8[static_cast<std::size_t>(pp) * sh.inter + i]);
+                        yb += static_cast<double>(drow[i]) * qv;
+                    }
+                    y += yb * da;
+                }
+                const float got_v = down_g[static_cast<std::size_t>(dst) * sh.hidden + c];
+                dn_ref.push_back(y);
+                dn_got.push_back(got_v);
+                max_abs_dn = std::max(max_abs_dn, std::fabs(static_cast<double>(got_v) - y));
+            }
+        }
+    }
+
+    const double l2_up = calc_rel_l2(act_got, act_ref);
+    const double l2_dn = calc_rel_l2(dn_got, dn_ref);
+    const bool ok_up =
+        std::isfinite(l2_up) && std::isfinite(max_abs_up) && l2_up < 5e-3 && max_abs_up < 1e-2;
+    const bool ok_dn =
+        std::isfinite(l2_dn) && std::isfinite(max_abs_dn) && l2_dn < 5e-3 && max_abs_dn < 1e-2;
+    const bool ok_sp = std::isfinite(l2_sp_up) && std::isfinite(l2_sp_dn) && l2_sp_up < 1e-6 &&
+                       max_sp_up < 1e-6 && l2_sp_dn < 1e-6 && max_sp_dn < 1e-6;
+    ok &= ok_up && ok_dn && ok_sp;
+    const int avg_pairs = (tokens * sh.top_k + sh.experts - 1) / sh.experts;
+    std::printf(
+        "%s wgemm_q8_0 uneven (%s i=%d T=%d avg=%d): up(l2=%.5f max=%.5f) down(l2=%.5f max=%.5f) "
+        "sp_vs_raw(up=%.6f dn=%.6f)\n",
+        ok ? "PASS" : "FAIL", split ? "split" : "interleaved", sh.inter, tokens, avg_pairs, l2_up,
+        max_abs_up, l2_dn, max_abs_dn, l2_sp_up, l2_sp_dn);
+    return ok;
+}
+
 bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w13,
                                const ExpertMatrix& w2, weights::GateUpLayout layout, int m,
                                const moe::Shape& sh = moe::Shape::from(ModelConfig::qwen4_35b_a3b()),
@@ -1742,6 +1990,28 @@ int main() {
                 ok &= test_prefill_moe_q8(ctx, q8_sp_rng, q4_w13_q8_256_sp, q4_w2_q8_256_sp,
                                           weights::GateUpLayout::interleaved, tokens, k_q4_256,
                                           &q4_w13_q8_256_raw, &q4_w2_q8_256_raw);
+            }
+            {
+                const std::vector<float> q4_w13_q8_exact = dequant_q8_0_exact(q4_w13_q8_raw);
+                const std::vector<float> q4_w2_q8_exact = dequant_q8_0_exact(q4_w2_q8_raw);
+                const std::vector<float> q4_w13_q8_256_exact =
+                    dequant_q8_0_exact(q4_w13_q8_256_raw);
+                const std::vector<float> q4_w2_q8_256_exact = dequant_q8_0_exact(q4_w2_q8_256_raw);
+                for (int tokens : {768, 2048}) {
+                    for (const auto layout :
+                         {weights::GateUpLayout::split, weights::GateUpLayout::interleaved}) {
+                        ok &= test_prefill_wgemm_q8_0_uneven(
+                            ctx, q8_sp_rng, q4_w13_q8_sp, q4_w2_q8_sp, q4_w13_q8_raw, q4_w2_q8_raw,
+                            q4_w13_q8_exact, q4_w2_q8_exact, layout, tokens, k_q4);
+                    }
+                }
+                for (const auto layout :
+                     {weights::GateUpLayout::split, weights::GateUpLayout::interleaved}) {
+                    ok &= test_prefill_wgemm_q8_0_uneven(
+                        ctx, q8_sp_rng, q4_w13_q8_256_sp, q4_w2_q8_256_sp, q4_w13_q8_256_raw,
+                        q4_w2_q8_256_raw, q4_w13_q8_256_exact, q4_w2_q8_256_exact, layout, 2048,
+                        k_q4_256);
+                }
             }
             {
                 const int m = 4;

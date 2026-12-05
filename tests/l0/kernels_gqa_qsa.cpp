@@ -1642,16 +1642,11 @@ void test_qsa_select_topk_exact(const GpuContext& gpu, uint64_t seed) {
                 got_sel.data() + static_cast<std::size_t>(mi) * k_top;
             for (int i = exp_k; i < k_top; ++i) SEPPIA_TEST_EQ(row[i], -1);
 
-            std::vector<int32_t> got_sorted(row, row + exp_k);
-            std::sort(got_sorted.begin(), got_sorted.end());
             for (int i = 0; i < exp_k; ++i) {
-                SEPPIA_TEST_CHECK(got_sorted[static_cast<std::size_t>(i)] >= 0 &&
-                                  got_sorted[static_cast<std::size_t>(i)] < n_vis);
-                if (i > 0) {
-                    SEPPIA_TEST_CHECK(got_sorted[static_cast<std::size_t>(i)] >
-                                      got_sorted[static_cast<std::size_t>(i - 1)]);
-                }
+                SEPPIA_TEST_CHECK(row[i] >= 0 && row[i] < n_vis);
+                if (i > 0) SEPPIA_TEST_CHECK(row[i] > row[i - 1]);
             }
+            const std::vector<int32_t> got_row_vec(row, row + exp_k);
 
             std::vector<std::pair<float, int32_t>> ref;
             ref.reserve(static_cast<std::size_t>(n_vis));
@@ -1670,7 +1665,7 @@ void test_qsa_select_topk_exact(const GpuContext& gpu, uint64_t seed) {
                     ref[static_cast<std::size_t>(i)].second;
             }
             std::sort(ref_sorted.begin(), ref_sorted.end());
-            SEPPIA_TEST_CHECK(got_sorted == ref_sorted);
+            SEPPIA_TEST_CHECK(got_row_vec == ref_sorted);
         }
         std::printf("  qsa_select_topk %-24s m=%d n=%d: exact\n", label, m, max_blocks);
     };
@@ -1751,6 +1746,360 @@ void test_qsa_select_topk_exact(const GpuContext& gpu, uint64_t seed) {
         }
         verify_case("batch_m8_straddle", s, k_m, k_n, static_cast<int64_t>(k_top) * k_r - 4, true);
     }
+}
+
+void test_qsa_select_topk_determinism(const GpuContext& gpu, uint64_t seed) {
+    Rng rng(seed);
+    constexpr int k_top = 512;
+    constexpr int k_r = 4;
+    constexpr int k_m = 8;
+    constexpr int k_repeats = 10;
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    auto canonical_score = [](float x) noexcept -> float { return x == 0.0f ? 0.0f : x; };
+
+    auto verify_det = [&](const char* label, const std::vector<float>& scores, int n_blocks) {
+        const int64_t pos0 = static_cast<int64_t>(n_blocks) * k_r - k_m;
+        DeviceArray<float> d_scores(scores);
+        DeviceArray<int32_t> d_sel(static_cast<std::size_t>(k_m) * k_top);
+        DeviceArray<int32_t> d_cnt(k_m);
+        DeviceArray<int64_t> d_pos(std::vector<int64_t>{pos0});
+        const std::vector<int32_t> poison(static_cast<std::size_t>(k_m) * k_top, -777);
+
+        attn::QsaSelectTopk args{};
+        args.scores = d_scores.get();
+        args.m = k_m;
+        args.compress_ratio = k_r;
+        args.top_blocks = k_top;
+        args.pos_dev = d_pos.get();
+        args.max_blocks = n_blocks;
+        args.selected_blocks = d_sel.get();
+        args.selected_counts = d_cnt.get();
+
+        std::vector<int32_t> run0;
+        std::vector<int32_t> cnt0;
+        for (int rep = 0; rep < k_repeats; ++rep) {
+            d_sel.upload(poison);
+            attn::qsa_select_topk(args, gpu.stream.get());
+            gpu.sync();
+            const auto got = d_sel.download();
+            const auto cnt = d_cnt.download();
+            if (rep == 0) {
+                run0 = got;
+                cnt0 = cnt;
+            } else {
+                SEPPIA_TEST_CHECK(got == run0);
+                SEPPIA_TEST_CHECK(cnt == cnt0);
+            }
+        }
+
+        for (int mi = 0; mi < k_m; ++mi) {
+            const int n_vis = std::min(n_blocks, static_cast<int>((pos0 + mi + 1) / k_r));
+            const int exp_k = std::min(n_vis, k_top);
+            SEPPIA_TEST_EQ(cnt0[static_cast<std::size_t>(mi)], exp_k);
+            const int32_t* const row = run0.data() + static_cast<std::size_t>(mi) * k_top;
+            for (int i = 0; i < exp_k; ++i) {
+                SEPPIA_TEST_CHECK(row[i] >= 0 && row[i] < n_vis);
+                if (i > 0) SEPPIA_TEST_CHECK(row[i] > row[i - 1]);
+            }
+            for (int i = exp_k; i < k_top; ++i) SEPPIA_TEST_EQ(row[i], -1);
+
+            if (mi == 0 || mi == k_m - 1) {
+                std::vector<std::pair<float, int32_t>> ref;
+                ref.reserve(static_cast<std::size_t>(n_vis));
+                const float* const srow =
+                    scores.data() + static_cast<std::size_t>(mi) * n_blocks;
+                for (int b = 0; b < n_vis; ++b) {
+                    ref.emplace_back(canonical_score(srow[b]), static_cast<int32_t>(b));
+                }
+                std::sort(ref.begin(), ref.end(), [](const auto& a, const auto& b) {
+                    if (a.first != b.first) return a.first > b.first;
+                    return a.second < b.second;
+                });
+                std::vector<int32_t> ref_asc(static_cast<std::size_t>(exp_k));
+                for (int i = 0; i < exp_k; ++i) {
+                    ref_asc[static_cast<std::size_t>(i)] = ref[static_cast<std::size_t>(i)].second;
+                }
+                std::sort(ref_asc.begin(), ref_asc.end());
+                SEPPIA_TEST_CHECK(std::vector<int32_t>(row, row + exp_k) == ref_asc);
+            }
+        }
+        std::printf("  qsa_select_topk_det %-20s n=%d m=%d x%d: bit-exact ascending\n", label,
+                    n_blocks, k_m, k_repeats);
+    };
+
+    for (int n : {3614, 14457, 65536}) {
+        const std::size_t total = static_cast<std::size_t>(k_m) * n;
+        {
+            std::vector<float> s(total, 1.0f);
+            for (int mi = 0; mi < k_m; ++mi) {
+                for (int i = 0; i < k_top; ++i) {
+                    const int idx = i * 7 + mi;
+                    s[static_cast<std::size_t>(mi) * n + idx] = 32.0f;
+                }
+            }
+            verify_det("branch_a_exact_cut", s, n);
+        }
+        {
+            std::vector<float> s(total);
+            for (std::size_t i = 0; i < total; ++i) {
+                s[i] = (i % 7 == 0) ? 0.0f : static_cast<float>(rng.uniform(0.0, 16.0));
+            }
+            verify_det("branch_b_random", s, n);
+        }
+        {
+            std::vector<float> s(total, -10.0f);
+            for (int mi = 0; mi < k_m; ++mi) {
+                const int n_vis = std::min(
+                    n, static_cast<int>((static_cast<int64_t>(n) * k_r - k_m + mi + 1) / k_r));
+                float* const row = s.data() + static_cast<std::size_t>(mi) * n;
+                for (int i = 0; i < 300; ++i) {
+                    row[i * 11 + mi] = 5.0f + 0.001f * static_cast<float>(i);
+                }
+                int placed = 0;
+                for (int i = n_vis - 1; i >= 0 && placed < 400; --i) {
+                    if (row[i] < 0.0f) {
+                        row[i] = 2.25f;
+                        ++placed;
+                    }
+                }
+            }
+            verify_det("branch_b_ties", s, n);
+        }
+        {
+            std::vector<float> s(total);
+            for (std::size_t i = 0; i < total; ++i) {
+                const uint32_t bits =
+                    0x3F800000u | (static_cast<uint32_t>(rng.next()) & 0x000FFFFFu);
+                float v = 0.0f;
+                std::memcpy(&v, &bits, sizeof(float));
+                s[i] = v;
+            }
+            verify_det("branch_c_overflow", s, n);
+        }
+        {
+            std::vector<float> s(total, (n == 65536) ? neg_inf : 1.5f);
+            verify_det("branch_c_all_ties", s, n);
+        }
+    }
+}
+
+void test_gqa_prefill_sparse_1w_parity(const GpuContext& gpu, uint64_t seed) {
+    auto run_case = [&](kv::Format fmt, int kv_len, int pos0, int tokens, int budget,
+                        int compress_ratio, int q_heads, int kv_heads, bool with_gate,
+                        bool interleaved_gate, bool inject_invalid, bool check_decode,
+                        uint64_t cseed) {
+        Rng rng(cseed);
+        const attn::GqaShape shape{.q_heads = q_heads, .kv_heads = kv_heads, .head_dim = k_d};
+        const int top_blocks = budget / compress_ratio;
+        const int gate_hs = interleaved_gate ? (2 * k_d) : k_d;
+        const int gate_rs = q_heads * gate_hs;
+
+        const auto k_all =
+            randn_bf16(rng, static_cast<std::size_t>(kv_len) * kv_heads * k_d, 0.5);
+        const auto v_all =
+            randn_bf16(rng, static_cast<std::size_t>(kv_len) * kv_heads * k_d, 0.5);
+        const auto q_pre =
+            randn_bf16(rng, static_cast<std::size_t>(tokens) * q_heads * k_d, 0.5);
+        std::vector<float> gate_buf;
+        if (with_gate) {
+            gate_buf = randn_bf16(rng, static_cast<std::size_t>(tokens) * gate_rs, 1.0);
+        }
+
+        std::vector<int32_t> sel_blocks(static_cast<std::size_t>(tokens) * top_blocks, -1);
+        std::vector<std::vector<int>> sparse_keys(static_cast<std::size_t>(tokens));
+        for (int qi = 0; qi < tokens; ++qi) {
+            const int ctx_qi = std::min(pos0 + qi + 1, kv_len);
+            const int n_pool = ctx_qi / compress_ratio;
+            int32_t* const row = sel_blocks.data() + static_cast<std::size_t>(qi) * top_blocks;
+            const int n_valid =
+                std::min(n_pool, inject_invalid ? std::max(1, top_blocks - 6) : top_blocks);
+            std::vector<int32_t> pool(static_cast<std::size_t>(n_pool));
+            std::iota(pool.begin(), pool.end(), 0);
+            for (int j = 0; j < n_valid; ++j) {
+                const std::size_t pick =
+                    static_cast<std::size_t>(j) +
+                    static_cast<std::size_t>(rng.next() % static_cast<uint64_t>(n_pool - j));
+                std::swap(pool[static_cast<std::size_t>(j)], pool[pick]);
+            }
+            std::vector<int32_t> chosen(pool.begin(),
+                                        pool.begin() + static_cast<std::ptrdiff_t>(n_valid));
+            if (!inject_invalid) std::sort(chosen.begin(), chosen.end());
+            for (int j = 0; j < n_valid; ++j) row[j] = chosen[static_cast<std::size_t>(j)];
+            if (inject_invalid && n_valid < top_blocks) {
+                int j = n_valid;
+                if (j < top_blocks) row[j++] = -1;
+                if (j < top_blocks) row[j++] = n_pool;
+                if (j < top_blocks) row[j++] = n_pool + 3;
+                while (j < top_blocks) row[j++] = -1;
+                std::vector<int32_t> row_vec(row, row + top_blocks);
+                shuffle_i32(rng, row_vec);
+                std::copy(row_vec.begin(), row_vec.end(), row);
+            }
+
+            if (ctx_qi <= budget) {
+                sparse_keys[static_cast<std::size_t>(qi)].resize(static_cast<std::size_t>(ctx_qi));
+                std::iota(sparse_keys[static_cast<std::size_t>(qi)].begin(),
+                          sparse_keys[static_cast<std::size_t>(qi)].end(), 0);
+            } else {
+                for (int j = 0; j < top_blocks; ++j) {
+                    const int blk = row[j];
+                    if (blk >= 0 && blk < n_pool) {
+                        for (int r = 0; r < compress_ratio; ++r) {
+                            sparse_keys[static_cast<std::size_t>(qi)].push_back(
+                                blk * compress_ratio + r);
+                        }
+                    }
+                }
+                for (int t = n_pool * compress_ratio; t < ctx_qi; ++t) {
+                    sparse_keys[static_cast<std::size_t>(qi)].push_back(t);
+                }
+            }
+        }
+
+        DeviceArray<uint16_t> d_k(to_bf16(k_all));
+        DeviceArray<uint16_t> d_v(to_bf16(v_all));
+        DeviceArray<uint16_t> d_q(to_bf16(q_pre));
+        DeviceArray<uint16_t> d_gate(with_gate ? to_bf16(gate_buf) : std::vector<uint16_t>{});
+        DeviceArray<int32_t> d_sel(sel_blocks);
+        DeviceArray<uint16_t> d_out_pre(static_cast<std::size_t>(tokens) * q_heads * k_d);
+
+        PackedKv kv_buf(fmt, kv_len, kv_heads, k_d);
+        constexpr int k_pack_chunk = 4096;
+        for (int off = 0; off < kv_len; off += k_pack_chunk) {
+            const int n = std::min(k_pack_chunk, kv_len - off);
+            attn::GqaPackKv pk{};
+            pk.format = fmt;
+            pk.k = d_k.get() + static_cast<std::size_t>(off) * kv_heads * k_d;
+            pk.v = d_v.get() + static_cast<std::size_t>(off) * kv_heads * k_d;
+            pk.tokens = n;
+            pk.pos0 = off;
+            pk.shape = shape;
+            kv_buf.bind(pk);
+            attn::gqa_pack_kv(pk, gpu.stream.get());
+        }
+
+        attn::GqaPrefill pre{};
+        pre.q = d_q.get();
+        pre.gate = with_gate ? (d_gate.get() + (interleaved_gate ? k_d : 0)) : nullptr;
+        pre.gate_head_stride = with_gate ? gate_hs : 0;
+        pre.gate_row_stride = with_gate ? gate_rs : 0;
+        pre.format = fmt;
+        kv_buf.bind(pre);
+        pre.tokens = tokens;
+        pre.pos0 = pos0;
+        pre.kv_len = kv_len;
+        pre.selected_blocks = d_sel.get();
+        pre.top_blocks = top_blocks;
+        pre.compress_ratio = compress_ratio;
+        pre.budget_tokens = budget;
+        pre.out = d_out_pre.get();
+        pre.shape = shape;
+        attn::gqa_prefill(pre, gpu.stream.get());
+
+        const std::size_t ws_b =
+            kv::is_sealed(fmt) ? attn::gqa_prefill_scratch_bytes(fmt, kv_len, shape) : 0;
+        DeviceArray<uint8_t> d_ws(ws_b);
+        DeviceArray<uint16_t> d_out_ws(
+            kv::is_sealed(fmt) ? (static_cast<std::size_t>(tokens) * q_heads * k_d) : 0);
+        if (kv::is_sealed(fmt)) {
+            SEPPIA_TEST_CHECK(ws_b > 0);
+            pre.scratch = d_ws.get();
+            pre.scratch_bytes = ws_b;
+            pre.out = d_out_ws.get();
+            attn::gqa_prefill(pre, gpu.stream.get());
+        }
+
+        const int m_dec = std::min(tokens, 8);
+        const std::size_t dec_ws_b =
+            check_decode ? attn::gqa_decode_scratch_bytes(m_dec, shape) : 0;
+        DeviceArray<uint8_t> d_dec_ws(dec_ws_b);
+        DeviceArray<uint16_t> d_out_dec(
+            check_decode ? (static_cast<std::size_t>(m_dec) * q_heads * k_d) : 0);
+        if (check_decode) {
+            attn::GqaDecode dec{};
+            dec.q = d_q.get() + static_cast<std::size_t>(tokens - m_dec) * q_heads * k_d;
+            dec.gate = with_gate
+                           ? (d_gate.get() + static_cast<std::size_t>(tokens - m_dec) * gate_rs +
+                              (interleaved_gate ? k_d : 0))
+                           : nullptr;
+            dec.gate_head_stride = with_gate ? gate_hs : 0;
+            dec.gate_row_stride = with_gate ? gate_rs : 0;
+            dec.m = m_dec;
+            dec.format = fmt;
+            kv_buf.bind(dec);
+            dec.pos0 = pos0 + tokens - m_dec;
+            dec.max_ctx_tokens = kv_len;
+            dec.selected_blocks =
+                d_sel.get() + static_cast<std::size_t>(tokens - m_dec) * top_blocks;
+            dec.top_blocks = top_blocks;
+            dec.compress_ratio = compress_ratio;
+            dec.budget_tokens = budget;
+            dec.scratch = d_dec_ws.get();
+            dec.scratch_bytes = dec_ws_b;
+            dec.out = d_out_dec.get();
+            dec.shape = shape;
+            attn::gqa_decode(dec, gpu.stream.get());
+        }
+        gpu.sync();
+
+        if (kv::is_sealed(fmt)) {
+            SEPPIA_TEST_CHECK(d_out_pre.download() == d_out_ws.download());
+        }
+
+        std::vector<float> gate_slice;
+        if (with_gate) {
+            gate_slice.assign(gate_buf.begin() + (interleaved_gate ? k_d : 0), gate_buf.end());
+        }
+        const auto ref = cpu_gqa_ref(q_pre, k_all, v_all, with_gate ? &gate_slice : nullptr,
+                                     gate_hs, gate_rs, tokens, pos0, q_heads, kv_heads, k_d,
+                                     &sparse_keys);
+        const auto got_pre = bf16_download(d_out_pre);
+        const double rel = rel_l2_err(got_pre, ref);
+        const double cos = cosine_sim(got_pre, ref);
+        if (fmt == kv::Format::bf16) {
+            SEPPIA_TEST_CHECK(rel < 5e-3);
+            SEPPIA_TEST_CHECK(cos > 0.99999);
+        } else {
+            check_gqa_accuracy(fmt, rel, cos);
+        }
+
+        double pre_dec_diff = 0.0;
+        if (check_decode) {
+            const auto got_dec = bf16_download(d_out_dec);
+            const std::vector<float> pre_tail(
+                got_pre.begin() + static_cast<std::ptrdiff_t>(tokens - m_dec) * q_heads * k_d,
+                got_pre.end());
+            pre_dec_diff = max_abs_diff_f32(pre_tail, got_dec);
+            SEPPIA_TEST_CHECK(pre_dec_diff < 2e-3);
+        }
+        std::printf(
+            "  gqa_sparse_1w_%s kv=%d T=%d r=%d gqa=%d gate=%d inv=%d: rel=%.5f cos=%.6f "
+            "pre_vs_dec=%.5f\n",
+            std::string(kv::name_of(fmt)).c_str(), kv_len, tokens, compress_ratio,
+            q_heads / kv_heads, with_gate ? (interleaved_gate ? 2 : 1) : 0,
+            inject_invalid ? 1 : 0, rel, cos, pre_dec_diff);
+    };
+
+    run_case(kv::Format::bf16, 2056, 2040, 16, 2048, 4, k_hq, k_hkv, true, true, true, true,
+             seed + 1);
+    run_case(kv::Format::bf16, 4096, 4081, 15, 2048, 4, k_hq, k_hkv, false, false, true, true,
+             seed + 2);
+    run_case(kv::Format::bf16, 4099, 4083, 16, 2048, 4, k_hq, k_hkv, true, false, false, true,
+             seed + 3);
+    run_case(kv::Format::bf16, 20480, 20464, 16, 2048, 4, k_hq, k_hkv, true, true, true, true,
+             seed + 4);
+    run_case(kv::Format::bf16, 2056, 2048, 8, 260, 4, 24, 2, true, false, true, true, seed + 5);
+    run_case(kv::Format::bf16, 2055, 2047, 8, 512, 2, k_hq, k_hkv, true, true, true, true,
+             seed + 6);
+
+    run_case(kv::Format::seal42, 2056, 2040, 16, 2048, 4, k_hq, k_hkv, true, true, true, true,
+             seed + 11);
+    run_case(kv::Format::seal42, 4096, 4080, 16, 2048, 4, k_hq, k_hkv, false, false, false, true,
+             seed + 12);
+    run_case(kv::Format::seal42, 20480, 20464, 16, 2048, 4, k_hq, k_hkv, true, false, true, true,
+             seed + 13);
+    run_case(kv::Format::seal42, 2055, 2047, 8, 512, 2, k_hq, k_hkv, true, false, false, true,
+             seed + 14);
 }
 
 template <class Fn>
@@ -2001,8 +2350,10 @@ int main(int argc, char** argv) {
 
     test_gqa_sparse_union_parity(gpu);
     test_gqa_prefill_seal42_long_ctx(gpu, 601);
+    test_gqa_prefill_sparse_1w_parity(gpu, 650);
     test_qsa_score_tc_small_m(gpu, 701);
     test_qsa_select_topk_exact(gpu, 801);
+    test_qsa_select_topk_determinism(gpu, 850);
 
     std::printf("PASS: kernels_gqa_qsa\n");
     return 0;

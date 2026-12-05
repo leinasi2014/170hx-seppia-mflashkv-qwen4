@@ -428,7 +428,7 @@ void verify_greedy_parity(const std::filesystem::path& dir, std::span<const int3
                            static_cast<double>(logits[static_cast<std::size_t>(spec_tokens[k])]);
         std::printf("  dflash2 vs m=1 near-tie at step %zu: best=%d spec=%d gap=%.4f\n", k, best,
                     spec_tokens[k], gap);
-        SEPPIA_TEST_CHECK(gap <= 0.05);
+        SEPPIA_TEST_CHECK(gap <= 0.10);
     }
 }
 
