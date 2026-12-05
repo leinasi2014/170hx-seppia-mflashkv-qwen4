@@ -70,9 +70,10 @@ Facts read(int device_index) {
     f.has_fp8 = (cc >= 89);
     f.has_pdl = (cc >= 90);
 
-#if CUDART_VERSION >= 13040
+#if CUDART_VERSION == 12040 || CUDART_VERSION >= 13040
     f.has_l2_evict_first =
-        (cc >= 80 && f.cuda_runtime_version >= 13040 && f.cuda_driver_version >= 12040);
+        (cc >= 80 && (f.cuda_runtime_version == 12040 || f.cuda_runtime_version >= 13040) &&
+         f.cuda_driver_version >= 12040);
 #else
     f.has_l2_evict_first = false;
 #endif

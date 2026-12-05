@@ -1258,6 +1258,12 @@ int main() {
                 ok &= test_gemv_bf16(ctx, rng, m, 128, 4096, fmt);
                 ok &= test_gemv_bf16(ctx, rng, m, 2048, 256, fmt);
             }
+            for (int m : {1, 2, 3, 4, 8}) {
+                ok &= test_gemv_bf16(ctx, rng, m, 260, 8192, fmt);
+                ok &= test_gemv_bf16(ctx, rng, m, 256, 8192, fmt);
+            }
+            ok &= test_gemv(ctx, rng, 1, 260, 8192, fmt);
+            ok &= test_gemv(ctx, rng, 8, 260, 8192, fmt);
         }
         for (int m : {1, 2, 4, 8}) ok &= test_router_softmax(ctx, rng, m, 2048, 256, 8, false);
         ok &= test_router_softmax(ctx, rng, 2, 2048, 256, 8, true);
@@ -1271,11 +1277,12 @@ int main() {
         }
         ok &= test_router_softmax_fused(ctx, rng, 2, true, true);
 
-        for (int m : {1, 8}) {
+        for (int m : {1, 4, 8}) {
             ok &= test_q8_split_plane(ctx, rng, m, 256, 256);
             ok &= test_q8_split_plane(ctx, rng, m, 512, 2048);
             ok &= test_q8_split_plane(ctx, rng, m, 260, 8192);
             ok &= test_q8_split_plane(ctx, rng, m, 2048, 512);
+            ok &= test_q8_split_plane(ctx, rng, m, 2048, 2048);
             ok &= test_q8_split_plane(ctx, rng, m, 2048, 4096);
             ok &= test_q8_split_plane(ctx, rng, m, 1, 2048);
             ok &= test_gemv_bf16_prepared(ctx, rng, m, 2048);

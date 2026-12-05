@@ -1,6 +1,7 @@
 #include "kernels/common/topk.cuh"
 #include "kernels/dense/reduce.cuh"
 #include "core/cuda/memory.h"
+#include "core/cuda/stream.h"
 #include "kernels/dense/weight_tile.cuh"
 #include <array>
 #include <atomic>
@@ -337,11 +338,14 @@ __device__ __forceinline__ float dot_vec_weights(const float (&wf)[Epc], const _
         float xf_lo[8], xf_hi[8];
         unpack_bf16x8(load_x_u4(xm), xf_lo);
         unpack_bf16x8(load_x_u4(xm + 8), xf_hi);
+        float a0 = acc;
+        float a1 = 0.0f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            acc = fmaf(wf[j], xf_lo[j], acc);
-            acc = fmaf(wf[8 + j], xf_hi[j], acc);
+            a0 = fmaf(wf[j], xf_lo[j], a0);
+            a1 = fmaf(wf[8 + j], xf_hi[j], a1);
         }
+        acc = a0 + a1;
     } else {
         float xf[8];
         unpack_bf16x8(load_x_u4(xm), xf);
@@ -672,6 +676,152 @@ gemv_topk_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales
     }
 }
 
+template <weights::DenseFormat Fmt, int K, int M, int WarpsPerRow, class Epi, l2::Evict Evict>
+__global__ void __launch_bounds__(256, (M <= 4) ? 4 : 2)
+gemv_vec_splitk_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales, int rows,
+                       uint32_t zero_opaque, Epi epi) {
+    static_assert(WarpsPerRow == 4 || WarpsPerRow == 8);
+    static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
+    constexpr int k_rows_per_cta = 8 / WarpsPerRow;
+    constexpr int k_epc = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
+    constexpr int k_ch = K / (WarpsPerRow * 32 * k_epc);
+    static_assert(K % (WarpsPerRow * 32 * k_epc) == 0);
+    constexpr int k_batch =
+        (k_ch <= 2) ? k_ch : ((M <= 2 && (k_ch % 4) == 0) ? 4 : (((k_ch % 2) == 0) ? 2 : 1));
+    static_assert(k_ch % k_batch == 0);
+    constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
+    constexpr std::size_t k_row_bytes = static_cast<std::size_t>(K) * k_elem_bytes;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int lr = warp / WarpsPerRow;
+    const int sk = warp - lr * WarpsPerRow;
+    const int row = static_cast<int>(blockIdx.x) * k_rows_per_cta + lr;
+    const bool valid = row < rows;
+    const uint64_t wpol = l2::policy<Evict>();
+    const __nv_bfloat16* xbase = epi.x_of(0);
+
+    float acc[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) acc[m] = 0.0f;
+
+    if (valid) {
+        const std::size_t c_base = static_cast<std::size_t>(sk * k_ch * 32 + lane) * 16u;
+        const uint8_t* wr = w + static_cast<std::size_t>(row) * k_row_bytes + c_base;
+        vec_k_accum<Fmt, K, M, 32, k_ch, k_batch, Evict>(
+            wr, xbase, (sk * k_ch * 32 + lane) * k_epc, wpol, zero_opaque, acc);
+    }
+
+    __shared__ float sm[k_rows_per_cta][WarpsPerRow][M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        const float part = warp_reduce_sum(acc[m]);
+        if (lane == 0) sm[lr][sk][m] = part;
+    }
+    __syncthreads();
+
+    if (tid < k_rows_per_cta) {
+        const int out_row = static_cast<int>(blockIdx.x) * k_rows_per_cta + tid;
+        if (out_row < rows) {
+            const float scale = native_row_scale<Fmt>(scales, static_cast<std::size_t>(out_row));
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                float s = 0.0f;
+#pragma unroll
+                for (int k = 0; k < WarpsPerRow; ++k) s += sm[tid][k][m];
+                epi.store1(out_row, m, s * scale);
+            }
+        }
+    }
+}
+
+template <weights::DenseFormat Fmt, int K, int M, int WarpSplitK, int GridSplitK, int U, class Epi,
+          l2::Evict Evict>
+__global__ void __launch_bounds__(32 * WarpSplitK, (WarpSplitK <= 4) ? 4 : 2)
+gemv_mma_grid_splitk_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
+                            int rows, float* __restrict__ split_partial,
+                            uint32_t* __restrict__ split_done, uint32_t zero_opaque, Epi epi) {
+    static_assert(Epi::k_inputs == 1 && Epi::k_scatter && Epi::k_allow_splitk);
+    constexpr int k_cpl = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
+    constexpr int k_span = 4 * k_cpl;
+    constexpr int k_total_sk = WarpSplitK * GridSplitK;
+    constexpr int k_ks = K / k_total_sk;
+    static_assert(K % k_total_sk == 0);
+    static_assert(k_ks % (k_span * U) == 0);
+    constexpr int k_nj = k_ks / k_span;
+    constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
+    // Stride 17 avoids 2-way bank conflicts during MMA store and epilogue coalesced read.
+    __shared__ float cs[WarpSplitK][8][17];
+    __shared__ bool sm_is_last;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int bx = static_cast<int>(blockIdx.x);
+    const int gsk = static_cast<int>(blockIdx.y);
+    const int r0 = bx * 16;
+    if (r0 >= rows) return;
+
+    const int ra = r0 + g;
+    const int rb = r0 + g + 8;
+    const int ia = (ra < rows) ? 0 : -1;
+    const int ib = (rb < rows) ? 0 : -1;
+    const std::size_t c0 =
+        static_cast<std::size_t>((gsk * WarpSplitK + warp) * k_ks + t * k_cpl);
+    const std::size_t c0_bytes = c0 * k_elem_bytes;
+
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint64_t wpol = l2::policy<Evict>();
+    const bool lx = (g < M);
+    mma_run_rows<Fmt, K, M, k_nj, U, Epi, Evict>(c, w, rows, r0, ia, ib, ra, rb, c0, c0_bytes, g,
+                                                 lx, wpol, zero_opaque, epi);
+
+    cs[warp][2 * t][g] = c[0];
+    cs[warp][2 * t + 1][g] = c[1];
+    cs[warp][2 * t][g + 8] = c[2];
+    cs[warp][2 * t + 1][g + 8] = c[3];
+    __syncthreads();
+
+    for (int idx = tid; idx < 16 * M; idx += 32 * WarpSplitK) {
+        const int pm = idx >> 4;
+        const int pr = idx & 15;
+        float s = 0.0f;
+#pragma unroll
+        for (int k = 0; k < WarpSplitK; ++k) s += cs[k][pm][pr];
+        split_partial[(static_cast<std::size_t>(bx) * GridSplitK + static_cast<std::size_t>(gsk)) *
+                          16 * M +
+                      static_cast<std::size_t>(pm) * 16 + pr] = s;
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        sm_is_last = (atomicAdd(split_done + bx, 1u) == static_cast<uint32_t>(GridSplitK - 1));
+    }
+    __syncthreads();
+    if (!sm_is_last) return;
+
+    for (int idx = tid; idx < 16 * M; idx += 32 * WarpSplitK) {
+        const int pm = idx >> 4;
+        const int pr = idx & 15;
+        const int row = r0 + pr;
+        if (row < rows) {
+            float total = 0.0f;
+            const std::size_t base_off = static_cast<std::size_t>(bx) * GridSplitK * 16 * M +
+                                         static_cast<std::size_t>(pm) * 16 + pr;
+#pragma unroll
+            for (int k = 0; k < GridSplitK; ++k) {
+                total += split_partial[base_off + static_cast<std::size_t>(k) * 16 * M];
+            }
+            epi.store1(row, pm, total * native_row_scale<Fmt>(scales, static_cast<std::size_t>(row)));
+        }
+    }
+    __syncthreads();
+    if (tid == 0) split_done[bx] = 0u;
+}
+
 template <weights::DenseFormat Fmt, int K, int M, int SplitK, int U, class Epi, bool Gather,
           l2::Evict Evict>
 __global__ void __launch_bounds__(32 * SplitK, (SplitK <= 4) ? 4 : 1)
@@ -955,6 +1105,7 @@ constexpr int k_q8_max_m = 8;
 constexpr int k_q8_max_blocks = 512;
 constexpr int k_q8_splitk = 8;
 constexpr int k_q8_splitk_max_tiles = 32;
+constexpr int k_q8_splitk2_max_tiles = 128;
 
 struct Q8ScratchDev {
     int32_t* qs = nullptr;
@@ -985,7 +1136,7 @@ Q8ScratchDev q8_scratch_for_current_device() {
     constexpr std::size_t k_partial_bytes = static_cast<std::size_t>(k_q8_splitk_max_tiles) *
                                             k_q8_splitk * 16 * k_q8_max_m * sizeof(float);
     constexpr std::size_t k_done_bytes =
-        static_cast<std::size_t>(k_q8_splitk_max_tiles) * sizeof(uint32_t);
+        static_cast<std::size_t>(k_q8_splitk2_max_tiles) * sizeof(uint32_t);
     static std::mutex mu;
     static std::array<cuda::DeviceBuffer, 16> bufs;
     static std::array<std::atomic<std::byte*>, 16> ptrs{};
@@ -1009,7 +1160,12 @@ Q8ScratchDev q8_scratch_for_current_device() {
             } restore{prev_mode, swapped};
             bufs[d] = cuda::DeviceBuffer(k_qs_bytes + k_ds_bytes + k_partial_bytes + k_done_bytes);
             base = static_cast<std::byte*>(bufs[d].data());
-            CUDA_CHECK(cudaMemset(base + k_qs_bytes + k_ds_bytes + k_partial_bytes, 0, k_done_bytes));
+            cuda::OwnedStream init_stream = cuda::OwnedStream::create();
+            CUDA_CHECK(cudaMemsetAsync(base + k_qs_bytes + k_ds_bytes + k_partial_bytes, 0,
+                                       k_done_bytes, init_stream.get()));
+            cuda::Event init_done = cuda::Event::create();
+            init_done.record(init_stream.get());
+            init_done.sync();
             ptrs[d].store(base, std::memory_order_release);
         }
     }
@@ -1486,7 +1642,7 @@ __global__ void __launch_bounds__(128, 8)
 gemv_mma_q8_split_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
                          const float2* __restrict__ q8_ds, float* __restrict__ split_partial,
                          uint32_t* __restrict__ split_done, uint32_t zero_opaque, Epi epi) {
-    static_assert(SplitK == 1 || SplitK == k_q8_splitk);
+    static_assert(SplitK == 1 || SplitK == 2 || SplitK == k_q8_splitk);
     static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
     constexpr int k_tile_rows = 16;
 
@@ -1570,7 +1726,7 @@ void launch_mma_q5q6_fmt(const weights::Dense& w, const Q8ScratchDev& q8, int sm
 }
 
 template <int M, class Epi, bool Gather, l2::Evict Evict>
-bool try_launch_mma_q8_split(const weights::Dense& w, const Q8ScratchDev& q8, bool use_pdl,
+bool try_launch_mma_q8_split(const weights::Dense& w, const Q8ScratchDev& q8, int sms, bool use_pdl,
                              cudaStream_t stream, Epi epi) {
     const int nchunks = w.cols >> 8;
     if (w.scales == nullptr || (nchunks & 1) != 0 ||
@@ -1585,6 +1741,13 @@ bool try_launch_mma_q8_split(const weights::Dense& w, const Q8ScratchDev& q8, bo
             launch_dense(gemv_mma_q8_split_kernel<M, k_q8_splitk, Epi, Gather, Evict>, grid, 128, 0,
                          1, false, false, stream, w, q8.qs, q8.ds, q8.split_partial, q8.split_done,
                          0u, epi);
+            return true;
+        }
+        if (n_tiles >= 64 && n_tiles <= k_q8_splitk2_max_tiles && nchunks512 >= 8 && sms > 0 &&
+            n_tiles < 2 * sms && (n_tiles % sms) != 0) {
+            const dim3 grid(static_cast<unsigned>(n_tiles), 2u);
+            launch_dense(gemv_mma_q8_split_kernel<M, 2, Epi, Gather, Evict>, grid, 128, 0, 1, false,
+                         false, stream, w, q8.qs, q8.ds, q8.split_partial, q8.split_done, 0u, epi);
             return true;
         }
     }
@@ -1624,7 +1787,7 @@ void launch_dp4a_gemv_evict(const weights::Dense& w, const Q8ScratchDev& q8, int
             return;
         }
         if (w.format == weights::DenseFormat::q8_0 &&
-            try_launch_mma_q8_split<M, Epi, Gather, Evict>(w, q8, use_pdl, stream, epi)) {
+            try_launch_mma_q8_split<M, Epi, Gather, Evict>(w, q8, sms, use_pdl, stream, epi)) {
             return;
         }
     }
@@ -1951,6 +2114,51 @@ void dispatch_gemv_impl(const weights::Dense& w, int m, const gpu::Facts& facts,
                                  0u, epi, rm);
                 });
                 return;
+            }
+
+            if constexpr (E::k_allow_splitk && !Gather && (MM >= 3) &&
+                          (K == 4096 || K == 8192 || K == 10240)) {
+                const int n_tiles = (rows + 15) / 16;
+                const bool use_grid_splitk =
+                    (n_tiles <= k_q8_splitk_max_tiles) &&
+                    ((MM >= 4) || (w.format != weights::DenseFormat::bf16));
+                if (use_grid_splitk) {
+                    const Q8ScratchDev q8 = q8_scratch_for_current_device();
+                    const dim3 grid(static_cast<unsigned>(n_tiles), 8u);
+                    with_fmt([&](auto ft) {
+                        constexpr weights::DenseFormat k_f = decltype(ft)::value;
+                        constexpr int k_gsk = 8;
+                        constexpr int k_wsk = (K == 8192) ? 8 : ((K == 4096) ? 4 : 2);
+                        constexpr int k_span = (k_f == weights::DenseFormat::bf16) ? 32 : 64;
+                        constexpr int k_ks = K / (k_gsk * k_wsk);
+                        constexpr int k_u =
+                            (k_ks % (k_span * 4) == 0) ? 4
+                            : (k_ks % (k_span * 2) == 0) ? 2
+                                                         : 1;
+                        launch_dense(
+                            gemv_mma_grid_splitk_kernel<k_f, K, MM, k_wsk, k_gsk, k_u, E, k_evict>,
+                            grid, 32 * k_wsk, 0, 1, false, false, stream, wp, sc, rows,
+                            q8.split_partial, q8.split_done, 0u, epi);
+                    });
+                    return;
+                }
+            }
+
+            if constexpr (E::k_allow_splitk && !Gather && (MM <= 3) &&
+                          (K == 4096 || K == 6144 || K == 8192 || K == 10240)) {
+                const int n_tiles = (rows + 15) / 16;
+                const int sm_floor = (facts.sms > 0) ? facts.sms : 74;
+                if (n_tiles < sm_floor) {
+                    constexpr int k_rpc = (K == 4096 || K == 8192) ? 1 : 2;
+                    const dim3 grid(static_cast<unsigned>((rows + k_rpc - 1) / k_rpc));
+                    with_fmt([&](auto ft) {
+                        constexpr weights::DenseFormat k_f = decltype(ft)::value;
+                        constexpr int k_wpr = (K == 4096 || K == 8192) ? 8 : 4;
+                        launch_dense(gemv_vec_splitk_kernel<k_f, K, MM, k_wpr, E, k_evict>, grid,
+                                     256, 0, 1, false, use_pdl, stream, wp, sc, rows, 0u, epi);
+                    });
+                    return;
+                }
             }
 
             auto run_mma = [&]() {

@@ -81,7 +81,7 @@ int64_t tile_grid_count(int m, int n, int tm, int tn) noexcept {
     return static_cast<int64_t>((m + tm - 1) / tm) * static_cast<int64_t>((n + tn - 1) / tn);
 }
 
-Int8Pin pick_sm86_int8_pin(const Gemm& g) noexcept {
+Int8Pin pick_ampere_int8_pin(const Gemm& g, int cc) noexcept {
     if (g.k < k_pinned_min_k || g.ab_type != CUDA_R_8I) return {};
     const int64_t half_sms = static_cast<int64_t>(g.sms / 2);
     if (g.m >= 256 && g.n >= 256 && (g.sms <= 0 || tile_grid_count(g.m, g.n, 128, 128) > half_sms)) {
@@ -90,7 +90,7 @@ Int8Pin pick_sm86_int8_pin(const Gemm& g) noexcept {
     if (g.m >= 128 && g.n >= 128 && (g.sms <= 0 || tile_grid_count(g.m, g.n, 128, 64) > half_sms)) {
         return {CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_64x6, true};
     }
-    if (g.m >= 128 && (g.sms <= 0 || tile_grid_count(g.m, g.n, 64, 64) >= half_sms)) {
+    if (cc == 86 && g.m >= 128 && (g.sms <= 0 || tile_grid_count(g.m, g.n, 64, 64) >= half_sms)) {
         return {CUBLASLT_MATMUL_TILE_64x64, CUBLASLT_MATMUL_STAGES_128x5, true};
     }
     return {};
@@ -324,7 +324,8 @@ bool run_gemm(const Gemm& g, Stream stream) {
 
     int device = 0;
     CUDA_CHECK(cudaGetDevice(&device));
-    const Int8Pin sm86_pin = (device_cc(device) == 86) ? pick_sm86_int8_pin(g) : Int8Pin{};
+    const int cc = device_cc(device);
+    const Int8Pin sm86_pin = (cc == 80 || cc == 86) ? pick_ampere_int8_pin(g, cc) : Int8Pin{};
     const std::size_t ws_bytes = g.workspace != nullptr ? g.workspace_bytes : 0;
     const bool want_pinned = qualifies_for_pinned(g) || sm86_pin.valid;
     const AlgoKey key{device,
