@@ -336,6 +336,10 @@ SpecStats Inkling2Runtime::run_spec_decode(
             bool used_pruned = false;
             if (can_switch) {
                 verify_switch_graph_.launch(s);
+                if (has_pen && !forced && prop.count_dev != nullptr) {
+                    CUDA_CHECK(cudaMemcpyAsync(&dev_blk->chain_tokens[1], prop.count_dev,
+                                               sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
+                }
                 chain_done_[0].record(s);
                 chain_done_[0].sync();
                 m = static_cast<const volatile int32_t&>(host_blk->selected_width);
@@ -356,6 +360,10 @@ SpecStats Inkling2Runtime::run_spec_decode(
                     ctrl::verify_select(prop.confidences_dev, prop.tokens_dev, prop.count_dev,
                                         max_d, k_default_spec_threshold, widths,
                                         scratch_->token_dev, &dev_blk->selected_width, 0, s);
+                    if (has_pen && !forced && prop.count_dev != nullptr) {
+                        CUDA_CHECK(cudaMemcpyAsync(&dev_blk->chain_tokens[1], prop.count_dev,
+                                                   sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
+                    }
                     chain_done_[0].record(s);
                     chain_done_[0].sync();
                     m = static_cast<const volatile int32_t&>(host_blk->selected_width);
@@ -427,10 +435,24 @@ SpecStats Inkling2Runtime::run_spec_decode(
                                                scratch_->accept_result_dev, s);
                 } else {
                     if (has_pen && !forced) {
-                        head::apply_penalties(out_m.logits, m, k_vocab_unpadded, k_logits_stride,
-                                              scratch_->penalty_state_dev, prop.tokens_dev, pen, s);
+                        int avail_d = std::min(m - 1, prop.max_tokens);
+                        if (prop.host_count >= 0) {
+                            avail_d = std::min(avail_d, prop.host_count);
+                        } else if (prop.count_dev != nullptr) {
+                            const int dev_c =
+                                static_cast<const volatile int32_t*>(host_blk->chain_tokens)[1];
+                            avail_d = std::clamp(dev_c, 0, avail_d);
+                        }
+                        head::apply_penalties(out_m.logits, avail_d + 1, k_vocab_unpadded,
+                                              k_logits_stride, scratch_->penalty_state_dev,
+                                              avail_d > 0 ? prop.tokens_dev : nullptr, pen, s);
                     }
-                    verify_logits(out_m.logits, m, prop, sp, rng,
+                    draft::Proposal verify_prop = prop;
+                    if (verify_prop.host_count >= 0) {
+                        verify_prop.max_tokens =
+                            std::min(verify_prop.max_tokens, verify_prop.host_count);
+                    }
+                    verify_logits(out_m.logits, m, verify_prop, sp, rng,
                                   forced ? dev_blk->forced_window : nullptr,
                                   scratch_->accept_result_dev, s);
                 }

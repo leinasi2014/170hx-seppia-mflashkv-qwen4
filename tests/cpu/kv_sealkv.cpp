@@ -242,6 +242,104 @@ void test_frame_and_rollback_geometry() {
     }
 }
 
+void test_seal42_checkpoint_park_ring_wrap() {
+    constexpr int P = kv::k_seal_sink_tokens;
+    constexpr int W_ring = kv::k_seal_ring_tokens;
+    constexpr int B = kv::k_seal_block_tokens;
+    constexpr std::array<int, 9> k_prompt_lens = {127, 128, 129, 367, 368, 369, 383, 384, 512};
+    constexpr std::array<int, 7> k_gen_lens = {1, 16, 17, 31, 32, 33, 300};
+
+    int clobber_cases = 0;
+    for (int n : k_prompt_lens) {
+        const int m_n = kv::seal_boundary(n);
+        SEPPIA_TEST_CHECK(static_cast<int>(kv::blocks(kv::Format::seal42, n)) * B >= m_n);
+
+        for (int g : k_gen_lens) {
+            const int total = n + g;
+            const int num_blocks = static_cast<int>(kv::blocks(kv::Format::seal42, total));
+            std::vector<int> sink(static_cast<std::size_t>(P), -1);
+            std::vector<int> win(static_cast<std::size_t>(W_ring), -1);
+            std::vector<int> sealed(static_cast<std::size_t>(num_blocks) * B, -1);
+
+            int sealed_up_to = P;
+            for (int t = 0; t < n; ++t) {
+                if (t < P) {
+                    sink[static_cast<std::size_t>(t)] = t;
+                } else {
+                    win[static_cast<std::size_t>(t % W_ring)] = t;
+                }
+                const int m_cur = kv::seal_boundary(t + 1);
+                while (sealed_up_to < m_cur) {
+                    sealed[static_cast<std::size_t>(sealed_up_to)] =
+                        win[static_cast<std::size_t>(sealed_up_to % W_ring)];
+                    ++sealed_up_to;
+                }
+            }
+            SEPPIA_TEST_EQ(sealed_up_to, std::max(P, m_n));
+
+            const std::vector<int> ckpt_sink = sink;
+            const std::vector<int> ckpt_win = win;
+
+            for (int t = n; t < total; ++t) {
+                if (t < P) {
+                    sink[static_cast<std::size_t>(t)] = t;
+                } else {
+                    win[static_cast<std::size_t>(t % W_ring)] = t;
+                }
+                const int m_cur = kv::seal_boundary(t + 1);
+                while (sealed_up_to < m_cur) {
+                    sealed[static_cast<std::size_t>(sealed_up_to)] =
+                        win[static_cast<std::size_t>(sealed_up_to % W_ring)];
+                    ++sealed_up_to;
+                }
+            }
+
+            const int unsealed_lo = std::max(P, m_n);
+            const bool expect_clobber = (n > unsealed_lo) && (total > unsealed_lo + W_ring);
+            if (expect_clobber) {
+                ++clobber_cases;
+                bool live_corrupted = false;
+                for (int t = unsealed_lo; t < n; ++t) {
+                    if (win[static_cast<std::size_t>(t % W_ring)] != t) {
+                        live_corrupted = true;
+                        break;
+                    }
+                }
+                SEPPIA_TEST_CHECK(live_corrupted);
+            }
+
+            sink = ckpt_sink;
+            win = ckpt_win;
+            for (int t = 0; t < n; ++t) {
+                const int got = t < P   ? sink[static_cast<std::size_t>(t)]
+                                : t < m_n ? sealed[static_cast<std::size_t>(t)]
+                                          : win[static_cast<std::size_t>(t % W_ring)];
+                SEPPIA_TEST_EQ(got, t);
+            }
+        }
+    }
+    SEPPIA_TEST_CHECK(clobber_cases > 0);
+
+    ModelConfig q4{};
+    q4.num_layers = 40;
+    q4.full_visits = 10;
+    q4.q_heads = 16;
+    q4.kv_heads = 2;
+    q4.head_dim = 256;
+    q4.indexer_compress_ratio = 4;
+    q4.indexer_head_dim = 128;
+    const std::size_t free_tight = std::size_t{400} << 20;
+    const std::size_t margin = std::size_t{320} << 20;
+    const int fitted_q4 = gpu::fit_ctx(free_tight, margin, kv::Format::seal42, 131072, q4);
+    SEPPIA_TEST_CHECK(fitted_q4 > 0 && fitted_q4 < 131072);
+    const std::size_t qsa_tail = std::size_t{10} * 4 * 128 * sizeof(float);
+    const std::size_t qsa_pool =
+        std::size_t{10} * static_cast<std::size_t>(math::ceil_div(fitted_q4, 4)) * 128;
+    SEPPIA_TEST_CHECK(kv::total_bytes(kv::Format::seal42, fitted_q4, q4) +
+                          kv::fixed_bytes(kv::Format::seal42, q4) + qsa_tail + qsa_pool <=
+                      free_tight - margin);
+}
+
 }  // namespace
 
 int main() {
@@ -251,5 +349,6 @@ int main() {
         test_bms_roundtrip();
         test_specs_and_fit_ctx();
         test_frame_and_rollback_geometry();
+        test_seal42_checkpoint_park_ring_wrap();
     });
 }

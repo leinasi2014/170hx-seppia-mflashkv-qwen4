@@ -1105,6 +1105,7 @@ hc_up_pre_mix_int8_m1_kernel(const uint4* __restrict__ w_u4, const float* __rest
                              __nv_bfloat16* __restrict__ mixed, int hidden,
                              __nv_bfloat16* __restrict__ taps, int num_taps, int tap_slot,
                              int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds) {
+    (void)num_taps;
     __shared__ float s_lo[256];
     __shared__ float s_sc[4][32];
     __shared__ float s_xn[4][32];
@@ -1998,7 +1999,9 @@ bool hc_up_pre_mix_int8(const weights::Dense& w_up, const __nv_bfloat16* lo,
                         const __nv_bfloat16* xn, __nv_bfloat16* mixed, int tokens, int hidden,
                         int hc_count, bool evict_first, cudaStream_t stream, uint16_t* taps,
                         int num_taps, int tap_slot, int32_t* q8_qs, float* q8_ds) {
-    if (tokens <= 0 || tokens > 8 || hc_count != 4 || (hidden & 31) != 0) return false;
+    if (tokens <= 0 || tokens > 8 || hc_count != 4 || hidden <= 0 || (hidden & 31) != 0) {
+        return false;
+    }
     if (w_up.format != weights::DenseFormat::int8 || w_up.row_map != nullptr ||
         w_up.data == nullptr || w_up.scales == nullptr || w_up.cols != 256 ||
         w_up.rows != hc_count * hidden) {
@@ -2026,7 +2029,7 @@ bool hc_pre_mix(const __nv_bfloat16* xn, const __nv_bfloat16* gate, __nv_bfloat1
                 int tokens, int hidden, int hc_count, cudaStream_t stream,
                 uint16_t* taps, int num_taps, int tap_slot,
                 int32_t* q8_qs, float* q8_ds) {
-    if (tokens <= 0) return false;
+    if (tokens <= 0 || hidden <= 0) return false;
     const bool write_tap = (taps != nullptr) && (num_taps > 0) && (tap_slot >= 0) &&
                            (tap_slot < num_taps);
     const bool tap_aligned = !write_tap || is_aligned_16(taps);

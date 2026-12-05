@@ -321,13 +321,41 @@ std::string describe(const Precision& p) {
 int fit_ctx(std::size_t free_vram_bytes, std::size_t margin_bytes, kv::Format kv,
             int cap_tokens, const ModelConfig& model) noexcept {
     const std::size_t fixed = kv::fixed_bytes(kv, model);
-    if (cap_tokens <= 0 || free_vram_bytes <= margin_bytes + fixed) return 0;
-    const std::size_t avail_bytes = free_vram_bytes - margin_bytes - fixed;
+    if (cap_tokens <= 0 || free_vram_bytes <= margin_bytes) return 0;
+    const std::size_t after_margin = free_vram_bytes - margin_bytes;
+    if (after_margin <= fixed) return 0;
+    const std::size_t avail_bytes = after_margin - fixed;
     const kv::Spec s = kv::spec(kv, model.head_dim);
     const std::size_t block_bytes = static_cast<std::size_t>(model.effective_full_visits()) *
                                     static_cast<std::size_t>(model.kv_heads) *
                                     (s.k_block_bytes + s.v_block_bytes + s.aux_block_bytes);
     if (block_bytes == 0 || s.block_tokens <= 0) return 0;
+
+    if (model.indexer_compress_ratio > 0 && model.indexer_head_dim > 0) {
+        const auto visits = static_cast<std::size_t>(model.effective_full_visits());
+        const auto ratio = static_cast<std::size_t>(model.indexer_compress_ratio);
+        const auto idx_hd = static_cast<std::size_t>(model.indexer_head_dim);
+        const std::size_t tail_bytes = visits * ratio * idx_hd * sizeof(float);
+        const auto fits = [&](int t) noexcept -> bool {
+            const std::size_t q_blocks =
+                t > 0 ? (static_cast<std::size_t>(t) + ratio - 1) / ratio : 0;
+            const std::size_t q_bytes = tail_bytes + visits * q_blocks * idx_hd;
+            if (q_bytes > avail_bytes) return false;
+            return kv::total_bytes(kv, t, model) <= avail_bytes - q_bytes;
+        };
+        if (fits(cap_tokens)) return cap_tokens;
+        int lo = 0;
+        int hi = cap_tokens;
+        while (lo < hi) {
+            const int mid = lo + (hi - lo + 1) / 2;
+            if (fits(mid)) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return lo;
+    }
 
     const std::size_t max_blocks = avail_bytes / block_bytes;
     if (kv::blocks(kv, cap_tokens) <= max_blocks) return cap_tokens;

@@ -46,9 +46,11 @@ __device__ __forceinline__ void decode_seal_half_token(const char* __restrict__ 
                                                        int slot, const uint16_t* __restrict__ lut,
                                                        int lane, float (&out)[4]) {
     constexpr int k_nw_tok = 4 * B;
-    const auto* const words = reinterpret_cast<const uint32_t*>(blk_half + slot * B * 16);
+    const uint64_t pol = l2::policy<l2::Evict::first>();
+    const char* const words_ptr = blk_half + slot * B * 16;
     // Warp-shuffle circular word broadcast avoids local-memory array indexing spills.
-    const uint32_t w_lane = (lane < k_nw_tok) ? __ldg(words + lane) : 0u;
+    const uint32_t w_lane =
+        (lane < k_nw_tok) ? ld_blk4<true, l2::Evict::first>(words_ptr + 4 * lane, pol) : 0u;
     const int bit0 = B * 4 * lane;
     const int wi0 = bit0 >> 5;
     const int rel0 = bit0 & 31;
@@ -59,18 +61,25 @@ __device__ __forceinline__ void decode_seal_half_token(const char* __restrict__ 
     if constexpr (B == 3) {
         const int wi2 = (wi1 + 1 < k_nw_tok) ? (wi1 + 1) : 0;
         s2 = __shfl_sync(0xFFFFFFFFu, w_lane, wi2);
+    } else {
+        (void)s2;
     }
 
-    const float a_sc =
-        bf16_bits_to_f32(__ldg(reinterpret_cast<const uint16_t*>(blk_half + B * 256) + slot));
-    const uint32_t u_pack =
-        __ldg(reinterpret_cast<const uint16_t*>(aux_half + kv * 64 + 2 * lane));
-    const float m_val =
-        bf16_bits_to_f32(__ldg(reinterpret_cast<const uint16_t*>(aux_half + 128 + kv * 2)));
+    const float a_sc = bf16_bits_to_f32(l2::ld_u16_hinted<l2::Evict::first>(
+        reinterpret_cast<const uint16_t*>(blk_half + B * 256) + slot, pol));
+    const uint32_t u_pack = l2::ld_u16_hinted<l2::Evict::first>(
+        reinterpret_cast<const uint16_t*>(aux_half + kv * 64 + 2 * lane), pol);
+    const float m_val = bf16_bits_to_f32(l2::ld_u16_hinted<l2::Evict::first>(
+        reinterpret_cast<const uint16_t*>(aux_half + 128 + kv * 2), pol));
 
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
-        const uint32_t w10 = extract_w10<B>(s0, s1, s2, rel0 + B * e);
+        uint32_t w10;
+        if constexpr (B != 3) {
+            w10 = __funnelshift_r(s0, s1, rel0 + B * e) & 0x3FFu;
+        } else {
+            w10 = extract_w10<B>(s0, s1, s2, rel0 + B * e);
+        }
         const uint16_t h16 = read_seal_lut<LutMode>(lut, w10, lane);
         const float mu = m_val * static_cast<float>(static_cast<int>((u_pack >> (4 * e)) & 0xFu) - 8);
         out[e] = fmaf(a_sc, __half2float(__ushort_as_half(h16)), mu);
@@ -164,24 +173,26 @@ __device__ __forceinline__ void load_gqa_kv_token_bf16(
     const uint16_t* __restrict__ lut, int lane, uint16_t* __restrict__ dst_k,
     uint16_t* __restrict__ dst_v) {
     if constexpr (Tag::k_kind == GqaKvKind::bf16) {
+        const uint64_t pol = l2::policy<l2::Evict::first>();
         const std::size_t base =
             (static_cast<std::size_t>(tok) * kv_heads + g) * k_gqa_d;
         const auto* const kc = static_cast<const uint16_t*>(k_cache) + base;
         const auto* const vc = static_cast<const uint16_t*>(v_cache) + base;
         *reinterpret_cast<uint4*>(dst_k + 8 * lane) =
-            __ldg(reinterpret_cast<const uint4*>(kc + 8 * lane));
+            l2::ld_kv<l2::Evict::first>(kc + 8 * lane, pol);
         *reinterpret_cast<uint4*>(dst_v + 8 * lane) =
-            __ldg(reinterpret_cast<const uint4*>(vc + 8 * lane));
+            l2::ld_kv<l2::Evict::first>(vc + 8 * lane, pol);
     } else if constexpr (Tag::k_kind == GqaKvKind::fp8) {
+        const uint64_t pol = l2::policy<l2::Evict::first>();
         const std::size_t base =
             (static_cast<std::size_t>(tok) * kv_heads + g) * k_gqa_d;
-        const auto* const kc = static_cast<const uint8_t*>(k_cache) + base;
-        const auto* const vc = static_cast<const uint8_t*>(v_cache) + base;
+        const auto* const kc = static_cast<const char*>(k_cache) + base;
+        const auto* const vc = static_cast<const char*>(v_cache) + base;
         float k0[4], k1[4], v0[4], v1[4];
-        fp8x::unpack_e4m3x4(__ldg(reinterpret_cast<const uint32_t*>(kc + 4 * lane)), k0);
-        fp8x::unpack_e4m3x4(__ldg(reinterpret_cast<const uint32_t*>(kc + 128 + 4 * lane)), k1);
-        fp8x::unpack_e4m3x4(__ldg(reinterpret_cast<const uint32_t*>(vc + 4 * lane)), v0);
-        fp8x::unpack_e4m3x4(__ldg(reinterpret_cast<const uint32_t*>(vc + 128 + 4 * lane)), v1);
+        fp8x::unpack_e4m3x4(ld_blk4<true, l2::Evict::first>(kc + 4 * lane, pol), k0);
+        fp8x::unpack_e4m3x4(ld_blk4<true, l2::Evict::first>(kc + 128 + 4 * lane, pol), k1);
+        fp8x::unpack_e4m3x4(ld_blk4<true, l2::Evict::first>(vc + 4 * lane, pol), v0);
+        fp8x::unpack_e4m3x4(ld_blk4<true, l2::Evict::first>(vc + 128 + 4 * lane, pol), v1);
         store_bf16x4(dst_k + 4 * lane, k0);
         store_bf16x4(dst_k + 128 + 4 * lane, k1);
         store_bf16x4(dst_v + 4 * lane, v0);

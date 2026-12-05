@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <numeric>
 #include <vector>
 #include "models/inkling2/arch.h"
@@ -365,6 +366,165 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng) {
         ok &= pass;
     }
 
+    {
+        const int trials = 8000;
+        std::vector<float> tgt(2 * k_v), dlog(k_v);
+        for (int i = 0; i < k_v; ++i) {
+            tgt[i] = static_cast<float>(rng.normal() * 1.5);
+            tgt[k_v + i] = static_cast<float>(rng.normal() * 1.5);
+            dlog[i] = static_cast<float>(rng.normal() * 1.2);
+        }
+        const head::SamplingParams tgt_p{0.9f, 4, 0.85f, 30.0f, 0.05f};
+        const head::SamplingParams draft_p{0.9f, 0, 1.0f, 0.0f, 0.0f};
+        const auto p0 = probs_oracle(std::vector<float>(tgt.begin(), tgt.begin() + k_v), k_v, tgt_p);
+        const auto q0 = probs_oracle(dlog, k_v, draft_p);
+        double expect_acc = 0.0;
+        for (int i = 0; i < k_v; ++i) expect_acc += std::min(p0[i], q0[i]);
+
+        DeviceArray<float> dtgt(tgt), ddlog(dlog);
+        DeviceArray<int32_t> ddraft(1);
+        DeviceArray<head::AcceptResult> dout(1);
+        draft::Proposal prop{};
+        prop.mode = draft::Mode::distribution;
+        prop.tokens_dev = ddraft.get();
+        prop.logits_dev = ddlog.get();
+        prop.logits_stride_elems = k_v;
+        prop.max_tokens = 1;
+
+        head::SamplerRng sr{888, 0};
+        std::vector<long> counts(k_v, 0);
+        int acc_cnt = 0;
+        for (int t = 0; t < trials; ++t) {
+            double u = rng.uniform();
+            int32_t tok = 0;
+            for (int i = 0; i < k_v; ++i) {
+                if (u < q0[i]) { tok = i; break; }
+                u -= q0[i];
+            }
+            ddraft.upload(std::vector<int32_t>{tok});
+            head::verify_accept(dtgt.get(), 2, k_v, k_v, prop, tgt_p, sr, vsc,
+                                dout.get(), ws, ctx.stream.get());
+            ctx.sync();
+            const auto res = dout.download()[0];
+            if (res.accepted == 1) {
+                ++acc_cnt;
+                ++counts[tok];
+            } else {
+                ++counts[res.next];
+            }
+        }
+        const double acc_rate = static_cast<double>(acc_cnt) / trials;
+        const double acc_sd = std::sqrt(expect_acc * (1.0 - expect_acc) / trials + 1e-12);
+        double max_z = 0.0;
+        for (int i = 0; i < k_v; ++i) {
+            const double freq = static_cast<double>(counts[i]) / trials;
+            const double sd = std::sqrt(p0[i] * (1.0 - p0[i]) / trials + 1e-12);
+            max_z = std::max(max_z, std::fabs(freq - p0[i]) / sd);
+        }
+        const bool pass = (std::fabs(acc_rate - expect_acc) <= 5.0 * acc_sd + 1e-9 && max_z < 5.0);
+        std::printf("%s verify_accept distribution truncated-target/untruncated-draft: acc=%.4f (want %.4f) max_z=%.2f\n",
+                    pass ? "PASS" : "FAIL", acc_rate, expect_acc, max_z);
+        ok &= pass;
+    }
+
+    {
+        std::vector<float> tgt(2 * k_v, -5.0f), dlog(k_v, 0.0f);
+        tgt[3] = 5.0f;
+        tgt[k_v + 4] = 5.0f;
+        DeviceArray<float> dtgt(tgt), ddlog(dlog);
+        DeviceArray<head::AcceptResult> dout(1);
+        head::SamplerRng sr{123, 0};
+        for (int32_t bad_tok : {-1, k_v + 7}) {
+            DeviceArray<int32_t> ddraft(std::vector<int32_t>{bad_tok});
+            for (draft::Mode mode : {draft::Mode::distribution, draft::Mode::greedy_only}) {
+                draft::Proposal prop{};
+                prop.mode = mode;
+                prop.tokens_dev = ddraft.get();
+                prop.logits_dev = (mode == draft::Mode::distribution) ? ddlog.get() : nullptr;
+                prop.logits_stride_elems = k_v;
+                prop.max_tokens = 1;
+                head::verify_accept(dtgt.get(), 2, k_v, k_v, prop, {1.0f, 0, 1.0f, 0.0f, 0.0f}, sr,
+                                    vsc, dout.get(), ws, ctx.stream.get());
+                ctx.sync();
+                const auto res = dout.download()[0];
+                ok &= (res.accepted == 0 && res.next >= 0 && res.next < k_v);
+            }
+        }
+        std::printf("%s verify_accept OOB draft bounds guard\n", ok ? "PASS" : "FAIL");
+    }
+
+    return ok;
+}
+
+bool test_radix_nonfinite_safety(const GpuContext& ctx, Rng& rng) {
+    constexpr int k_v = 1024;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+
+    DeviceArray<uint8_t> sc;
+    DeviceArray<uint32_t> ct;
+    const head::Workspace ws = alloc_ws(8, sc, ct);
+    bool ok = true;
+
+    const head::SamplingParams cases[] = {
+        {1.0f, 0, 1.0f, 0.0f, 0.0f},
+        {0.8f, 32, 0.9f, 0.0f, 0.05f},
+        {0.9f, 16, 0.85f, 30.0f, 0.05f},
+    };
+
+    for (const int rows : {4, 9}) {
+        std::vector<float> logits(static_cast<std::size_t>(rows) * k_v);
+        for (int r = 0; r < rows; ++r) {
+            float* row = logits.data() + static_cast<std::size_t>(r) * k_v;
+            if (r % 4 == 0) {
+                for (int i = 0; i < k_v; ++i) row[i] = static_cast<float>(rng.normal() * 2.0);
+                row[0] = qnan;
+                row[1] = qnan;
+                row[513] = qnan;
+                row[7] = 10.0f;
+            } else if (r % 4 == 1) {
+                std::fill(row, row + k_v, ninf);
+            } else if (r % 4 == 2) {
+                std::fill(row, row + k_v, qnan);
+            } else {
+                for (int i = 0; i < k_v; ++i) row[i] = static_cast<float>(rng.normal());
+                row[5] = pinf;
+                row[19] = pinf;
+            }
+        }
+        DeviceArray<float> dl(logits);
+        DeviceArray<float> dp(static_cast<std::size_t>(rows) * k_v);
+        DeviceArray<int32_t> dout(rows);
+        head::SamplerRng sr{2026, 0};
+
+        for (const auto& p : cases) {
+            head::sampling_probs(dl.get(), rows, k_v, k_v, p, dp.get(), ws, ctx.stream.get());
+            head::sample(dl.get(), rows, k_v, k_v, p, sr, dout.get(), ws, ctx.stream.get());
+            ctx.sync();
+
+            const auto probs = dp.download();
+            const auto toks = dout.download();
+            for (int r = 0; r < rows; ++r) {
+                ok &= (toks[r] >= 0 && toks[r] < k_v);
+                const float* pr = probs.data() + static_cast<std::size_t>(r) * k_v;
+                double sum = 0.0;
+                for (int i = 0; i < k_v; ++i) {
+                    ok &= (std::isfinite(pr[i]) && pr[i] >= 0.0f);
+                    sum += pr[i];
+                }
+                if (r % 4 == 0) {
+                    ok &= (pr[0] == 0.0f && pr[1] == 0.0f && pr[513] == 0.0f);
+                    ok &= (std::fabs(sum - 1.0) < 1e-3);
+                    ok &= (toks[r] != 0 && toks[r] != 1 && toks[r] != 513);
+                } else if (r % 4 == 3 && p.softcap == 0.0f) {
+                    ok &= (std::fabs(pr[5] - 0.5) < 1e-4 && std::fabs(pr[19] - 0.5) < 1e-4);
+                    ok &= (toks[r] == 5 || toks[r] == 19);
+                }
+            }
+        }
+    }
+    std::printf("%s radix non-finite (NaN / +Inf / all -Inf) safety\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -438,6 +598,7 @@ int main() {
         ok &= test_probs_and_softcap(ctx, rng);
         ok &= test_sample_seed_and_uniform(ctx, rng);
         ok &= test_verify_accept(ctx, rng);
+        ok &= test_radix_nonfinite_safety(ctx, rng);
         ok &= test_penalties(ctx, rng);
         SEPPIA_TEST_CHECK(ok);
     });

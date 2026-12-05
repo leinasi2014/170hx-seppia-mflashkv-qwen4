@@ -1183,6 +1183,292 @@ bool test_gemv_swiglu_bf16_prepared(const GpuContext& ctx, Rng& rng, int m, int 
     return ok;
 }
 
+bool test_router_softmax_fused_alternating_m(const GpuContext& ctx, Rng& rng) {
+    constexpr int k_hidden = 2048;
+    constexpr int k_experts = 256;
+    constexpr int k_topk = 8;
+
+    const dense::WorkspaceBytes wb = dense::workspace_bytes(ctx.facts, ctx.paths, 8, k_experts);
+    DeviceArray<uint8_t> scratch(wb.scratch_bytes);
+    DeviceArray<uint32_t> counters(wb.counter_bytes / sizeof(uint32_t));
+    CUDA_CHECK(cudaMemsetAsync(counters.get(), 0, counters.bytes(), ctx.stream.get()));
+
+    bool ok = true;
+    const int seq[] = {1, 8, 2, 6, 4, 8, 1, 5, 8};
+    for (int step = 0; step < static_cast<int>(sizeof(seq) / sizeof(seq[0])); ++step) {
+        const int m = seq[step];
+        const bool with_extra = (step & 1) != 0;
+        const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * k_hidden, 0.5);
+        const std::vector<float> w =
+            randn_bf16(rng, static_cast<std::size_t>(k_experts) * k_hidden, 0.05);
+        const std::vector<float> ew = randn_bf16(rng, static_cast<std::size_t>(k_hidden), 0.05);
+        DeviceArray<uint16_t> dx(to_bf16(x)), dw(to_bf16(w)), dew(to_bf16(ew));
+        DeviceArray<uint16_t> dex(static_cast<std::size_t>(m));
+        DeviceArray<float> wts(static_cast<std::size_t>(m) * k_topk);
+        DeviceArray<int32_t> idx(static_cast<std::size_t>(m) * k_topk);
+
+        dense::Router args{};
+        args.x_bf16 = dx.get();
+        args.m = m;
+        args.w_bf16 = dw.get();
+        args.idx = idx.get();
+        args.wts = wts.get();
+        args.hidden = k_hidden;
+        args.experts = k_experts;
+        args.top_k = k_topk;
+        args.use_softmax = true;
+        args.workspace = {scratch.get(), scratch.bytes(), counters.get(), counters.bytes()};
+        if (with_extra) {
+            args.extra_row_w_bf16 = dew.get();
+            args.extra_row_out_bf16 = dex.get();
+        }
+        dense::router(args, ctx.facts, ctx.paths, ctx.stream.get());
+        ctx.sync();
+
+        const auto gi = idx.download();
+        const auto gw = wts.download();
+        std::vector<double> rw(gw.size());
+        for (int i = 0; i < m; ++i) {
+            std::vector<double> logits(k_experts);
+            for (int e = 0; e < k_experts; ++e) {
+                double l = 0.0;
+                for (int k = 0; k < k_hidden; ++k) {
+                    l += static_cast<double>(w[static_cast<std::size_t>(e) * k_hidden + k]) *
+                         x[static_cast<std::size_t>(i) * k_hidden + k];
+                }
+                logits[e] = l;
+            }
+            std::vector<int> order(k_experts);
+            std::iota(order.begin(), order.end(), 0);
+            std::stable_sort(order.begin(), order.end(),
+                             [&](int a, int b) { return logits[a] > logits[b]; });
+            double top_sum = 0.0;
+            double top_e[k_topk];
+            for (int r = 0; r < k_topk; ++r) {
+                top_e[r] = std::exp(logits[order[r]] - logits[order[0]]);
+                top_sum += top_e[r];
+            }
+            for (int r = 0; r < k_topk; ++r) {
+                const std::size_t off = static_cast<std::size_t>(i) * k_topk + r;
+                if (gi[off] != order[r]) ok = false;
+                rw[off] = top_e[r] / top_sum;
+            }
+        }
+        ok &= OracleCheck{"router_fused_alt_m", 1e-4, 1e-5, 1.0}(gw, rw);
+    }
+
+    {
+        std::vector<uint16_t> x_raw(static_cast<std::size_t>(3) * k_hidden, 0x3F80u);
+        std::vector<uint16_t> w_raw(static_cast<std::size_t>(k_experts) * k_hidden, 0x0000u);
+        x_raw[0] = 0x7FC0u;
+        x_raw[static_cast<std::size_t>(1) * k_hidden] = 0x7F80u;
+        x_raw[static_cast<std::size_t>(2) * k_hidden] = 0xFF80u;
+        w_raw[0] = 0x3F80u;
+        w_raw[static_cast<std::size_t>(5) * k_hidden] = 0x3F80u;
+        w_raw[static_cast<std::size_t>(17) * k_hidden] = 0x3F80u;
+        DeviceArray<uint16_t> dx(x_raw), dw(w_raw);
+        DeviceArray<float> wts(static_cast<std::size_t>(3) * k_topk);
+        DeviceArray<int32_t> idx(static_cast<std::size_t>(3) * k_topk);
+
+        dense::Router args{};
+        args.x_bf16 = dx.get();
+        args.m = 3;
+        args.w_bf16 = dw.get();
+        args.idx = idx.get();
+        args.wts = wts.get();
+        args.hidden = k_hidden;
+        args.experts = k_experts;
+        args.top_k = k_topk;
+        args.use_softmax = true;
+        args.workspace = {scratch.get(), scratch.bytes(), counters.get(), counters.bytes()};
+        dense::router(args, ctx.facts, ctx.paths, ctx.stream.get());
+        ctx.sync();
+        const auto gi = idx.download();
+        const auto gw = wts.download();
+        for (int i = 0; i < 3; ++i) {
+            for (int r = 0; r < k_topk; ++r) {
+                const std::size_t off = static_cast<std::size_t>(i) * k_topk + r;
+                ok &= (gi[off] >= 0 && gi[off] < k_experts);
+                ok &= std::isfinite(gw[off]);
+                for (int r2 = r + 1; r2 < k_topk; ++r2) {
+                    ok &= (gi[off] != gi[static_cast<std::size_t>(i) * k_topk + r2]);
+                }
+            }
+        }
+    }
+
+    {
+        constexpr int k_gh = 256;
+        constexpr int k_ge = 37;
+        constexpr int k_gk = 4;
+        std::vector<uint16_t> x_raw(static_cast<std::size_t>(3) * k_gh, 0x3F80u);
+        std::vector<uint16_t> w_raw(static_cast<std::size_t>(k_ge) * k_gh, 0x0000u);
+        x_raw[0] = 0x7FC0u;
+        x_raw[static_cast<std::size_t>(1) * k_gh] = 0x7F80u;
+        x_raw[static_cast<std::size_t>(2) * k_gh] = 0xFF80u;
+        w_raw[0] = 0x3F80u;
+        w_raw[static_cast<std::size_t>(9) * k_gh] = 0x3F80u;
+        DeviceArray<uint16_t> dx(x_raw), dw(w_raw);
+        DeviceArray<float> wts(static_cast<std::size_t>(3) * k_gk);
+        DeviceArray<int32_t> idx(static_cast<std::size_t>(3) * k_gk);
+
+        dense::Router args{};
+        args.x_bf16 = dx.get();
+        args.m = 3;
+        args.w_bf16 = dw.get();
+        args.idx = idx.get();
+        args.wts = wts.get();
+        args.hidden = k_gh;
+        args.experts = k_ge;
+        args.top_k = k_gk;
+        args.use_softmax = true;
+        args.workspace = {scratch.get(), scratch.bytes(), counters.get(), counters.bytes()};
+        dense::router(args, ctx.facts, ctx.paths, ctx.stream.get());
+        ctx.sync();
+        const auto gi = idx.download();
+        const auto gw = wts.download();
+        for (int i = 0; i < 3; ++i) {
+            for (int r = 0; r < k_gk; ++r) {
+                const std::size_t off = static_cast<std::size_t>(i) * k_gk + r;
+                ok &= (gi[off] >= 0 && gi[off] < k_ge);
+                ok &= std::isfinite(gw[off]);
+                for (int r2 = r + 1; r2 < k_gk; ++r2) {
+                    ok &= (gi[off] != gi[static_cast<std::size_t>(i) * k_gk + r2]);
+                }
+            }
+        }
+    }
+
+    std::printf("%s router_softmax_256_fused alternating M=1..8 & non-finite safety\n",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool test_splitk_gemv_back_to_back_stress(const GpuContext& ctx, Rng& rng) {
+    constexpr int k_iters = 12;
+    constexpr int k_m = 8;
+    bool ok = true;
+
+    {
+        constexpr int k_rows = 256;
+        constexpr int k_cols = 4096;
+        std::vector<DenseMat> ws;
+        std::vector<std::vector<float>> xs;
+        std::vector<DeviceArray<uint16_t>> dxs;
+        std::vector<DeviceArray<uint16_t>> outs;
+        ws.reserve(k_iters);
+        xs.reserve(k_iters);
+        dxs.reserve(k_iters);
+        outs.reserve(k_iters);
+        for (int it = 0; it < k_iters; ++it) {
+            ws.push_back(make_q8_split_dense(rng, k_rows, k_cols, 0.04));
+            xs.push_back(randn_bf16(rng, static_cast<std::size_t>(k_m) * k_cols, 1.0));
+            dxs.emplace_back(to_bf16(xs.back()));
+            outs.emplace_back(static_cast<std::size_t>(k_m) * k_rows);
+        }
+        for (int it = 0; it < k_iters; ++it) {
+            dense::gemv_bf16(dxs[it].get(), k_m, k_cols, ws[it].desc(), outs[it].get(), ctx.facts,
+                             ctx.paths, ctx.stream.get());
+        }
+        ctx.sync();
+        for (int it = 0; it < k_iters; ++it) {
+            const auto got = bf16_download(outs[it]);
+            std::vector<double> ref(got.size());
+            for (int i = 0; i < k_m; ++i) {
+                for (int r = 0; r < k_rows; ++r) {
+                    ref[static_cast<std::size_t>(i) * k_rows + r] =
+                        ws[it].dot(r, &xs[it][static_cast<std::size_t>(i) * k_cols]);
+                }
+            }
+            ok &= check_dp4a_parity("splitk q8_0 stress", got, ref);
+        }
+    }
+
+    for (const int k_cols : {2048, 4096}) {
+        const int k_rows = (k_cols == 2048) ? 512 : 256;
+        std::vector<DenseMat> wgs, wus;
+        std::vector<std::vector<float>> xs;
+        std::vector<DeviceArray<uint16_t>> dxs, outs;
+        wgs.reserve(k_iters);
+        wus.reserve(k_iters);
+        xs.reserve(k_iters);
+        dxs.reserve(k_iters);
+        outs.reserve(k_iters);
+        for (int it = 0; it < k_iters; ++it) {
+            wgs.push_back(make_q8_split_dense(rng, k_rows, k_cols, 0.04));
+            wus.push_back(make_q8_split_dense(rng, k_rows, k_cols, 0.04));
+            xs.push_back(randn_bf16(rng, static_cast<std::size_t>(k_m) * k_cols, 1.0));
+            dxs.emplace_back(to_bf16(xs.back()));
+            outs.emplace_back(static_cast<std::size_t>(k_m) * k_rows);
+        }
+        for (int it = 0; it < k_iters; ++it) {
+            dense::prepare_q8_1(dxs[it].get(), k_m, k_cols, false, ctx.stream.get());
+            dense::gemv_swiglu_bf16_prepared(dxs[it].get(), k_m, k_cols, wgs[it].desc(),
+                                             wus[it].desc(), outs[it].get(), ctx.facts, ctx.paths,
+                                             ctx.stream.get());
+        }
+        ctx.sync();
+        for (int it = 0; it < k_iters; ++it) {
+            const auto got = bf16_download(outs[it]);
+            double err2 = 0.0, ref2 = 0.0;
+            for (int i = 0; i < k_m; ++i) {
+                for (int r = 0; r < k_rows; ++r) {
+                    const std::size_t idx = static_cast<std::size_t>(i) * k_rows + r;
+                    const double g = wgs[it].dot(r, &xs[it][static_cast<std::size_t>(i) * k_cols]);
+                    const double u = wus[it].dot(r, &xs[it][static_cast<std::size_t>(i) * k_cols]);
+                    const double rv = (g / (1.0 + std::exp(-g))) * u;
+                    const double d = static_cast<double>(got[idx]) - rv;
+                    err2 += d * d;
+                    ref2 += rv * rv;
+                }
+            }
+            const double rel_l2 = ref2 > 0.0 ? std::sqrt(err2 / ref2) : std::sqrt(err2);
+            ok &= (rel_l2 < 2.0e-2);
+        }
+    }
+
+    {
+        constexpr int k_rows = 256;
+        constexpr int k_cols = 8192;
+        std::vector<DenseMat> ws;
+        std::vector<std::vector<float>> xs;
+        std::vector<DeviceArray<uint16_t>> dxs, outs;
+        ws.reserve(k_iters);
+        xs.reserve(k_iters);
+        dxs.reserve(k_iters);
+        outs.reserve(k_iters);
+        for (int it = 0; it < k_iters; ++it) {
+            const auto fmt = (it & 1) ? weights::DenseFormat::int8 : weights::DenseFormat::bf16;
+            ws.push_back(make_dense(rng, k_rows, k_cols, fmt, 0.02));
+            xs.push_back(randn_bf16(rng, static_cast<std::size_t>(k_m) * k_cols, 0.5));
+            dxs.emplace_back(to_bf16(xs.back()));
+            outs.emplace_back(static_cast<std::size_t>(k_m) * k_rows);
+        }
+        for (int it = 0; it < k_iters; ++it) {
+            dense::gemv_bf16(dxs[it].get(), k_m, k_cols, ws[it].desc(), outs[it].get(), ctx.facts,
+                             ctx.paths, ctx.stream.get());
+        }
+        ctx.sync();
+        for (int it = 0; it < k_iters; ++it) {
+            const auto got = bf16_download(outs[it]);
+            std::vector<double> ref(got.size()), rnd(got.size());
+            for (int i = 0; i < k_m; ++i) {
+                for (int r = 0; r < k_rows; ++r) {
+                    const double v = ws[it].dot(r, &xs[it][static_cast<std::size_t>(i) * k_cols]);
+                    ref[static_cast<std::size_t>(i) * k_rows + r] = v;
+                    rnd[static_cast<std::size_t>(i) * k_rows + r] = rbf(v);
+                }
+            }
+            const double tol = (ws[it].fmt == weights::DenseFormat::int8) ? (1.0 / 32.0) : (1.0 / 64.0);
+            ok &= OracleCheck{"splitk grid_mma stress", tol, 2e-5, 0.02}(got, ref, &rnd);
+        }
+    }
+
+    std::printf("%s splitk gemv back-to-back stress (q8_split + swiglu_q8_split + grid_splitk)\n",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1276,6 +1562,8 @@ int main() {
             ok &= test_router_softmax_fused(ctx, rng, m, false, true);
         }
         ok &= test_router_softmax_fused(ctx, rng, 2, true, true);
+        ok &= test_router_softmax_fused_alternating_m(ctx, rng);
+        ok &= test_splitk_gemv_back_to_back_stress(ctx, rng);
 
         for (int m : {1, 4, 8}) {
             ok &= test_q8_split_plane(ctx, rng, m, 256, 256);

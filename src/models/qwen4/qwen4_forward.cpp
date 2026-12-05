@@ -851,7 +851,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const StageSta
                                                       bool x_q8_ready, int pos0,
                                                       const int64_t* pos_dev,
                                                       const int32_t* mrope_thw, bool is_prefill,
-                                                      bool sparse_qsa) const {
+                                                      bool sparse_qsa,
+                                                      bool record_snapshots) const {
     const int tokens = x.rows;
     const int hidden = model_.hidden;
     const int q_heads = local_model_.q_heads;
@@ -1069,6 +1070,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const StageSta
         app.pos_dev = pos_dev;
         app.k_raw_tail = st.qsa_k_tail[full_idx];
         app.k_pool_fp8 = st.qsa_k_pool[full_idx];
+        app.k_raw_tail_snap = record_snapshots ? st.qsa_k_tail_snap[full_idx] : nullptr;
         kernels::attn::qsa_index_append(app, c.stream);
     }
 
@@ -1489,7 +1491,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, const StageState& st, int layer_idx,
         auto attn_out =
             lw.full_attn
                 ? run_qsa_layer(c, st, lw, full_attn_index(layer_idx, full_iv), x, x_q8_ready, pos0,
-                                pos_dev, mrope_thw, is_prefill, sparse_qsa)
+                                pos_dev, mrope_thw, is_prefill, sparse_qsa, record_snapshots)
                 : run_gdn_layer(c, st, lw, gdn_index(layer_idx, full_iv), x, x_q8_ready, is_prefill,
                                 record_snapshots);
         hc_q8_valid = false;

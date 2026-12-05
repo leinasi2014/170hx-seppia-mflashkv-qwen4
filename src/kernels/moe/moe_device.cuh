@@ -1906,7 +1906,7 @@ moe_down_m1_stream2_mxfp8_kernel(const uint16_t* __restrict__ act, const int32_t
     constexpr int k_u4_row = k_cb / 16;
     constexpr int k_rows = 2;
 
-    __shared__ uint8_t sc_sh[k_topk][k_rows * k_sb];
+    __shared__ alignas(4) uint8_t sc_sh[k_topk][k_rows * k_sb];
     __shared__ float ybuf[k_topk][k_rows];
 
     const int exp_slot = threadIdx.x >> 4;
@@ -3749,7 +3749,7 @@ moe_up_q8_split_multi_preq_kernel(const int32_t* __restrict__ x_qs, const float*
     constexpr int k_warps = 8;
     constexpr int k_blocks = kH / 32;
 
-    __shared__ int32_t q_qs[k_max_m][k_blocks][8];
+    __shared__ alignas(16) int32_t q_qs[k_max_m][k_blocks][8];
     __shared__ float q_d[k_max_m][k_blocks];
     __shared__ int uexp[k_topk * k_max_m];
     __shared__ uint64_t umask[k_topk * k_max_m];
@@ -3927,7 +3927,7 @@ moe_up_q8_split_m1_kernel(const uint16_t* __restrict__ x, const int32_t* __restr
     constexpr int k_threads = kWarps * 32;
     constexpr int k_blocks = kH / 32;
 
-    __shared__ int32_t q_qs[1][k_blocks][8];
+    __shared__ alignas(16) int32_t q_qs[1][k_blocks][8];
     __shared__ float q_d[1][k_blocks];
     __shared__ Q8SumBuf<false, 1, k_blocks> q_sum;
 
@@ -3983,7 +3983,7 @@ moe_up_q8_split_multi_kernel(const uint16_t* __restrict__ x, const int32_t* __re
     constexpr int k_warps = 8;
     constexpr int k_blocks = kH / 32;
 
-    __shared__ int32_t q_qs[k_max_m][k_blocks][8];
+    __shared__ alignas(16) int32_t q_qs[k_max_m][k_blocks][8];
     __shared__ float q_d[k_max_m][k_blocks];
     __shared__ int uexp[k_topk * k_max_m];
     __shared__ uint64_t umask[k_topk * k_max_m];
@@ -4340,7 +4340,7 @@ moe_down_q8_split_m1_kernel(const uint16_t* __restrict__ act, const int32_t* __r
     constexpr int k_rows = 4;
     constexpr int k_blocks = kI / 32;
 
-    __shared__ int32_t q_qs[k_topk][k_blocks][8];
+    __shared__ alignas(16) int32_t q_qs[k_topk][k_blocks][8];
     __shared__ float q_d[k_topk][k_blocks];
     __shared__ Q8SumBuf<false, k_topk, k_blocks> q_sum;
     __shared__ float s_red[k_topk][k_rows];

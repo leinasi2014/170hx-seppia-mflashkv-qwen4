@@ -2,6 +2,7 @@
 #include "kernels/gdn/gdn_device.cuh"
 
 #include "core/cuda/check.h"
+#include "core/cuda/device_cache.h"
 #include "core/host/math.h"
 
 #include <stdexcept>
@@ -285,9 +286,13 @@ void dispatch_recurrent_kernel(dim3 grid, const Shape& shape, const __nv_bfloat1
         auto* fn =
             recurrent_step_kernel<k_head_dim, OutT, k_tiled_heads, k_fused_gates,
                                   k_max_preload_tokens>;
-        static const cudaError_t attr = cudaFuncSetAttribute(
-            fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-        CUDA_CHECK(attr);
+        static cuda::DeviceCache<bool> carveout_preload;
+        (void)carveout_preload.get([fn] {
+            CUDA_CHECK(cudaFuncSetAttribute(
+                fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                cudaSharedmemCarveoutMaxShared));
+            return true;
+        });
         fn<<<grid, k_threads, 0, stream>>>(q, k, v, q_stride, k_stride, v_stride, g, beta, a, b,
                                            ba_stride, a_log, dt_bias, a_is_neg_exp, state_in,
                                            state_out, state_snapshots, out, shape.k_heads,

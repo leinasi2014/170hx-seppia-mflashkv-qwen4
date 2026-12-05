@@ -73,6 +73,7 @@ constexpr std::string_view k_param_open = "<parameter=";
 constexpr std::string_view k_param_close = "</parameter>";
 constexpr std::size_t k_max_pending_utf8_bytes = 64;
 constexpr std::size_t k_max_header_tokens = 1024;
+constexpr std::size_t k_max_xml_tool_bytes = std::size_t{512} << 10;
 constexpr std::size_t k_prefix_block_bytes = 4096;
 
 int32_t require_id(const Tokenizer& tok, std::string_view name) {
@@ -484,7 +485,12 @@ std::vector<ParsedToolCall> parse_qwen4_tool_block(std::string_view block,
     const std::size_t name_start = fn_open + k_fn_open.size();
     const std::size_t name_end = block.find('>', name_start);
     if (name_end == std::string_view::npos) break;
-    const std::string_view func_name = uni::py_strip(block.substr(name_start, name_end - name_start));
+    const std::string_view raw_name = block.substr(name_start, name_end - name_start);
+    if (raw_name.find_first_of("<>\r\n") != std::string_view::npos) {
+      pos = name_start;
+      continue;
+    }
+    const std::string_view func_name = uni::py_strip(raw_name);
 
     Json args = Json::object();
     std::size_t p = name_end + 1;
@@ -511,7 +517,12 @@ std::vector<ParsedToolCall> parse_qwen4_tool_block(std::string_view block,
           pos = block.size();
           break;
         }
-        const std::string_view key = uni::py_strip(block.substr(key_start, key_end - key_start));
+        const std::string_view raw_key = block.substr(key_start, key_end - key_start);
+        if (raw_key.find_first_of("<>\r\n") != std::string_view::npos) {
+          p = key_start;
+          continue;
+        }
+        const std::string_view key = uni::py_strip(raw_key);
         const std::size_t val_start = key_end + 1;
         const std::size_t val_end = block.find(k_param_close, val_start);
         if (val_end == std::string_view::npos) {
@@ -1180,17 +1191,30 @@ void StreamParser::feed(int32_t tok, std::vector<Delta>& out) {
     if (kind_ == Kind::ToolXml) {
       if (tok == fmt.tool_call_end) {
         const std::string tail = detok_flush();
-        if (!tail.empty()) xml_tool_buf_.append(tail);
+        if (!tail.empty()) push_xml_tool_text(tail, out);
+        if (kind_ != Kind::ToolXml || stopped_by_string_) return;
+        const bool had_block = !xml_tool_buf_.empty();
+        const int before = tool_call_count_;
         flush_xml_tool_block(out);
         state_ = State::Body;
         kind_ = Kind::Text;
+        if (had_block && tool_call_count_ == before && !stopped_by_string_) {
+          push_chatml_plain(k_tool_call_close, out);
+        }
         return;
       }
       if (fmt.tokenizer.is_special(tok)) {
         const std::string tail = detok_flush();
         if (!tail.empty()) push_xml_tool_text(tail, out);
+        if (stopped_by_string_) return;
         const std::string_view sv = fmt.tokenizer.token_bytes_view(tok);
-        if (!sv.empty()) push_xml_tool_text(sv, out);
+        if (!sv.empty()) {
+          if (kind_ == Kind::ToolXml) {
+            push_xml_tool_text(sv, out);
+          } else {
+            route(sv, out);
+          }
+        }
         return;
       }
       const std::string text = detok_push(tok);
@@ -1322,8 +1346,14 @@ void StreamParser::end_body(std::vector<Delta>& out) {
   }
   const std::string tail = detok_flush();
   if (kind_ == Kind::ToolXml) {
-    if (!tail.empty()) xml_tool_buf_.append(tail);
-    flush_xml_tool_block(out);
+    if (!tail.empty()) push_xml_tool_text(tail, out);
+    if (kind_ == Kind::ToolXml && !stopped_by_string_) {
+      flush_xml_tool_block(out);
+    }
+    if (!stopped_by_string_ && !hold_.empty()) {
+      emit_content(hold_, out);
+      hold_.clear();
+    }
     in_think_tag_ = false;
     state_ = State::Outside;
     kind_ = Kind::None;
@@ -1333,6 +1363,10 @@ void StreamParser::end_body(std::vector<Delta>& out) {
   if (stopped_by_string_) return;
   if (kind_ == Kind::ToolXml) {
     flush_xml_tool_block(out);
+    if (!stopped_by_string_ && !hold_.empty()) {
+      emit_content(hold_, out);
+      hold_.clear();
+    }
   } else if (kind_ == Kind::Text) {
     flush_think_tag_buf(out);
     if (fmt_->is_chatml && !stopped_by_string_) {
@@ -1474,15 +1508,62 @@ void StreamParser::enter_xml_tool(std::vector<Delta>& out) {
 }
 
 void StreamParser::push_xml_tool_text(std::string_view text, std::vector<Delta>& out) {
+  if (stopped_by_string_) return;
+  const std::size_t prev_len = xml_tool_buf_.size();
   xml_tool_buf_.append(text);
-  const std::size_t close_pos = xml_tool_buf_.find(k_tool_call_close);
-  if (close_pos == std::string::npos) return;
-  const std::string after = xml_tool_buf_.substr(close_pos + k_tool_call_close.size());
-  xml_tool_buf_.resize(close_pos);
-  flush_xml_tool_block(out);
-  state_ = State::Body;
-  kind_ = Kind::Text;
-  if (!after.empty()) route(after, out);
+
+  const std::size_t close_scan =
+      prev_len > k_tool_call_close.size() ? (prev_len - k_tool_call_close.size() + 1) : 0;
+  const std::size_t close_pos = xml_tool_buf_.find(k_tool_call_close, close_scan);
+
+  if (!stop_.empty()) {
+    std::size_t stop_pos = std::string::npos;
+    for (const std::string& s : stop_) {
+      if (s.empty()) continue;
+      const std::size_t scan = prev_len > s.size() ? (prev_len - s.size() + 1) : 0;
+      const std::size_t hit = xml_tool_buf_.find(s, scan);
+      if (hit != std::string::npos) stop_pos = std::min(stop_pos, hit);
+    }
+    if (stop_pos != std::string::npos && (close_pos == std::string::npos || stop_pos < close_pos)) {
+      xml_tool_buf_.resize(stop_pos);
+      flush_xml_tool_block(out);
+      if (!hold_.empty()) {
+        emit_content(hold_, out);
+        hold_.clear();
+      }
+      stopped_by_string_ = true;
+      state_ = State::Body;
+      kind_ = Kind::Text;
+      return;
+    }
+  }
+
+  if (close_pos != std::string::npos) {
+    const std::string after = xml_tool_buf_.substr(close_pos + k_tool_call_close.size());
+    xml_tool_buf_.resize(close_pos);
+    const bool had_block = !xml_tool_buf_.empty();
+    const int before = tool_call_count_;
+    flush_xml_tool_block(out);
+    state_ = State::Body;
+    kind_ = Kind::Text;
+    if (had_block && tool_call_count_ == before && !stopped_by_string_) {
+      push_chatml_plain(k_tool_call_close, out);
+    }
+    if (!after.empty() && !stopped_by_string_) route(after, out);
+    return;
+  }
+
+  if (xml_tool_buf_.size() > k_max_xml_tool_bytes) {
+    std::string raw;
+    raw.reserve(k_tool_call_open.size() + xml_tool_buf_.size());
+    raw.append(k_tool_call_open);
+    raw.append(xml_tool_buf_);
+    xml_tool_buf_.clear();
+    xml_tool_buf_.shrink_to_fit();
+    state_ = State::Body;
+    kind_ = Kind::Text;
+    push_chatml_plain(raw, out);
+  }
 }
 
 void StreamParser::emit_parsed_tool_call(std::string_view name, std::string_view arguments,
@@ -1498,11 +1579,22 @@ void StreamParser::emit_parsed_tool_call(std::string_view name, std::string_view
 void StreamParser::flush_xml_tool_block(std::vector<Delta>& out) {
   const std::string block = std::move(xml_tool_buf_);
   xml_tool_buf_.clear();
-  for (const ParsedToolCall& tc : parse_qwen4_tool_block(block, tool_param_types_)) {
+  const std::vector<ParsedToolCall> parsed = parse_qwen4_tool_block(block, tool_param_types_);
+  if (parsed.empty()) {
+    if (!block.empty()) {
+      std::string raw;
+      raw.reserve(k_tool_call_open.size() + block.size());
+      raw.append(k_tool_call_open);
+      raw.append(block);
+      push_chatml_plain(raw, out);
+    }
+    return;
+  }
+  for (const ParsedToolCall& tc : parsed) {
     emit_parsed_tool_call(tc.name, tc.arguments, out);
   }
-  if (tool_call_count_ > 0) after_tool_call_ = true;
-  if (tool_call_count_ > 0 && !content_emitted_) ws_buf_.clear();
+  after_tool_call_ = true;
+  if (!content_emitted_) ws_buf_.clear();
 }
 
 void StreamParser::emit_reasoning(std::string_view text, std::vector<Delta>& out) {

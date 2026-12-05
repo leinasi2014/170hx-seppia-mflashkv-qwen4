@@ -17,7 +17,7 @@ int main() {
             SEPPIA_TEST_CHECK(parsed.has_value());
             opt.overrides.kv = *parsed;
         }
-        opt.overrides.prefill_chunk_tokens = 512;
+        opt.overrides.prefill_chunk_tokens = 300;
         opt.tier.host_mode = tier::HostMode::fixed_bytes;
         opt.tier.host_budget_bytes = std::size_t{2048} << 20;
         opt.tier.min_park_tokens = 256;
@@ -29,9 +29,9 @@ int main() {
         const std::vector<int32_t> suffix = make_random_ids(204, 24);
         const Sampling greedy = greedy_sampling();
 
-        const GenOut ref_a = run_generate(*engine, prompt_a, 16, greedy);
+        const GenOut ref_a = run_generate(*engine, prompt_a, 48, greedy);
         SEPPIA_TEST_EQ(ref_a.stats.reuse, ReuseMode::none);
-        SEPPIA_TEST_EQ(ref_a.tokens.size(), std::size_t{16});
+        SEPPIA_TEST_EQ(ref_a.tokens.size(), std::size_t{48});
 
         std::vector<int32_t> follow_a = prompt_a;
         follow_a.insert(follow_a.end(), ref_a.tokens.begin(), ref_a.tokens.begin() + 2);
@@ -44,8 +44,8 @@ int main() {
         SEPPIA_TEST_EQ(ext_out.stats.reused_tokens, static_cast<int>(prompt_a.size()));
 
         (void)run_generate(*engine, prompt_other, 4, greedy);
-        const GenOut gen_a = run_generate(*engine, prompt_a, 32, greedy);
-        SEPPIA_TEST_EQ(gen_a.tokens.size(), std::size_t{32});
+        const GenOut gen_a = run_generate(*engine, prompt_a, 48, greedy);
+        SEPPIA_TEST_EQ(gen_a.tokens.size(), std::size_t{48});
         const GenOut ckpt_out = run_generate(*engine, follow_a, 24, greedy);
         SEPPIA_TEST_EQ(ckpt_out.stats.reuse, ReuseMode::checkpoint);
         SEPPIA_TEST_EQ(ckpt_out.stats.reused_tokens, static_cast<int>(prompt_a.size()));
@@ -63,7 +63,7 @@ int main() {
 
         opt.tier.host_mode = tier::HostMode::fixed_bytes;
         auto park_engine = open_engine(opt);
-        const GenOut pa = run_generate(*park_engine, prompt_a, 16, greedy);
+        const GenOut pa = run_generate(*park_engine, prompt_a, 48, greedy);
         SEPPIA_TEST_CHECK(pa.tokens == ref_a.tokens);
         (void)run_generate(*park_engine, prompt_b, 8, greedy);
         const GenOut park_out = run_generate(*park_engine, follow_a, 24, greedy);

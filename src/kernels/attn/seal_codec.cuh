@@ -492,12 +492,23 @@ __device__ __forceinline__ void write_seal_row(float (&x)[4], __nv_bfloat16* out
 template <int B>
 struct ViterbiWarpSmem {
     static constexpr int k_ns = 1 << (10 - B);
+    // +4 floats per B=4 cost half (+32B/warp) shifts states 32..63 by 4 banks to avoid 2-way LDS.128 conflicts.
+    static constexpr int k_cost_stride = (B == 4) ? (k_ns + 4) : k_ns;
     static constexpr int k_bp_row_bytes = (B == 4) ? 32 : 64;
     static constexpr int k_cost_off = 0;
-    static constexpr int k_z_off = k_cost_off + 2 * k_ns * 4;
+    static constexpr int k_z_off = k_cost_off + 2 * k_cost_stride * 4;
     static constexpr int k_bp_off = k_z_off + 128 * 4;
     static constexpr int k_bytes = k_bp_off + 128 * k_bp_row_bytes;
 };
+
+template <int B>
+__device__ __forceinline__ int viterbi_cost_idx(int s) {
+    if constexpr (B == 4) {
+        return s + ((s >> 5) << 2);
+    } else {
+        return s;
+    }
+}
 
 template <int B>
 __device__ __forceinline__ void seal_viterbi_warp(const float (&z_lane)[4], uint32_t* dst_words,
@@ -536,11 +547,12 @@ __device__ __forceinline__ void seal_viterbi_warp(const float (&z_lane)[4], uint
         for (int k = 0; k < k_spl; ++k) {
             const int sp = lane + 32 * k;
             const int base = (sp << B) & k_smask;
+            const int base_idx = viterbi_cost_idx<B>(base);
             float best_c = 1e30f;
             uint32_t best_p = 0u;
 #pragma unroll
             for (int p4 = 0; p4 < k_nb / 4; ++p4) {
-                const float4 cv = *reinterpret_cast<const float4*>(cur_c + base + 4 * p4);
+                const float4 cv = *reinterpret_cast<const float4*>(cur_c + base_idx + 4 * p4);
                 const int q0 = (k * (k_nb / 2)) + 2 * p4;
                 const float2 c01 = unpack_f16x2(cb[q0]);
                 const float2 c23 = unpack_f16x2(cb[q0 + 1]);
@@ -569,7 +581,7 @@ __device__ __forceinline__ void seal_viterbi_warp(const float (&z_lane)[4], uint
                     best_p = static_cast<uint32_t>(4 * p4 + 3);
                 }
             }
-            nxt_c[sp] = best_c;
+            nxt_c[viterbi_cost_idx<B>(sp)] = best_c;
             if constexpr (B == 2) {
                 bp_pack |= (best_p << (2 * k));
             } else {
@@ -603,15 +615,15 @@ __device__ __forceinline__ void seal_viterbi_warp(const float (&z_lane)[4], uint
     };
 
 #pragma unroll
-    for (int k = 0; k < k_spl; ++k) cost_buf[lane + 32 * k] = 0.0f;
+    for (int k = 0; k < k_spl; ++k) cost_buf[viterbi_cost_idx<B>(lane + 32 * k)] = 0.0f;
     __syncwarp();
 
     int ping = 0;
 #pragma unroll 1
     for (int step = 0; step < 2 * k_pad; ++step) {
         const int d = (128 - k_pad + step) & 127;
-        dp_step(cost_buf + ping * k_ns, cost_buf + (1 - ping) * k_ns, s_z[d],
-                step >= k_pad ? (step - k_pad) : -1);
+        dp_step(cost_buf + ping * V::k_cost_stride, cost_buf + (1 - ping) * V::k_cost_stride,
+                s_z[d], step >= k_pad ? (step - k_pad) : -1);
         ping = 1 - ping;
         __syncwarp();
     }
@@ -621,7 +633,7 @@ __device__ __forceinline__ void seal_viterbi_warp(const float (&z_lane)[4], uint
 #pragma unroll
     for (int k = 0; k < k_spl; ++k) {
         const int s = lane + 32 * k;
-        const float c = cost_buf[ping * k_ns + s];
+        const float c = cost_buf[ping * V::k_cost_stride + viterbi_cost_idx<B>(s)];
         if (c < best_end) {
             best_end = c;
             best_s = s;
@@ -649,14 +661,15 @@ __device__ __forceinline__ void seal_viterbi_warp(const float (&z_lane)[4], uint
 #pragma unroll
     for (int k = 0; k < k_spl; ++k) {
         const int s = lane + 32 * k;
-        cost_buf[s] = (s == s_init) ? 0.0f : 1e30f;
+        cost_buf[viterbi_cost_idx<B>(s)] = (s == s_init) ? 0.0f : 1e30f;
     }
     __syncwarp();
 
     ping = 0;
 #pragma unroll 1
     for (int d = 0; d < 128; ++d) {
-        dp_step(cost_buf + ping * k_ns, cost_buf + (1 - ping) * k_ns, s_z[d], d);
+        dp_step(cost_buf + ping * V::k_cost_stride, cost_buf + (1 - ping) * V::k_cost_stride,
+                s_z[d], d);
         ping = 1 - ping;
         __syncwarp();
     }

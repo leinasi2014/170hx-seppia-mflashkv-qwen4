@@ -384,7 +384,8 @@ q6k_topk_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restrict__ 
         }
 #pragma unroll
         for (int mi = 0; mi < M; ++mi) {
-            const float v = __bfloat162float(__float2bfloat16_rn(warp_sum(acc[mi])));
+            const float v = seppia::kernels::common::sanitize_topk_logit(
+                __bfloat162float(__float2bfloat16_rn(warp_sum(acc[mi]))));
             if (lane == 0 && seppia::kernels::common::topk_better(v, row, kth_val[mi], kth_id[mi])) {
                 seppia::kernels::common::insert_topk_smem(sm_vals[warp][mi], sm_ids[warp][mi],
                                                           top_k, v, row);
@@ -550,7 +551,8 @@ q6k_topk_mma_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restric
         if (pm < M && (r0 + pr) < valid_vocab) {
             const float sum = sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] +
                               sm.red[3][pm][pr];
-            v = __bfloat162float(__float2bfloat16_rn(sum));
+            v = seppia::kernels::common::sanitize_topk_logit(
+                __bfloat162float(__float2bfloat16_rn(sum)));
             pass = seppia::kernels::common::topk_better(v, r0 + pr, sm_kth_val[pm], sm_kth_id[pm]);
         }
         const uint32_t warp_mask = __ballot_sync(0xFFFFFFFFu, pass);
@@ -1508,6 +1510,10 @@ void launch_block_attention_mma(const __nv_bfloat16* q, const __nv_bfloat16* k_b
 template <int U>
 __device__ __forceinline__ void warp_extract_topk(float (&vals)[U], int32_t (&ids)[U], int top_k,
                                                   int lane, float* dst_vals, int32_t* dst_ids) {
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+        vals[u] = seppia::kernels::common::sanitize_topk_logit(vals[u]);
+    }
     for (int r = 0; r < top_k; ++r) {
         float my_v = vals[0];
         int32_t my_i = ids[0];
@@ -1529,7 +1535,7 @@ __device__ __forceinline__ void warp_extract_topk(float (&vals)[U], int32_t (&id
         }
         const uint32_t match =
             __ballot_sync(0xFFFFFFFFu, bi != 0x7FFFFFFF && my_i == bi && my_v == bv);
-        if (match != 0u && (__ffs(match) - 1) == lane) {
+        if (match != 0u && (__ffs(static_cast<int>(match)) - 1) == lane) {
 #pragma unroll
             for (int u = 0; u < U; ++u) {
                 if (u == best_u) {
@@ -1639,7 +1645,8 @@ topk_stage1_kernel(const float* __restrict__ logits, int valid_vocab, int row_st
     for (int u = 0; u < 4; ++u) {
         const int idx = begin + u * 256 + tid;
         const bool in_bounds = (idx < end);
-        svals[u] = in_bounds ? __ldg(row_ptr + idx) : -INFINITY;
+        svals[u] = in_bounds ? seppia::kernels::common::sanitize_topk_logit(__ldg(row_ptr + idx))
+                             : -INFINITY;
         sids[u] = in_bounds ? idx : 0x7FFFFFFF;
     }
     block_seed_topk_1024(svals, sids, tid, top_k, sm_vals, sm_ids, sm_cvals, sm_cids, &sm_kth_val,
@@ -1656,7 +1663,9 @@ topk_stage1_kernel(const float* __restrict__ logits, int valid_vocab, int row_st
         for (int u = 0; u < 4; ++u) {
             const int idx = base + u * 256 + tid;
             const bool in_bounds = idx < end;
-            const float v = in_bounds ? __ldg(row_ptr + idx) : -INFINITY;
+            const float v =
+                in_bounds ? seppia::kernels::common::sanitize_topk_logit(__ldg(row_ptr + idx))
+                          : -INFINITY;
             const bool p = in_bounds && seppia::kernels::common::topk_better(v, idx, kth_v, kth_i);
             vals[u] = v;
             ids[u] = idx;
@@ -1705,7 +1714,9 @@ topk_stage2_kernel(const float* __restrict__ stage_vals, const int32_t* __restri
         const int32_t id = in_bounds ? __ldg(stage_ids + row_off + static_cast<std::size_t>(i))
                                      : 0x7FFFFFFF;
         const bool valid = in_bounds && (id != 0x7FFFFFFF);
-        svals[u] = valid ? __ldg(stage_vals + row_off + static_cast<std::size_t>(i)) : -INFINITY;
+        svals[u] = valid ? seppia::kernels::common::sanitize_topk_logit(
+                               __ldg(stage_vals + row_off + static_cast<std::size_t>(i)))
+                         : -INFINITY;
         sids[u] = valid ? id : 0x7FFFFFFF;
     }
     block_seed_topk_1024(svals, sids, tid, top_k, sm_vals, sm_ids, sm_cvals, sm_cids, &sm_kth_val,
@@ -1725,8 +1736,9 @@ topk_stage2_kernel(const float* __restrict__ stage_vals, const int32_t* __restri
             const int32_t id = in_bounds ? __ldg(stage_ids + row_off + static_cast<std::size_t>(i))
                                          : 0x7FFFFFFF;
             const bool valid = in_bounds && (id != 0x7FFFFFFF);
-            const float v =
-                valid ? __ldg(stage_vals + row_off + static_cast<std::size_t>(i)) : -INFINITY;
+            const float v = valid ? seppia::kernels::common::sanitize_topk_logit(
+                                        __ldg(stage_vals + row_off + static_cast<std::size_t>(i)))
+                                  : -INFINITY;
             const bool p = valid && seppia::kernels::common::topk_better(v, id, kth_v, kth_i);
             vals[u] = v;
             ids[u] = id;

@@ -120,7 +120,7 @@ Config parse_config_json(std::string_view json_text) {
     } else if (mode == "before_correction") {
         cfg.softcap_mode = SoftcapMode::before_correction;
     } else {
-        throw std::invalid_argument("dflash2: unknown selector_softcap_mode  + mode + ");
+        throw std::invalid_argument("dflash2: unknown selector_softcap_mode '" + mode + "'");
     }
     if (dc.contains("target_layer_ids") && dc["target_layer_ids"].is_array()) {
         cfg.target_layer_ids = dc["target_layer_ids"].get<std::vector<int>>();

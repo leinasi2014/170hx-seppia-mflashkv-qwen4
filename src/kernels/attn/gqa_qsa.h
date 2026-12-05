@@ -126,6 +126,7 @@ struct QsaIndexAppend {
     const int64_t* pos_dev = nullptr;
     float* k_raw_tail = nullptr;
     uint8_t* k_pool_fp8 = nullptr;
+    float* k_raw_tail_snap = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexAppend>);
 static_assert(!std::is_polymorphic_v<QsaIndexAppend>);

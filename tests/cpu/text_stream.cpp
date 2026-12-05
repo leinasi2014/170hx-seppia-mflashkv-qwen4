@@ -905,6 +905,69 @@ void test_qwen4_tool_call_parser() {
     SEPPIA_TEST_EQ(parsed.at("expr").get<std::string>(), std::string("2+2"));
     SEPPIA_TEST_EQ(parsed.at("n").get<int>(), 4);
   }
+
+  {
+    StreamOptions opts;
+    opts.stop = {"HALT"};
+    std::vector<int32_t> ids = {tc_open};
+    append_ids(ids, raw_bytes_to_ids("\n<function=broken\nhello HALT trailing"));
+    ids.push_back(im_end);
+    const Completion r = fmt.parse(ids, std::array<int32_t, 2>{think_start, think_end}, opts);
+    SEPPIA_TEST_CHECK(r.tool_calls.empty());
+    SEPPIA_TEST_EQ(*r.finish_reason, "stop");
+    SEPPIA_TEST_EQ(r.content, "<tool_call>\n<function=broken\nhello ");
+  }
+
+  {
+    StreamOptions opts;
+    std::vector<int32_t> ids = {tc_open};
+    append_ids(ids, raw_bytes_to_ids("<function=foo\n<parameter=a>1</parameter></function>"));
+    ids.push_back(tc_close);
+    ids.push_back(im_end);
+    const Completion r = fmt.parse(ids, std::array<int32_t, 2>{think_start, think_end}, opts);
+    SEPPIA_TEST_CHECK(r.tool_calls.empty());
+    SEPPIA_TEST_EQ(*r.finish_reason, "stop");
+    SEPPIA_TEST_EQ(
+        r.content,
+        "<tool_call><function=foo\n<parameter=a>1</parameter></function></tool_call>");
+  }
+
+  {
+    StreamOptions opts;
+    std::vector<int32_t> ids = {tc_open};
+    append_ids(ids, raw_bytes_to_ids("<function=broken"));
+    ids.push_back(im_end);
+    const Completion r = fmt.parse(ids, std::array<int32_t, 2>{think_start, think_end}, opts);
+    SEPPIA_TEST_CHECK(r.tool_calls.empty());
+    SEPPIA_TEST_EQ(*r.finish_reason, "stop");
+    SEPPIA_TEST_EQ(r.content, "<tool_call><function=broken");
+  }
+
+  {
+    StreamOptions opts;
+    opts.accumulate = false;
+    StreamParser p = fmt.parser(std::array<int32_t, 2>{think_start, think_end}, opts);
+    std::vector<Delta> deltas;
+    p.feed(tc_open, deltas);
+    const int32_t tok_a = raw_bytes_to_ids("a")[0];
+    std::size_t content_bytes = 0;
+    constexpr int k_total = (512 << 10) + 64;
+    for (int i = 0; i < k_total; ++i) {
+      deltas.clear();
+      p.feed(tok_a, deltas);
+      for (const Delta& d : deltas) {
+        if (!d.content.empty()) content_bytes += d.content.size();
+      }
+    }
+    deltas.clear();
+    p.feed(im_end, deltas);
+    p.finish(deltas);
+    for (const Delta& d : deltas) {
+      if (!d.content.empty()) content_bytes += d.content.size();
+    }
+    SEPPIA_TEST_EQ(*p.finish_reason(), "stop");
+    SEPPIA_TEST_CHECK(content_bytes == std::string_view("<tool_call>").size() + k_total);
+  }
 }
 
 }  // namespace

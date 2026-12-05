@@ -290,6 +290,7 @@ class DFlash2 final : public draft::Drafter {
     int length_ = 0;
     int checkpoint_length_ = 0;
     bool has_checkpoint_ = false;
+    std::vector<int32_t> ckpt_ctx_meta_;
     uint64_t fingerprint_hash_ = 0;
     Stream last_stream_ = nullptr;
 

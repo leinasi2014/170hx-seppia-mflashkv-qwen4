@@ -143,6 +143,11 @@ void Qwen4Runtime::rollback_recurrent_to(int accepted_idx) {
     const std::size_t conv_elems = gdn_conv_layer_elems(local_model_);
     const std::size_t rec_elems = gdn_rec_layer_elems(local_model_);
     const int iv = model_.full_attn_interval > 0 ? model_.full_attn_interval : k_full_interval;
+    const int ratio =
+        model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
+    const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
+    const std::size_t qsa_tail_elems =
+        static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd);
     for (StageState& st : state_->stages) {
         const cuda::ScopedDevice guard(st.spec.device);
         const Stream s = st.stream.get();
@@ -154,6 +159,14 @@ void Qwen4Runtime::rollback_recurrent_to(int accepted_idx) {
                 st.gdn_rec_snap[gi] + static_cast<std::size_t>(accepted_idx) * rec_elems;
             kernels_q4::copy_f32_device(conv_src, st.gdn_conv[gi], conv_elems, s);
             kernels_q4::copy_f32_device(rec_src, st.gdn_rec[gi], rec_elems, s);
+        }
+        for (const int layer : st.full_layers) {
+            const auto f = static_cast<std::size_t>(full_attn_index(layer, iv));
+            if (st.qsa_k_tail_snap[f] != nullptr) {
+                const float* tail_src =
+                    st.qsa_k_tail_snap[f] + static_cast<std::size_t>(accepted_idx) * qsa_tail_elems;
+                kernels_q4::copy_f32_device(tail_src, st.qsa_k_tail[f], qsa_tail_elems, s);
+            }
         }
         if (st.front && state_->has_ple && st.ple_conv_snap != nullptr) {
             const std::size_t ple_elems = ple_conv_state_elems(model_);
@@ -257,7 +270,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
     std::span<const int32_t> prompt_ids) {
     const bool has_snaps = std::any_of(
         state_->stages.begin(), state_->stages.end(),
-        [](const StageState& st) { return !st.gdn_conv_snap.empty(); });
+        [](const StageState& st) { return static_cast<bool>(st.snap_arena); });
     if (!sampling.forced.empty() || !has_snaps) {
         return run_plain_decode(first_logits_dev, start_pos, max_new_tokens, sampling, stop_ids,
                                 on_tokens, cancel, prompt_ids);

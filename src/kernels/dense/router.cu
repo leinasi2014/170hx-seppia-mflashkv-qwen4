@@ -5,6 +5,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdint>
 
 namespace cg = cooperative_groups;
@@ -204,7 +205,8 @@ __device__ __forceinline__ void warp_softmax_top8_256_cg(const float* __restrict
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int e = e_base + i;
-        const uint32_t ord = isnan(vals[i]) ? 0u : router_f32_order_key(vals[i]);
+        const float v = isnan(vals[i]) ? -INFINITY : (vals[i] + 0.0f);
+        const uint32_t ord = router_f32_order_key(v);
         key[i] = (static_cast<uint64_t>(ord) << 8) | static_cast<uint64_t>(255 - e);
     }
 
@@ -241,11 +243,16 @@ __device__ __forceinline__ void warp_softmax_top8_256_cg(const float* __restrict
 
     const float max_v = __shfl_sync(0xFFFFFFFFu, sel_v, 0);
     if (lane < 8) {
-        const float p = expf(sel_v - max_v);
+        float p = 0.0f;
+        if (isfinite(max_v)) {
+            p = expf(sel_v - max_v);
+        } else if (max_v > 0.0f) {
+            p = (sel_v == max_v) ? 1.0f : 0.0f;
+        }
         float sum = p;
 #pragma unroll
         for (int off = 4; off > 0; off >>= 1) sum += __shfl_xor_sync(0xFFu, sum, off);
-        const float inv = sum > 0.0f ? (1.0f / sum) : 0.0f;
+        const float inv = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
         irow[lane] = sel_i;
         wrow[lane] = p * inv;
     }
@@ -370,7 +377,6 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
             const float s = reduce_scatter<32, M>(acc);
             if (lane < M) __stcg(ws_logits + static_cast<std::size_t>(lane) * 256 + e0 + warp, s);
         }
-        __syncthreads();
     } else {
         const int lr = warp >> 1;
         const int sk = warp & 1;
@@ -419,9 +425,10 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
             __stcg(ws_logits + static_cast<std::size_t>(m) * 256 + e0 + r,
                    s_part[r][0][m] + s_part[r][1][m]);
         }
-        __syncthreads();
     }
 
+    __threadfence();
+    __syncthreads();
     if (tid == 0) {
         uint32_t ticket;
         // Acquire-release atomic orders prior ws_logits stores before last-CTA reads.
@@ -429,7 +436,12 @@ router_softmax_256_fused_kernel(const __nv_bfloat16* __restrict__ x,
                      : "=r"(ticket)
                      : "l"(cnt_rt)
                      : "memory");
-        s_last = ((ticket & (k_grid - 1u)) == (k_grid - 1u)) ? 1u : 0u;
+        const bool is_last = ((ticket + 1u) == static_cast<uint32_t>(k_grid));
+        if (is_last) {
+            // Reset before pdl_launch_dependents so any dependent launch observes zero.
+            asm volatile("st.relaxed.gpu.global.u32 [%0], 0;" :: "l"(cnt_rt) : "memory");
+        }
+        s_last = is_last ? 1u : 0u;
     }
     __syncthreads();
     if (s_last == 0u) return;

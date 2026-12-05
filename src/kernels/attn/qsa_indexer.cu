@@ -115,9 +115,31 @@ qsa_append_blocks_kernel(const uint16_t* __restrict__ k_raw,
 __global__ void __launch_bounds__(32)
 qsa_save_tail_kernel(const uint16_t* __restrict__ k_raw, int compress_ratio, int tokens,
                      int64_t pos0_val, const int64_t* __restrict__ pos_dev,
-                     float* __restrict__ k_raw_tail) {
+                     float* __restrict__ k_raw_tail, float* __restrict__ k_raw_tail_snap) {
     const int lane = static_cast<int>(threadIdx.x);
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
+    if (k_raw_tail_snap != nullptr) {
+        const std::size_t tail_elems = static_cast<std::size_t>(compress_ratio) * k_qsa_head_dim;
+        int slot = static_cast<int>(p0 % compress_ratio);
+        for (int s = 0; s < tokens; ++s) {
+            if (slot + 1 < compress_ratio) {
+                float v[4];
+                load_bf16x4(k_raw + static_cast<std::size_t>(s) * k_qsa_head_dim + 4 * lane, v);
+                *reinterpret_cast<float4*>(
+                    k_raw_tail + static_cast<std::size_t>(slot) * k_qsa_head_dim + 4 * lane) =
+                    make_float4(v[0], v[1], v[2], v[3]);
+            }
+            float* const snap = k_raw_tail_snap + static_cast<std::size_t>(s) * tail_elems;
+            for (int r = 0; r < compress_ratio; ++r) {
+                const float4 cur = *reinterpret_cast<const float4*>(
+                    k_raw_tail + static_cast<std::size_t>(r) * k_qsa_head_dim + 4 * lane);
+                *reinterpret_cast<float4*>(
+                    snap + static_cast<std::size_t>(r) * k_qsa_head_dim + 4 * lane) = cur;
+            }
+            if (++slot == compress_ratio) slot = 0;
+        }
+        return;
+    }
     const int64_t n_end = p0 + tokens;
     const int64_t tail_start = (n_end / compress_ratio) * compress_ratio;
     const int64_t write_lo = p0 > tail_start ? p0 : tail_start;
@@ -485,6 +507,8 @@ void qsa_index_append(const QsaIndexAppend& args, Stream stream) {
                  "qsa_index_append: invalid rope_theta");
     SEPPIA_CHECK(args.k_raw != nullptr && args.k_raw_tail != nullptr && args.k_pool_fp8 != nullptr,
                  "qsa_index_append: null pointer");
+    SEPPIA_CHECK(args.k_raw_tail_snap != args.k_raw_tail,
+                 "qsa_index_append: k_raw_tail_snap aliases k_raw_tail");
 
     auto s = static_cast<cudaStream_t>(stream);
     const float neg_2_log_theta_over_d =
@@ -509,7 +533,7 @@ void qsa_index_append(const QsaIndexAppend& args, Stream stream) {
 
     qsa_save_tail_kernel<<<1, 32, 0, s>>>(static_cast<const uint16_t*>(args.k_raw),
                                           args.compress_ratio, args.tokens, args.pos0, args.pos_dev,
-                                          args.k_raw_tail);
+                                          args.k_raw_tail, args.k_raw_tail_snap);
     CUDA_CHECK(cudaGetLastError());
 }
 

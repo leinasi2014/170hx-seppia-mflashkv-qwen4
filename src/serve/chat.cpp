@@ -123,16 +123,22 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
         auto wait = k_poll_interval;
         if (deadline.has_value()) {
             const Clock::time_point now_before = Clock::now();
-            if (now_before >= *deadline) throw RequestTimedOut{};
-            const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now_before);
-            wait = std::min(wait, std::max(std::chrono::milliseconds(1), rem));
+            if (now_before >= *deadline) {
+                wait = std::chrono::milliseconds(0);
+            } else {
+                const auto rem =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now_before);
+                wait = std::min(wait, std::max(std::chrono::milliseconds(1), rem));
+            }
         }
         JobBatch batch = x.job->take(wait);
         const Clock::time_point now = Clock::now();
-        if (deadline.has_value() && now >= *deadline) throw RequestTimedOut{};
-        if (now - last_check >= k_poll_interval) {
-            last_check = now;
-            if (is_gone()) throw ClientDisconnected{};
+        if (!batch.end) {
+            if (deadline.has_value() && now >= *deadline) throw RequestTimedOut{};
+            if (now - last_check >= k_poll_interval) {
+                last_check = now;
+                if (is_gone()) throw ClientDisconnected{};
+            }
         }
         if (batch.empty()) continue;
 

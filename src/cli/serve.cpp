@@ -116,11 +116,12 @@ int serve(int argc, char** argv) {
         std::cerr << "seppia serve: error: invalid image limits\n";
         return 2;
     }
-    if (ap.given("--temperature") && (temperature < 0.0 || temperature > 2.0)) {
+    if (ap.given("--temperature") &&
+        (!std::isfinite(temperature) || temperature < 0.0 || temperature > 2.0)) {
         std::cerr << "seppia serve: error: --temperature must be in [0, 2]\n";
         return 2;
     }
-    if (ap.given("--top-p") && (top_p <= 0.0 || top_p > 1.0)) {
+    if (ap.given("--top-p") && (!std::isfinite(top_p) || top_p <= 0.0 || top_p > 1.0)) {
         std::cerr << "seppia serve: error: --top-p must be in (0, 1]\n";
         return 2;
     }

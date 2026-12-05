@@ -4,6 +4,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -12,8 +13,20 @@ namespace seppia::kernels::common {
 inline constexpr int k_max_generic_topk_experts = 65536;
 inline constexpr int k_max_generic_topk = 32;
 
+__device__ __forceinline__ float sanitize_topk_logit(float v) {
+    return isnan(v) ? -INFINITY : (v + 0.0f);
+}
+
+__device__ __forceinline__ float safe_softmax_weight(float v, float row_max) {
+    if (isfinite(row_max)) return expf(v - row_max);
+    if (row_max > 0.0f) return (v == row_max) ? 1.0f : 0.0f;
+    return 0.0f;
+}
+
 __device__ __forceinline__ bool topk_better(float v_a, int32_t id_a, float v_b, int32_t id_b) {
-    if (v_a != v_b) return v_a > v_b;
+    const float a = isnan(v_a) ? -INFINITY : v_a;
+    const float b = isnan(v_b) ? -INFINITY : v_b;
+    if (a != b) return a > b;
     return id_a < id_b;
 }
 
@@ -55,9 +68,12 @@ __device__ __forceinline__ void block_sigmoid_topk_256(const float* __restrict__
                 }
             }
             if (used) continue;
-            const float s = 1.0f / (1.0f + expf(-lrow[e]));
-            const float b = bias ? bias[e] : 0.0f;
-            const uint32_t o = float_order_key(s + b + 0.0f);
+            const float l = sanitize_topk_logit(lrow[e]);
+            const float s = 1.0f / (1.0f + expf(-l));
+            const float raw_b = bias ? bias[e] : 0.0f;
+            const float b = isnan(raw_b) ? 0.0f : raw_b;
+            const float score = sanitize_topk_logit(s + b);
+            const uint32_t o = float_order_key(score);
             const uint64_t key =
                 (static_cast<uint64_t>(o) << 16) | static_cast<uint64_t>(experts - 1 - e);
             if (key > best_key) {
@@ -126,7 +142,7 @@ __device__ __forceinline__ void block_softmax_topk_256(const float* __restrict__
 
     if (experts <= 256) {
         const bool active = tid < experts;
-        const float val = active ? lrow[tid] : neg_inf;
+        const float val = active ? sanitize_topk_logit(lrow[tid]) : neg_inf;
         const float wmax = warp_reduce_max(val);
         if (lane == 0) sm_max[warp] = wmax;
         __syncthreads();
@@ -137,7 +153,7 @@ __device__ __forceinline__ void block_softmax_topk_256(const float* __restrict__
         bmax = fmaxf(bmax, __shfl_xor_sync(0xFFFFFFFFu, bmax, 1));
         const float row_max = __shfl_sync(0xFFFFFFFFu, bmax, 0);
 
-        const float p = active ? expf(val - row_max) : 0.0f;
+        const float p = active ? safe_softmax_weight(val, row_max) : 0.0f;
         const float wsum = warp_reduce_sum(p);
         if (lane == 0) sm_sum[warp] = wsum;
         __syncthreads();
@@ -147,7 +163,7 @@ __device__ __forceinline__ void block_softmax_topk_256(const float* __restrict__
         bsum += __shfl_xor_sync(0xFFFFFFFFu, bsum, 2);
         bsum += __shfl_xor_sync(0xFFFFFFFFu, bsum, 1);
         const float total_p = __shfl_sync(0xFFFFFFFFu, bsum, 0);
-        const float inv_sum = total_p > 0.0f ? (1.0f / total_p) : 0.0f;
+        const float inv_sum = (total_p > 0.0f && isfinite(total_p)) ? (1.0f / total_p) : 0.0f;
 
         float my_v = active ? (p * inv_sum) : -1.0f;
         const int32_t my_id = active ? tid : 0x7FFFFFFF;
@@ -223,7 +239,9 @@ __device__ __forceinline__ void block_softmax_topk_256(const float* __restrict__
     }
 
     float local_max = neg_inf;
-    for (int e = tid; e < experts; e += 256) local_max = fmaxf(local_max, lrow[e]);
+    for (int e = tid; e < experts; e += 256) {
+        local_max = fmaxf(local_max, sanitize_topk_logit(lrow[e]));
+    }
     const float wmax = warp_reduce_max(local_max);
     if (lane == 0) sm_max[warp] = wmax;
     __syncthreads();
@@ -234,7 +252,9 @@ __device__ __forceinline__ void block_softmax_topk_256(const float* __restrict__
     const float row_max = __shfl_sync(0xFFFFFFFFu, bmax, 0);
 
     float local_sum = 0.0f;
-    for (int e = tid; e < experts; e += 256) local_sum += expf(lrow[e] - row_max);
+    for (int e = tid; e < experts; e += 256) {
+        local_sum += safe_softmax_weight(sanitize_topk_logit(lrow[e]), row_max);
+    }
     const float wsum = warp_reduce_sum(local_sum);
     if (lane == 0) sm_sum[warp] = wsum;
     __syncthreads();
@@ -243,7 +263,7 @@ __device__ __forceinline__ void block_softmax_topk_256(const float* __restrict__
     bsum += __shfl_xor_sync(0xFFFFFFFFu, bsum, 2);
     bsum += __shfl_xor_sync(0xFFFFFFFFu, bsum, 1);
     const float total_p = __shfl_sync(0xFFFFFFFFu, bsum, 0);
-    const float inv_sum = total_p > 0.0f ? (1.0f / total_p) : 0.0f;
+    const float inv_sum = (total_p > 0.0f && isfinite(total_p)) ? (1.0f / total_p) : 0.0f;
 
     __shared__ int32_t picked[k_max_generic_topk];
     __shared__ float picked_p[k_max_generic_topk];
@@ -259,7 +279,7 @@ __device__ __forceinline__ void block_softmax_topk_256(const float* __restrict__
                 }
             }
             if (used) continue;
-            const float prob = expf(lrow[e] - row_max) * inv_sum;
+            const float prob = safe_softmax_weight(sanitize_topk_logit(lrow[e]), row_max) * inv_sum;
             if (topk_better(prob, e, bv, bi)) {
                 bv = prob;
                 bi = e;

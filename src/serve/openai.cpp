@@ -299,8 +299,11 @@ Sampling sampling_defaults_from_model(const std::filesystem::path& model_path) {
                 s.min_p = static_cast<float>(*mp);
             }
             if (const auto rp = file.kv_f64("general.sampling.penalty_repeat");
-                rp && std::isfinite(*rp) && *rp > 0.0) {
-                s.repetition_penalty = static_cast<float>(*rp);
+                rp && std::isfinite(*rp) && *rp > 0.0 && *rp <= 100.0) {
+                const float rpf = static_cast<float>(*rp);
+                if (std::isfinite(rpf) && rpf > 0.0f && std::isfinite(1.0f / rpf)) {
+                    s.repetition_penalty = rpf;
+                }
             }
             if (const auto pp = file.kv_f64("general.sampling.penalty_present");
                 pp && std::isfinite(*pp) && *pp >= -2.0 && *pp <= 2.0) {
@@ -338,7 +341,12 @@ Sampling sampling_defaults_from_model(const std::filesystem::path& model_path) {
         }
         if (const auto it = cfg.find("repetition_penalty"); it != cfg.end() && it->is_number()) {
             const double v = it->get<double>();
-            if (std::isfinite(v) && v > 0.0) s.repetition_penalty = static_cast<float>(v);
+            if (std::isfinite(v) && v > 0.0 && v <= 100.0) {
+                const float rpf = static_cast<float>(v);
+                if (std::isfinite(rpf) && rpf > 0.0f && std::isfinite(1.0f / rpf)) {
+                    s.repetition_penalty = rpf;
+                }
+            }
         }
         if (const auto it = cfg.find("presence_penalty"); it != cfg.end() && it->is_number()) {
             const double v = it->get<double>();
@@ -473,11 +481,13 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     req.sampling.frequency_penalty = static_cast<float>(
         parse_float_field(body, "frequency_penalty", Bound{-2.0, "-2.0"}, Bound{2.0, "2.0"})
             .value_or(defaults.frequency_penalty));
-    if (const auto rp = parse_float_field(body, "repetition_penalty", std::nullopt, std::nullopt)) {
-        if (*rp <= 0.0) {
-            throw BadRequest("'repetition_penalty' must be > 0", "repetition_penalty");
+    if (const auto rp =
+            parse_float_field(body, "repetition_penalty", std::nullopt, Bound{100.0, "100.0"})) {
+        const float rpf = static_cast<float>(*rp);
+        if (!std::isfinite(rpf) || rpf <= 0.0f || !std::isfinite(1.0f / rpf)) {
+            throw BadRequest("'repetition_penalty' must be in (0.0, 100.0]", "repetition_penalty");
         }
-        req.sampling.repetition_penalty = static_cast<float>(*rp);
+        req.sampling.repetition_penalty = rpf;
     } else {
         req.sampling.repetition_penalty = defaults.repetition_penalty;
     }

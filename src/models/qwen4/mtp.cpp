@@ -1126,11 +1126,16 @@ std::vector<ConstDeviceSpan> MtpDrafter::checkpoint_read_spans() const {
         static_cast<std::size_t>(hc_count * rt_.model_.hidden) * sizeof(__nv_bfloat16);
     std::vector<ConstDeviceSpan> spans;
     spans.push_back(ConstDeviceSpan{dev_ckpt_hc_, row_bytes, 0, 1});
-    if (kv_k_ != nullptr && kv_k_bytes_ > 0) {
-        spans.push_back(ConstDeviceSpan{kv_k_, kv_k_bytes_, 0, 1});
+    const int kv_tokens = has_checkpoint_ ? std::clamp(ckpt_hc_pos_, 0, max_ctx_) : max_ctx_;
+    const std::size_t k_bytes =
+        std::min(kv_k_bytes_, kv::k_bytes(kv_fmt_, kv_tokens, rt_.model_));
+    const std::size_t v_bytes =
+        std::min(kv_v_bytes_, kv::v_bytes(kv_fmt_, kv_tokens, rt_.model_));
+    if (kv_k_ != nullptr && k_bytes > 0) {
+        spans.push_back(ConstDeviceSpan{kv_k_, k_bytes, 0, 1});
     }
-    if (kv_v_ != nullptr && kv_v_bytes_ > 0) {
-        spans.push_back(ConstDeviceSpan{kv_v_, kv_v_bytes_, 0, 1});
+    if (kv_v_ != nullptr && v_bytes > 0) {
+        spans.push_back(ConstDeviceSpan{kv_v_, v_bytes, 0, 1});
     }
     return spans;
 }

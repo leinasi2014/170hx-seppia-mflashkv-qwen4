@@ -184,6 +184,44 @@ void test_persistence_across_reopen() {
     }
 }
 
+void test_layout_version_rejection() {
+    const seppia::test::TempDir tmp("seppia_disk_tier_ver");
+    Fingerprint fp_v1 = make_fp();
+    fp_v1.kv_format = kv::Format::seal42;
+    fp_v1.layout_version = 1;
+
+    Fingerprint fp_v2 = fp_v1;
+    fp_v2.layout_version = 2;
+
+    const auto b1 = make_blob(256, 0x31);
+    const auto b2 = make_blob(256, 0x62);
+
+    {
+        auto s1 = disk::open(tmp.path(), 4096, fp_v1);
+        SEPPIA_TEST_CHECK(disk::put(*s1, make_entry({10, 20, 30}, {5}), b1).has_value());
+        SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{1});
+    }
+
+    {
+        auto s2 = disk::open(tmp.path(), 4096, fp_v2);
+        SEPPIA_TEST_EQ(s2->stats().disk->slots_used, 0);
+        const std::vector<int32_t> q = {10, 20, 30, 40};
+        SEPPIA_TEST_CHECK(!s2->find_prefix(q, 2).has_value());
+        SEPPIA_TEST_CHECK(disk::put(*s2, make_entry({10, 20, 30}, {7}), b2).has_value());
+    }
+
+    {
+        auto s2_reopen = disk::open(tmp.path(), 4096, fp_v2);
+        SEPPIA_TEST_EQ(s2_reopen->stats().disk->slots_used, 1);
+        const std::vector<int32_t> q = {10, 20, 30, 40};
+        const auto m = s2_reopen->find_prefix(q, 2);
+        SEPPIA_TEST_CHECK(m.has_value());
+        std::vector<std::byte> out(b2.size());
+        SEPPIA_TEST_CHECK(disk::get(*s2_reopen, m->id, out));
+        SEPPIA_TEST_CHECK(std::memcmp(out.data(), b2.data(), b2.size()) == 0);
+    }
+}
+
 }
 
 int main() {
@@ -191,5 +229,6 @@ int main() {
         test_round_trip_and_prefix();
         test_lru_eviction_and_supersede();
         test_persistence_across_reopen();
+        test_layout_version_rejection();
     });
 }

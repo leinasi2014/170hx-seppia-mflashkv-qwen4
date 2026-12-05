@@ -1,4 +1,5 @@
 #include "core/cuda/check.h"
+#include "core/cuda/device_cache.h"
 #include "core/host/check.h"
 #include "kernels/moe/moe_device.cuh"
 
@@ -68,10 +69,15 @@ void launch_up_compact(const uint16_t* x, int m, const int32_t* idx, const weigh
     using D = MoeDims<kH, kI, kExperts>;
     const auto* w = static_cast<const uint8_t*>(expert.w13);
     const auto* ws = static_cast<const uint8_t*>(expert.w13_scale);
-    const float* wf = k_fmt == 0 ? expert.w13_factor : nullptr;
-    const int gy =
-        m == 1 ? k_topk
-               : std::min(m * k_topk, k_fmt == 0 ? (facts.sms >= 100 ? 48 : 24) : 16);
+    const float* wf = nullptr;
+    if constexpr (k_fmt == 0) wf = expert.w13_factor;
+    int max_gy = 16;
+    if constexpr (k_fmt == 0) {
+        max_gy = (facts.sms >= 100) ? 48 : 24;
+    } else {
+        (void)facts;
+    }
+    const int gy = (m == 1) ? k_topk : std::min(m * k_topk, max_gy);
     const dim3 grid(2 * kI / k_tile, gy);
     dispatch_bool(split, [&](auto split_c) {
         dispatch_evict(evict_first, [&](auto evict_c) {
@@ -208,10 +214,13 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
                                 auto* fn =
                                     moe_up_q8_split_multi_preq_kernel<kH, kI, kExperts, 2, k_sp,
                                                                       k_softcap, k_e>;
-                                static const cudaError_t attr = cudaFuncSetAttribute(
-                                    fn, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                    cudaSharedmemCarveoutMaxShared);
-                                CUDA_CHECK(attr);
+                                static cuda::DeviceCache<bool> carveout_preq;
+                                (void)carveout_preq.get([fn] {
+                                    CUDA_CHECK(cudaFuncSetAttribute(
+                                        fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                        cudaSharedmemCarveoutMaxShared));
+                                    return true;
+                                });
                                 CUDA_CHECK(pdl_launch(fn, dim3(kI / 16, m * k_topk), dim3(256), 0,
                                                       stream, enable_pdl, x_q8_qs, x_q8_ds, idx,
                                                       w_qs, w_ds, m, out_bf16));
@@ -226,10 +235,13 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
                             auto* fn =
                                 moe_up_q8_split_multi_kernel<kH, kI, kExperts, 2, k_sp, k_softcap,
                                                              k_e>;
-                            static const cudaError_t attr = cudaFuncSetAttribute(
-                                fn, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                cudaSharedmemCarveoutMaxShared);
-                            CUDA_CHECK(attr);
+                            static cuda::DeviceCache<bool> carveout_multi;
+                            (void)carveout_multi.get([fn] {
+                                CUDA_CHECK(cudaFuncSetAttribute(
+                                    fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared));
+                                return true;
+                            });
                             CUDA_CHECK(pdl_launch(fn, dim3(kI / 16, m * k_topk), dim3(256), 0,
                                                   stream, enable_pdl, x_bf16, idx, w_qs, w_ds, m,
                                                   out_bf16));

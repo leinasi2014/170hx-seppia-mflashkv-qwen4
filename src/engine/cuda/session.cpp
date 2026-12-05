@@ -59,20 +59,23 @@ int fit_ctx_or_throw(const gpu::Profile& profile, std::size_t margin_bytes, cons
     if (profile.ctx.mode != gpu::CtxMode::auto_fit) return profile.ctx.tokens;
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
+    std::size_t fit_margin = margin_bytes;
     if (shares.empty()) {
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
     } else {
         free_bytes = std::numeric_limits<std::size_t>::max();
+        fit_margin = 0;
         for (const models::DeviceShare& s : shares) {
             std::size_t dev_free = 0;
             std::size_t dev_total = 0;
             const cuda::ScopedDevice guard(s.device);
             CUDA_CHECK(cudaMemGetInfo(&dev_free, &dev_total));
-            const double scaled = static_cast<double>(dev_free) / std::max(s.fraction, 1e-6);
+            const std::size_t dev_avail = dev_free > margin_bytes ? (dev_free - margin_bytes) : 0;
+            const double scaled = static_cast<double>(dev_avail) / std::max(s.fraction, 1e-6);
             free_bytes = std::min(free_bytes, static_cast<std::size_t>(scaled));
         }
     }
-    const int fitted = gpu::fit_ctx(free_bytes, margin_bytes, profile.precision.kv,
+    const int fitted = gpu::fit_ctx(free_bytes, fit_margin, profile.precision.kv,
                                     profile.ctx.tokens, model);
     if (fitted < 16) {
         throw std::runtime_error(std::string(caller) +
@@ -153,6 +156,9 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
         bool restored = false;
         if (meta != nullptr && !meta->entry.tokens.empty() && meta->entry.tokens.size() < n) {
             const int matched = static_cast<int>(meta->entry.tokens.size());
+            if (drafter_ != nullptr) {
+                drafter_->adopt_checkpoint(meta->entry.drafter_context, runtime_.stream());
+            }
             std::vector<DeviceSpan> dst = runtime_.park_write_spans(matched);
             if (drafter_ != nullptr) {
                 const std::vector<DeviceSpan> draft_spans = drafter_->checkpoint_write_spans();
@@ -160,9 +166,6 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
             }
             restored = store_->restore(restore_id, dst, runtime_.stream());
             if (restored) {
-                if (drafter_ != nullptr) {
-                    drafter_->adopt_checkpoint(meta->entry.drafter_context, runtime_.stream());
-                }
                 runtime_.restore_device_checkpoint();
                 if (drafter_ != nullptr) drafter_->restore_checkpoint(runtime_.stream());
                 checkpoint_ids_ = meta->entry.tokens;

@@ -25,12 +25,29 @@ __device__ __forceinline__ uint32_t pass_mask(int shift) {
     return shift == 24 ? 0u : ~((1u << (shift + 8)) - 1u);
 }
 
+__device__ __forceinline__ float sanitize_transformed_logit(float x, float softcap,
+                                                            float inv_softcap, float inv_t) {
+    const float z = transform_logit(x, softcap, inv_softcap, inv_t);
+    return isnan(z) ? -CUDART_INF_F : (z + 0.0f);
+}
+
+__device__ __forceinline__ float sanitize_div_temp(float x, float temperature) {
+    const float z = __fdiv_rn(x, temperature);
+    return isnan(z) ? -CUDART_INF_F : (z + 0.0f);
+}
+
+__device__ __forceinline__ float safe_exp_diff(float z, float zmax) {
+    if (isfinite(zmax)) return expf(z - zmax);
+    if (zmax > 0.0f) return (z == zmax) ? 1.0f : 0.0f;
+    return 0.0f;
+}
+
 __device__ __forceinline__ void online_merge(float z, float& m, float& s) {
     if (z > m) {
-        s = (m > -CUDART_INF_F ? s * expf(m - z) : 0.0f) + 1.0f;
+        s = (m > -CUDART_INF_F ? s * safe_exp_diff(m, z) : 0.0f) + 1.0f;
         m = z;
     } else if (m > -CUDART_INF_F) {
-        s += expf(z - m);
+        s += safe_exp_diff(z, m);
     }
 }
 
@@ -41,8 +58,8 @@ __device__ __forceinline__ void online_reduce_block(float m, float s, float& out
         const float os = __shfl_xor_sync(0xFFFFFFFFu, s, o);
         const float nm = fmaxf(m, om);
         if (nm > -CUDART_INF_F) {
-            s = (m > -CUDART_INF_F ? s * expf(m - nm) : 0.0f) +
-                (om > -CUDART_INF_F ? os * expf(om - nm) : 0.0f);
+            s = (m > -CUDART_INF_F ? s * safe_exp_diff(m, nm) : 0.0f) +
+                (om > -CUDART_INF_F ? os * safe_exp_diff(om, nm) : 0.0f);
         }
         m = nm;
     }
@@ -59,7 +76,7 @@ __device__ __forceinline__ void online_reduce_block(float m, float s, float& out
         float bs = 0.0f;
         if (bm > -CUDART_INF_F) {
             for (int w = 0; w < k_fast_warps; ++w) {
-                if (sm_m[w] > -CUDART_INF_F) bs += sm_s[w] * expf(sm_m[w] - bm);
+                if (sm_m[w] > -CUDART_INF_F) bs += sm_s[w] * safe_exp_diff(sm_m[w], bm);
             }
         }
         out_m = bm;
@@ -82,7 +99,7 @@ __device__ __forceinline__ bool finalize_online_stats(int b, int parts, float m,
         threadIdx.x < parts ? const_cast<volatile float&>(part_m[threadIdx.x]) : -CUDART_INF_F;
     const float sk = threadIdx.x < parts ? const_cast<volatile float&>(part_s[threadIdx.x]) : 0.0f;
     zmax = fast_max(mk, red);
-    sum = fast_sum(mk > -CUDART_INF_F ? sk * expf(mk - zmax) : 0.0f, red);
+    sum = fast_sum(mk > -CUDART_INF_F ? sk * safe_exp_diff(mk, zmax) : 0.0f, red);
     return true;
 }
 
@@ -107,7 +124,7 @@ __device__ uint32_t kth_key_single(const float* row, int vocab, float softcap, f
         __syncthreads();
         for (int v = threadIdx.x; v < vocab; v += k_block) {
             const uint32_t key =
-                float_order_key(transform_logit(row[v], softcap, inv_softcap, inv_t));
+                float_order_key(sanitize_transformed_logit(row[v], softcap, inv_softcap, inv_t));
             if ((key & mask) == prefix) atomicAdd(&s.hist[(key >> shift) & 255u], 1u);
         }
         __syncthreads();
@@ -137,10 +154,10 @@ __device__ uint32_t top_p_key_single(const float* row, int vocab, float softcap,
         for (int b = threadIdx.x; b < 256; b += k_block) s.mass[b] = 0;
         __syncthreads();
         for (int v = threadIdx.x; v < vocab; v += k_block) {
-            const float z = transform_logit(row[v], softcap, inv_softcap, inv_t);
+            const float z = sanitize_transformed_logit(row[v], softcap, inv_softcap, inv_t);
             const uint32_t key = float_order_key(z);
             if (key >= kth && (key & mask) == prefix) {
-                const unsigned long long q = fixed_mass(expf(z - zmax) * inv_sum);
+                const unsigned long long q = fixed_mass(safe_exp_diff(z, zmax) * inv_sum);
                 if (q != 0ULL) atomicAdd(&s.mass[(key >> shift) & 255u], q);
             }
         }
@@ -170,7 +187,7 @@ __device__ uint32_t top_p_key_single(const float* row, int vocab, float softcap,
 }
 
 template <int k_mode>
-__global__ void __launch_bounds__(k_block)
+__global__ void __launch_bounds__(k_block, 1)
 dist_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t stride, float softcap,
                        float inv_softcap, float inv_t, int top_k, float top_p, float log_min_p,
                        unsigned long long seed, unsigned long long counter,
@@ -185,7 +202,7 @@ dist_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t stri
 
     float mx = -CUDART_INF_F;
     for (int v = threadIdx.x; v < vocab; v += k_block) {
-        mx = fmaxf(mx, transform_logit(row[v], softcap, inv_softcap, inv_t));
+        mx = fmaxf(mx, sanitize_transformed_logit(row[v], softcap, inv_softcap, inv_t));
     }
     const float zmax = block_max(mx, red);
 
@@ -196,14 +213,16 @@ dist_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t stri
 
     float s = 0.0f;
     for (int v = threadIdx.x; v < vocab; v += k_block) {
-        const float z = transform_logit(row[v], softcap, inv_softcap, inv_t);
-        if (float_order_key(z) >= kth) s += expf(z - zmax);
+        const float z = sanitize_transformed_logit(row[v], softcap, inv_softcap, inv_t);
+        if (float_order_key(z) >= kth) s += safe_exp_diff(z, zmax);
     }
-    const float inv_sum = 1.0f / block_sum(s, red);
+    const float sum_val = block_sum(s, red);
+    const bool valid_sum = (sum_val > 0.0f) && isfinite(sum_val);
+    const float inv_sum = valid_sum ? (1.0f / sum_val) : 0.0f;
 
     uint32_t thr = kth;
     bool cut = false;
-    if (top_p < 1.0f) {
+    if (top_p < 1.0f && valid_sum) {
         const unsigned long long limit =
             static_cast<unsigned long long>(static_cast<double>(top_p) * k_mass_one);
         thr = top_p_key_single(row, vocab, softcap, inv_softcap, inv_t, kth, zmax, inv_sum, limit, sel);
@@ -214,7 +233,7 @@ dist_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t stri
         float bv = -CUDART_INF_F;
         int bi = INT_MAX;
         for (int v = threadIdx.x; v < vocab; v += k_block) {
-            const float z = transform_logit(row[v], softcap, inv_softcap, inv_t);
+            const float z = sanitize_transformed_logit(row[v], softcap, inv_softcap, inv_t);
             if (float_order_key(z) >= thr) {
                 const float score =
                     __fadd_rn(z, gumbel(seed, counter, static_cast<uint32_t>(r), static_cast<uint32_t>(v)));
@@ -228,15 +247,17 @@ dist_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t stri
         if (cut) {
             float k = 0.0f;
             for (int v = threadIdx.x; v < vocab; v += k_block) {
-                const float z = transform_logit(row[v], softcap, inv_softcap, inv_t);
-                if (float_order_key(z) >= thr) k += expf(z - zmax) * inv_sum;
+                const float z = sanitize_transformed_logit(row[v], softcap, inv_softcap, inv_t);
+                if (float_order_key(z) >= thr) k += safe_exp_diff(z, zmax) * inv_sum;
             }
-            inv_norm = inv_sum / block_sum(k, red);
+            const float kept_sum = block_sum(k, red);
+            inv_norm = (kept_sum > 0.0f && isfinite(kept_sum)) ? (inv_sum / kept_sum) : 0.0f;
         }
         float* pr = probs + static_cast<int64_t>(r) * vocab;
         for (int v = threadIdx.x; v < vocab; v += k_block) {
-            const float z = transform_logit(row[v], softcap, inv_softcap, inv_t);
-            pr[v] = float_order_key(z) >= thr ? (expf(z - zmax) * inv_norm) : 0.0f;
+            const float z = sanitize_transformed_logit(row[v], softcap, inv_softcap, inv_t);
+            pr[v] = (valid_sum && float_order_key(z) >= thr) ? (safe_exp_diff(z, zmax) * inv_norm)
+                                                             : 0.0f;
         }
     }
 }
@@ -279,8 +300,8 @@ softmax_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, in
     float m = -CUDART_INF_F;
     float s = 0.0f;
     for_each_part(row, vocab, parts, b, [&](float x) {
-        const float z = use_div_temp ? __fdiv_rn(x, temperature)
-                                     : transform_logit(x, softcap, inv_softcap, inv_t);
+        const float z = use_div_temp ? sanitize_div_temp(x, temperature)
+                                     : sanitize_transformed_logit(x, softcap, inv_softcap, inv_t);
         online_merge(z, m, s);
     });
     float zmax = 0.0f;
@@ -309,8 +330,12 @@ softmax_write_kernel(const float* __restrict__ in, int vocab, int64_t stride, in
     float* pr = probs + static_cast<int64_t>(r) * vocab;
     const float zmax = part->zmax[r];
     const float sum = part->sum[r];
+    const bool valid = (sum > 0.0f) && isfinite(sum);
+    const float inv_sum = valid ? (1.0f / sum) : 0.0f;
     for_each_part_write(row, pr, vocab, parts, b, [&](float x) {
-        return expf(transform_logit(x, softcap, inv_softcap, inv_t) - zmax) / sum;
+        if (!valid) return 0.0f;
+        const float z = sanitize_transformed_logit(x, softcap, inv_softcap, inv_t);
+        return safe_exp_diff(z, zmax) * inv_sum;
     });
 }
 
@@ -348,7 +373,8 @@ kth_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int par
     uint32_t run_bin = 256u;
     uint32_t run = 0u;
     for_each_part(row, vocab, parts, b, [&](float x) {
-        const uint32_t key = float_order_key(transform_logit(x, softcap, inv_softcap, inv_t));
+        const uint32_t key =
+            float_order_key(sanitize_transformed_logit(x, softcap, inv_softcap, inv_t));
         if ((key & mask) == prefix) radix_run_add((key >> shift) & 255u, 1u, h, run_bin, run);
     });
     if (run != 0u) atomicAdd(&h[run_bin], run);
@@ -391,11 +417,11 @@ trunc_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, int 
     float m = -CUDART_INF_F;
     float s = 0.0f;
     for_each_part(row, vocab, parts, b, [&](float x) {
-        const float z = transform_logit(x, softcap, inv_softcap, inv_t);
+        const float z = sanitize_transformed_logit(x, softcap, inv_softcap, inv_t);
         if (float_order_key(z) >= kth) {
             online_merge(z, m, s);
         } else if (z > m) {
-            if (m > -CUDART_INF_F) s *= expf(m - z);
+            if (m > -CUDART_INF_F) s *= safe_exp_diff(m, z);
             m = z;
         }
     });
@@ -437,15 +463,16 @@ mass_pass_kernel(const float* __restrict__ in, int vocab, int64_t stride, int pa
     const uint32_t mask = pass_mask(shift);
     const uint32_t kth = st->kth[r];
     const float zmax = st->zmax[r];
-    const float inv_sum = 1.0f / st->sum[r];
+    const float sum = st->sum[r];
+    const float inv_sum = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
     uint32_t run_bin = 256u;
     unsigned long long run = 0ULL;
 
     for_each_part(row, vocab, parts, b, [&](float x) {
-        const float z = transform_logit(x, softcap, inv_softcap, inv_t);
+        const float z = sanitize_transformed_logit(x, softcap, inv_softcap, inv_t);
         const uint32_t key = float_order_key(z);
         if (key < kth || (key & mask) != prefix) return;
-        const unsigned long long q = fixed_mass(expf(z - zmax) * inv_sum);
+        const unsigned long long q = fixed_mass(safe_exp_diff(z, zmax) * inv_sum);
         if (q != 0ULL) radix_run_add((key >> shift) & 255u, q, h, run_bin, run);
     });
     if (run != 0ULL) atomicAdd(&h[run_bin], run);
@@ -492,10 +519,11 @@ trunc_kept_kernel(const float* __restrict__ in, int vocab, int64_t stride, int p
     const uint32_t thr = st->thr[r];
     const float zmax = st->zmax[r];
     const float sum = st->sum[r];
+    const float inv_sum = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
     float k = 0.0f;
     for_each_part(row, vocab, parts, b, [&](float x) {
-        const float z = transform_logit(x, softcap, inv_softcap, inv_t);
-        if (float_order_key(z) >= thr) k += expf(z - zmax) / sum;
+        const float z = sanitize_transformed_logit(x, softcap, inv_softcap, inv_t);
+        if (float_order_key(z) >= thr) k += safe_exp_diff(z, zmax) * inv_sum;
     });
     k = warp_reduce_sum(k);
     if ((threadIdx.x & 31) == 0) red.f[threadIdx.x >> 5] = k;
@@ -526,9 +554,13 @@ trunc_write_kernel(const float* __restrict__ in, int vocab, int64_t stride, int 
     const float zmax = st->zmax[r];
     const float sum = st->sum[r];
     const float kept = st->kept[r];
+    const float denom = sum * kept;
+    const bool valid = (denom > 0.0f) && isfinite(denom);
+    const float inv_denom = valid ? (1.0f / denom) : 0.0f;
     for_each_part_write(row, pr, vocab, parts, b, [&](float x) {
-        const float z = transform_logit(x, softcap, inv_softcap, inv_t);
-        return float_order_key(z) >= thr ? (expf(z - zmax) / sum) / kept : 0.0f;
+        if (!valid) return 0.0f;
+        const float z = sanitize_transformed_logit(x, softcap, inv_softcap, inv_t);
+        return float_order_key(z) >= thr ? (safe_exp_diff(z, zmax) * inv_denom) : 0.0f;
     });
 }
 

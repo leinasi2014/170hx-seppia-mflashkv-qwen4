@@ -1,10 +1,11 @@
 #include "kernels/attn/gqa_common.cuh"
 
+#include "core/cuda/check.h"
 #include "core/cuda/memory.h"
+#include "core/host/perf.h"
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -28,7 +29,7 @@ struct GqaDenseSmem {
     static constexpr int k_kv_off = k_q_off + k_q_bytes;
     static constexpr int k_kv_bytes = k_pf_bc * k_gqa_d * 2;
     static constexpr int k_lut_off = k_kv_off + k_kv_bytes;
-    static constexpr int k_lut_bytes = IsSeal ? seal_lut_bytes<0>() : 0;
+    static constexpr int k_lut_bytes = IsSeal ? seal_lut_bytes<2>() : 0;
     static constexpr int k_bytes = k_lut_off + k_lut_bytes;
 };
 
@@ -44,7 +45,7 @@ struct GqaSparseSmem {
     static constexpr int k_tok_off = k_kv_off + k_kv_bytes;
     static constexpr int k_tok_bytes = k_pf_nw * 16 * 4;
     static constexpr int k_lut_off = k_tok_off + k_tok_bytes;
-    static constexpr int k_lut_bytes = IsSeal ? seal_lut_bytes<0>() : 0;
+    static constexpr int k_lut_bytes = IsSeal ? seal_lut_bytes<2>() : 0;
     static constexpr int k_bytes = k_lut_off + k_lut_bytes;
 };
 
@@ -127,9 +128,9 @@ __device__ __forceinline__ void load_seal_single_to_smem(
     const auto* const aptr = static_cast<const char*>(aux_cache);
     float x0[4];
     float x1[4];
-    decode_seal_half_token<k_bits, 0>(cptr + hb0 * k_blk_bytes, aptr + hb0 * k_seal_aux_bytes,
+    decode_seal_half_token<k_bits, 2>(cptr + hb0 * k_blk_bytes, aptr + hb0 * k_seal_aux_bytes,
                                       k_kv_slot, slot, lut, lane, x0);
-    decode_seal_half_token<k_bits, 0>(cptr + hb1 * k_blk_bytes, aptr + hb1 * k_seal_aux_bytes,
+    decode_seal_half_token<k_bits, 2>(cptr + hb1 * k_blk_bytes, aptr + hb1 * k_seal_aux_bytes,
                                       k_kv_slot, slot, lut, lane, x1);
     store_swizzled_f32x8_as_bf16(dst, row, x0, x1, lane);
 }
@@ -283,7 +284,7 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
     auto* const s_lut = reinterpret_cast<uint16_t*>(smc + S::k_lut_off);
 
     if constexpr (Tag::k_is_seal) {
-        fill_seal_lut<0>(s_lut, tid, k_pf_nt);
+        fill_seal_lut<2>(s_lut, tid, k_pf_nt);
         __syncthreads();
     }
     if constexpr (RotateQOut) {
@@ -531,7 +532,7 @@ gqa_prefill_sparse_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
     auto* const s_lut = reinterpret_cast<uint16_t*>(smc + S::k_lut_off);
 
     if constexpr (Tag::k_is_seal) {
-        fill_seal_lut<0>(s_lut, tid, k_pf_nt);
+        fill_seal_lut<2>(s_lut, tid, k_pf_nt);
         __syncthreads();
     }
 
@@ -814,7 +815,7 @@ seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restr
                            const void* __restrict__ v_sink, const void* __restrict__ k_win,
                            const void* __restrict__ v_win, int kv_heads, int kv_len, int boundary,
                            uint16_t* __restrict__ k_out, uint16_t* __restrict__ v_out) {
-    __shared__ uint16_t s_lut[1024];
+    __shared__ alignas(4) uint16_t s_lut[seal_lut_bytes<2>() / sizeof(uint16_t)];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -866,7 +867,7 @@ seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restr
         return;
     }
 
-    fill_seal_lut<0>(s_lut, tid, k_unpack_nt);
+    fill_seal_lut<2>(s_lut, tid, k_unpack_nt);
     __syncthreads();
 
     constexpr std::size_t k_kblk_bytes = static_cast<std::size_t>(Tag::k_bk * 256 + 32);
@@ -879,8 +880,8 @@ seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restr
     for (int slot = warp; slot < k_seal_blk; slot += k_unpack_nw) {
         const int t = t0 + slot;
         float xk[4], xv[4];
-        decode_seal_half_token<Tag::k_bk, 0>(k_blk, a_blk, 0, slot, s_lut, lane, xk);
-        decode_seal_half_token<Tag::k_bv, 0>(v_blk, a_blk, 1, slot, s_lut, lane, xv);
+        decode_seal_half_token<Tag::k_bk, 2>(k_blk, a_blk, 0, slot, s_lut, lane, xk);
+        decode_seal_half_token<Tag::k_bv, 2>(v_blk, a_blk, 1, slot, s_lut, lane, xv);
         const std::size_t dst_off =
             (static_cast<std::size_t>(t) * kv_heads + g) * k_gqa_d + h * 128 + 4 * lane;
         store_bf16x4(k_out + dst_off, xk);
@@ -888,49 +889,54 @@ seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restr
     }
 }
 
-void* seal_unpack_scratch(std::size_t need_bytes) {
-    static std::mutex mu;
-    static std::array<cuda::DeviceBuffer, 16> bufs;
-    static std::array<std::atomic<void*>, 16> ptrs{};
-    static std::array<std::atomic<std::size_t>, 16> caps{};
+struct SealUnpackPool {
+    std::mutex mu;
+    std::array<cuda::DeviceBuffer, 16> bufs;
+};
+
+void* seal_unpack_scratch(std::size_t need_bytes, cudaStream_t stream) {
+    static auto* const pool = new SealUnpackPool{};
 
     int dev = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
-    if (dev < 0 || dev >= static_cast<int>(bufs.size())) return nullptr;
+    if (dev < 0 || dev >= static_cast<int>(pool->bufs.size())) return nullptr;
     const auto d = static_cast<std::size_t>(dev);
 
-    void* ptr = ptrs[d].load(std::memory_order_acquire);
-    const std::size_t cap = caps[d].load(std::memory_order_acquire);
-    if (ptr != nullptr) return cap >= need_bytes ? ptr : nullptr;
+    std::lock_guard<std::mutex> lock(pool->mu);
+    cuda::DeviceBuffer& buf = pool->bufs[d];
+    if (buf && buf.bytes() >= need_bytes) return buf.data();
 
-    std::lock_guard<std::mutex> lock(mu);
-    ptr = ptrs[d].load(std::memory_order_relaxed);
-    if (ptr != nullptr) return caps[d].load(std::memory_order_relaxed) >= need_bytes ? ptr : nullptr;
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess ||
+        cap_status != cudaStreamCaptureStatusNone) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
 
     std::size_t free_b = 0;
     std::size_t total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return nullptr;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    const std::size_t avail_b = free_b + buf.bytes();
     std::size_t alloc_b = std::max(need_bytes, k_unpack_default_cap_bytes);
-    if (free_b < alloc_b + k_unpack_min_headroom_bytes) {
-        if (free_b < need_bytes + (k_unpack_min_headroom_bytes / 2)) return nullptr;
+    if (avail_b < alloc_b + k_unpack_min_headroom_bytes) {
+        if (avail_b < need_bytes + (k_unpack_min_headroom_bytes / 2)) return nullptr;
         alloc_b = need_bytes;
     }
 
-    cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
-    const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-    struct RestoreCaptureMode {
-        cudaStreamCaptureMode mode;
-        bool active;
-        ~RestoreCaptureMode() noexcept {
-            if (active) (void)cudaThreadExchangeStreamCaptureMode(&mode);
-        }
-    } restore{prev_mode, swapped};
-
-    bufs[d] = cuda::DeviceBuffer(alloc_b);
-    ptr = bufs[d].data();
-    caps[d].store(alloc_b, std::memory_order_release);
-    ptrs[d].store(ptr, std::memory_order_release);
-    return ptr;
+    if (buf) {
+        cuda::sync_setup(stream);
+        buf.reset();
+    }
+    try {
+        buf = cuda::DeviceBuffer(alloc_b);
+    } catch (...) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    return buf.data();
 }
 
 template <class Tag>
@@ -1006,7 +1012,7 @@ void gqa_prefill(const GqaPrefill& args, Stream stream) {
             if (args.scratch != nullptr && args.scratch_bytes >= need_bytes) {
                 scratch_ptr = args.scratch;
             } else {
-                scratch_ptr = seal_unpack_scratch(need_bytes);
+                scratch_ptr = seal_unpack_scratch(need_bytes, s);
             }
         }
         if (scratch_ptr != nullptr) {
@@ -1018,6 +1024,10 @@ void gqa_prefill(const GqaPrefill& args, Stream stream) {
             });
             return;
         }
+        perf::state().note(
+            "seal_unpack_fallback",
+            need_bytes == 0 ? "kv_len exceeds unpack cap; using inline seal prefill"
+                            : "unpack scratch unavailable; using inline seal prefill");
     }
     dispatch_gqa_format(args.format, [&](auto tag) {
         run_gqa_prefill<decltype(tag)>(args, kv_len, gate_hs, gate_rs, scale_log2e, s);

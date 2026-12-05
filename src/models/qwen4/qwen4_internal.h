@@ -156,6 +156,14 @@ struct Weights {
     uint64_t hash = 0;
 };
 
+struct CheckpointMeta {
+    int64_t rope_pos_delta = 0;
+    int32_t pos = 0;
+    int32_t tail_len = 0;
+    int32_t tail_tokens[k_max_ple_ngram]{};
+};
+static_assert(std::is_trivially_copyable_v<CheckpointMeta>);
+
 struct GraphKey {
     int m = 1;
     int part = 0;
@@ -190,6 +198,7 @@ struct StageState {
     void* kv_v_win[kv::k_max_full_visits]{};
 
     float* qsa_k_tail[kv::k_max_full_visits]{};
+    float* qsa_k_tail_snap[kv::k_max_full_visits]{};
     uint8_t* qsa_k_pool[kv::k_max_full_visits]{};
 
     std::vector<float*> gdn_conv;
@@ -211,6 +220,12 @@ struct StageState {
     void* ckpt_gdn = nullptr;
     void* ckpt_ple = nullptr;
     void* ckpt_qsa_tail = nullptr;
+    std::size_t kv_sink_bytes = 0;
+    std::size_t kv_win_bytes = 0;
+    std::vector<void*> ckpt_k_sink;
+    std::vector<void*> ckpt_v_sink;
+    std::vector<void*> ckpt_k_win;
+    std::vector<void*> ckpt_v_win;
     std::size_t ckpt_bytes = 0;
 
     cuda::Arena fixed_io_arena;
@@ -258,6 +273,7 @@ struct State {
     std::vector<StageState> stages;
 
     float* ckpt_logits = nullptr;
+    CheckpointMeta* ckpt_meta = nullptr;
 
     __nv_bfloat16* dev_hc_mid = nullptr;
     float* dev_logits = nullptr;
@@ -311,13 +327,16 @@ struct State {
     int32_t* host_draft_count_pinned = nullptr;
     int32_t* host_draft_tokens_pinned = nullptr;
     int32_t* host_penalty_tokens_pinned = nullptr;
-
+    CheckpointMeta* host_ckpt_meta_pinned = nullptr;
+    cuda::Event ckpt_meta_h2d_done;
+    bool ckpt_meta_h2d_pending = false;
     std::vector<int32_t> token_history;
     std::vector<int32_t> ckpt_token_history;
     int cur_pos = 0;
     int ckpt_pos = 0;
     int64_t rope_pos_delta = 0;
     int64_t ckpt_rope_pos_delta = 0;
+    bool ckpt_meta_dirty = false;
     int last_set_m = 1;
     std::array<int32_t, k_max_decode_m> last_set_tokens{};
 
@@ -522,7 +541,7 @@ class Qwen4Runtime final : public ModelRuntime {
                                             nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
                                             int pos0, const int64_t* pos_dev,
                                             const int32_t* mrope_thw, bool is_prefill,
-                                            bool sparse_qsa) const;
+                                            bool sparse_qsa, bool record_snapshots) const;
     void run_moe_and_combine(nn::Ctx& c, const StageState& st, const LayerWeights& lw,
                              nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
                              nn::Tensor<__nv_bfloat16> hc_state, const float* inject_w,

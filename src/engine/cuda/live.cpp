@@ -179,9 +179,16 @@ class LiveEngine final : public Engine {
         }
         runtime_->bind_drafter(drafter_.get());
 
+        gpu::Profile fit_profile = resolved.profile;
+        fit_profile.precision.kv = runtime_->kv_format();
+        ModelConfig fit_model = runtime_->config();
+        const std::vector<models::DeviceShare> shares = runtime_->device_shares();
+        if (options.parallel == ParallelMode::tp && shares.size() > 1 &&
+            fit_model.indexer_head_dim > 0) {
+            fit_model.indexer_head_dim *= static_cast<int>(shares.size());
+        }
         runtime_->finalize_ctx_and_graphs(fit_ctx_or_throw(
-            resolved.profile, k_auto_fit_margin_bytes, "open_engine", runtime_->config(),
-            runtime_->device_shares()));
+            fit_profile, k_auto_fit_margin_bytes, "open_engine", fit_model, shares));
 
         const weights::Policy& resolved_policy = runtime_->resolved_policy();
         gpu::Precision precision = resolved.profile.precision;
@@ -196,7 +203,7 @@ class LiveEngine final : public Engine {
         fp.edit_hash = runtime_->edit_plan().hash;
         fp.drafter_hash = drafter_ ? drafter_->fingerprint_hash() : 0;
         fp.kv_format = kv_format_;
-        fp.layout_version = 1;
+        fp.layout_version = 2;
 
         std::size_t drafter_ckpt_bytes = 0;
         if (drafter_) {
@@ -249,7 +256,8 @@ class LiveEngine final : public Engine {
         st.precision_name = gpu::describe(precision);
         st.dense_summary = weights::summarize(resolved_policy);
         st.kv_format = kv_format_;
-        st.kv_bytes = kv::total_bytes(kv_format_, runtime_->max_ctx_tokens(), runtime_->config());
+        st.kv_bytes = runtime_->full_rows_bytes(runtime_->max_ctx_tokens()) +
+                      kv::fixed_bytes(kv_format_, runtime_->config());
         st.max_ctx_tokens = runtime_->max_ctx_tokens();
         st.used_ctx_tokens = 0;
         st.prefill_chunk_tokens = resolved.profile.prefill_chunk_tokens;
@@ -406,7 +414,12 @@ class LiveEngine final : public Engine {
     void refresh_vram_cache() noexcept {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) return;
+        try {
+            const cuda::ScopedDevice guard(head_device_);
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) return;
+        } catch (...) {
+            return;
+        }
         std::lock_guard lock(stats_mu_);
         cached_stats_.vram_used_bytes = total_bytes - free_bytes;
         cached_stats_.vram_total_bytes = total_bytes;

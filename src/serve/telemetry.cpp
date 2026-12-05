@@ -268,20 +268,23 @@ const NvmlApi& nvml_api() noexcept {
 void* resolve_nvml_device(const NvmlApi& nvml, std::string_view pci_bus_id) noexcept {
     static std::mutex mu;
     static std::string cached_pci;
+    static bool cached_pci_valid = false;
     static void* cached_pci_dev = nullptr;
     static bool fallback_resolved = false;
     static void* fallback_dev = nullptr;
 
     std::lock_guard lk(mu);
-    if (!pci_bus_id.empty() && nvml.by_pci != nullptr) {
-        if (cached_pci_dev != nullptr && cached_pci == pci_bus_id) return cached_pci_dev;
+    if (!pci_bus_id.empty()) {
+        if (cached_pci_valid && cached_pci == pci_bus_id) return cached_pci_dev;
         void* dev = nullptr;
-        const std::string bus_id(pci_bus_id);
-        if (nvml.by_pci(bus_id.c_str(), &dev) == 0 && dev != nullptr) {
-            cached_pci = bus_id;
-            cached_pci_dev = dev;
-            return dev;
+        if (nvml.by_pci != nullptr) {
+            const std::string bus_id(pci_bus_id);
+            if (nvml.by_pci(bus_id.c_str(), &dev) != 0) dev = nullptr;
         }
+        cached_pci.assign(pci_bus_id);
+        cached_pci_dev = dev;
+        cached_pci_valid = true;
+        return dev;
     }
     if (!fallback_resolved) {
         fallback_resolved = true;

@@ -101,7 +101,8 @@ select_gumbel_kernel(const float* __restrict__ in, int vocab, int64_t stride, in
     for_each_part(row, vocab, parts, b, [&](float x, int v) {
         float s = 0.0f;
         if constexpr (k_score == SelectScore::gumbel_logit) {
-            const float z = transform_logit(x, softcap, inv_softcap, inv_t);
+            const float zt = transform_logit(x, softcap, inv_softcap, inv_t);
+            const float z = isnan(zt) ? -CUDART_INF_F : (zt + 0.0f);
             if (has_thr && float_order_key(z) < thr_r) return;
             s = __fadd_rn(z, gumbel(seed, counter, static_cast<uint32_t>(r), static_cast<uint32_t>(v)));
         } else {
@@ -147,10 +148,18 @@ __device__ __forceinline__ float res_block_sum(float v, float* smem) {
     return smem[0];
 }
 
+__device__ __forceinline__ float safe_q_prob(float logit, float temperature, float qm, float qs) {
+    if (!(qs > 0.0f) || !isfinite(qs)) return 0.0f;
+    const float s = __fdiv_rn(logit, temperature);
+    if (isnan(s)) return 0.0f;
+    if (isfinite(qm)) return __fdiv_rn(expf(__fsub_rn(s, qm)), qs);
+    return (qm > 0.0f && s == qm) ? __fdiv_rn(1.0f, qs) : 0.0f;
+}
+
 __device__ __forceinline__ float q_of(const float* draft_logits, int64_t draft_stride, int r, int x,
                                       float temperature, const float* qstats) {
-    const float s = __fdiv_rn(draft_logits[static_cast<std::size_t>(r) * draft_stride + x], temperature);
-    return __fdiv_rn(expf(__fsub_rn(s, qstats[2 * r])), qstats[2 * r + 1]);
+    return safe_q_prob(draft_logits[static_cast<std::size_t>(r) * draft_stride + x], temperature,
+                       qstats[2 * r], qstats[2 * r + 1]);
 }
 
 template <bool Dist>
@@ -167,8 +176,13 @@ residual_kernel(const float* __restrict__ p, const float* __restrict__ draft_log
     if (threadIdx.x == 0) {
         const int n = count_dev != nullptr ? min(max(*count_dev, 0), n_cap) : n_cap;
         int acc = 0;
+        bool bad_draft = false;
         for (; acc < n; ++acc) {
             const int d = drafts[acc];
+            if (d < 0 || d >= vocab) {
+                bad_draft = true;
+                break;
+            }
             const float pd = p[static_cast<std::size_t>(acc) * vocab + d];
             const float lhs = Dist ? __fmul_rn(u[acc], q_of(draft_logits, draft_stride, acc, d,
                                                             temperature, qstats))
@@ -176,7 +190,7 @@ residual_kernel(const float* __restrict__ p, const float* __restrict__ draft_log
             if (!(lhs < pd)) break;
         }
         sh_acc = acc;
-        sh_aux = Dist ? n : (acc < n ? drafts[acc] : -1);
+        sh_aux = Dist ? (bad_draft ? acc : n) : ((acc < n && !bad_draft) ? drafts[acc] : -1);
         if (blockIdx.x == 0) out->accepted = acc;
     }
     __syncthreads();
@@ -198,8 +212,7 @@ residual_kernel(const float* __restrict__ p, const float* __restrict__ draft_log
         float w = px;
         if constexpr (Dist) {
             if (a < sh_aux) {
-                w = fmaxf(__fsub_rn(px, __fdiv_rn(expf(__fsub_rn(__fdiv_rn(da[x], temperature), qm)), qs)),
-                          0.0f);
+                w = fmaxf(__fsub_rn(px, safe_q_prob(da[x], temperature, qm, qs)), 0.0f);
             }
         } else if (x == sh_aux) {
             w = 0.0f;

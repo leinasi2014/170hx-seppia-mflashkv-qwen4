@@ -1244,6 +1244,7 @@ void DFlash2::save_checkpoint(Stream stream) {
     CUDA_CHECK(
         cudaMemcpyAsync(checkpoint_buf_, kv_ring_base_, kv_ring_bytes_, cudaMemcpyDeviceToDevice, stream));
     checkpoint_length_ = length_;
+    ckpt_ctx_meta_ = {checkpoint_length_};
     has_checkpoint_ = true;
 }
 
@@ -1263,11 +1264,12 @@ std::vector<DeviceSpan> DFlash2::checkpoint_write_spans() {
     return {DeviceSpan{checkpoint_buf_, kv_ring_bytes_, 0, 1}};
 }
 
-std::span<const int32_t> DFlash2::context_tokens() const noexcept { return {}; }
+std::span<const int32_t> DFlash2::context_tokens() const noexcept { return ckpt_ctx_meta_; }
 
 void DFlash2::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) {
-    (void)ctx_tokens;
     last_stream_ = stream;
+    checkpoint_length_ = ctx_tokens.empty() ? 0 : std::max(0, ctx_tokens[0]);
+    ckpt_ctx_meta_.assign(ctx_tokens.begin(), ctx_tokens.end());
     has_checkpoint_ = true;
 }
 

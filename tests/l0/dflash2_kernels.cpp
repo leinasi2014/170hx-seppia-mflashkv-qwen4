@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <vector>
 
@@ -198,6 +199,88 @@ void test_topk_candidates(GpuContext& ctx) {
             SEPPIA_TEST_CHECK(got_ids[idx] < valid_vocab);
             SEPPIA_TEST_EQ(got_ids[idx], order[static_cast<std::size_t>(k)]);
             SEPPIA_TEST_NEAR(got_vals[idx], row_p[order[static_cast<std::size_t>(k)]], 1e-6);
+        }
+    }
+}
+
+void test_topk_nan_safety(GpuContext& ctx) {
+    Rng rng(309);
+    const int rows = 3;
+    const int valid_vocab = 4096;
+    const int row_stride = 4096;
+    const int top_k = 16;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+
+    std::vector<float> logits(static_cast<std::size_t>(rows) * row_stride, 0.0f);
+    for (int c = 0; c < valid_vocab; ++c) {
+        logits[static_cast<std::size_t>(c)] = static_cast<float>(rng.normal() * 3.0);
+    }
+    logits[0] = qnan;
+    logits[1] = qnan;
+    logits[256] = qnan;
+    logits[1024] = qnan;
+    logits[17] = 50.0f;
+    logits[1025] = 50.0f;
+
+    std::fill(logits.begin() + row_stride, logits.begin() + 2 * row_stride, qnan);
+
+    float* row2 = logits.data() + static_cast<std::size_t>(2) * row_stride;
+    std::fill(row2, row2 + valid_vocab, ninf);
+    row2[0] = qnan;
+    row2[10] = -0.0f;
+    row2[20] = +0.0f;
+    row2[30] = pinf;
+    row2[40] = -0.0f;
+
+    DeviceArray<float> logits_dev(logits);
+    DeviceArray<float> stage_vals(static_cast<std::size_t>(rows) * k_topk_chunks * top_k);
+    DeviceArray<int32_t> stage_ids(static_cast<std::size_t>(rows) * k_topk_chunks * top_k);
+    DeviceArray<int32_t> cand_ids(static_cast<std::size_t>(rows) * top_k);
+    DeviceArray<float> unary_logits(static_cast<std::size_t>(rows) * top_k);
+
+    dflash2::kernels::topk_candidates(logits_dev.get(), rows, valid_vocab, row_stride, top_k, 1.0f,
+                                      0.0f, stage_vals.get(), stage_ids.get(), cand_ids.get(),
+                                      unary_logits.get(), ctx.stream.get());
+    ctx.sync();
+
+    const auto got_ids = cand_ids.download();
+    const auto got_vals = unary_logits.download();
+
+    {
+        std::vector<int32_t> order(static_cast<std::size_t>(valid_vocab));
+        std::iota(order.begin(), order.end(), 0);
+        const float* row0 = logits.data();
+        std::partial_sort(order.begin(), order.begin() + top_k, order.end(),
+                          [row0, ninf](int32_t a, int32_t b) {
+                              const float va = std::isnan(row0[a]) ? ninf : row0[a];
+                              const float vb = std::isnan(row0[b]) ? ninf : row0[b];
+                              if (va != vb) return va > vb;
+                              return a < b;
+                          });
+        for (int k = 0; k < top_k; ++k) {
+            SEPPIA_TEST_CHECK(got_ids[k] >= 0 && got_ids[k] < valid_vocab);
+            SEPPIA_TEST_EQ(got_ids[k], order[static_cast<std::size_t>(k)]);
+            SEPPIA_TEST_CHECK(!std::isnan(got_vals[k]));
+        }
+    }
+
+    for (int k = 0; k < top_k; ++k) {
+        const std::size_t idx = static_cast<std::size_t>(top_k + k);
+        SEPPIA_TEST_EQ(got_ids[idx], k);
+        SEPPIA_TEST_CHECK(!std::isnan(got_vals[idx]));
+    }
+
+    {
+        const std::size_t base = static_cast<std::size_t>(2 * top_k);
+        SEPPIA_TEST_EQ(got_ids[base + 0], 30);
+        SEPPIA_TEST_EQ(got_ids[base + 1], 10);
+        SEPPIA_TEST_EQ(got_ids[base + 2], 20);
+        SEPPIA_TEST_EQ(got_ids[base + 3], 40);
+        for (int k = 0; k < top_k; ++k) {
+            SEPPIA_TEST_CHECK(got_ids[base + k] >= 0 && got_ids[base + k] < valid_vocab);
+            SEPPIA_TEST_CHECK(!std::isnan(got_vals[base + k]));
         }
     }
 }
@@ -766,6 +849,7 @@ int main() {
         test_grouped_conv(ctx);
         test_block_attention(ctx);
         test_topk_candidates(ctx);
+        test_topk_nan_safety(ctx);
         test_gemv_topk(ctx);
         test_gemv_dflash2_shapes(ctx);
         test_selector_walk(ctx);
