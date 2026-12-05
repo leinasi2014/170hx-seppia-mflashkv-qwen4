@@ -974,11 +974,9 @@ void Qwen4Runtime::allocate_stage_scratch(StageState& st) {
     std::size_t decode_bytes = 0;
     for (std::size_t i = 0; i < segments_.size(); ++i) {
         if (!is_tp() && segments_[i].stage != st.stage_idx) continue;
-        for (const bool argmax_only : {false, true}) {
-            nn::Ctx m = nn::Ctx::measure();
-            emit_decode_segment(m, st, segments_[i], k_max_decode_m, false, true, argmax_only, 0);
-            decode_bytes = std::max(decode_bytes, m.total_bytes());
-        }
+        nn::Ctx m = nn::Ctx::measure();
+        emit_decode_segment(m, st, segments_[i], k_max_decode_m, false, true, 0);
+        decode_bytes = std::max(decode_bytes, m.total_bytes());
     }
     st.decode_scratch.resize(std::max(decode_bytes, std::size_t{4096}));
 

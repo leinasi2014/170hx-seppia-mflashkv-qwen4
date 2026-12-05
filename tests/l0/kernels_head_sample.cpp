@@ -586,86 +586,6 @@ bool test_penalties(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
-bool test_verify_greedy_from_argmax(const GpuContext& ctx, Rng& rng) {
-    constexpr int k_v = 128;
-    DeviceArray<uint8_t> sc;
-    DeviceArray<uint32_t> ct;
-    const head::Workspace ws = alloc_ws(8, sc, ct);
-    head::VerifyScratch vsc{};
-    bool ok = true;
-
-    for (const int m : {1, 2, 4, 7, 8}) {
-        for (int want_acc = 0; want_acc < m; ++want_acc) {
-            std::vector<float> tgt(static_cast<std::size_t>(m) * k_v);
-            std::vector<int32_t> argmax_ids(static_cast<std::size_t>(m));
-            for (int r = 0; r < m; ++r) {
-                for (int v = 0; v < k_v; ++v) {
-                    tgt[static_cast<std::size_t>(r) * k_v + v] =
-                        static_cast<float>(rng.normal() * 1.5);
-                }
-                const int32_t peak = static_cast<int32_t>(rng.next() % (k_v - 4)) + 1;
-                tgt[static_cast<std::size_t>(r) * k_v + peak] = 40.0f;
-                tgt[static_cast<std::size_t>(r) * k_v + peak + 2] = 40.0f;
-                argmax_ids[static_cast<std::size_t>(r)] = peak;
-            }
-            std::vector<int32_t> drafts(static_cast<std::size_t>(std::max(1, m - 1)), 0);
-            for (int i = 0; i < m - 1; ++i) {
-                if (i < want_acc) {
-                    drafts[static_cast<std::size_t>(i)] = argmax_ids[static_cast<std::size_t>(i)];
-                } else {
-                    drafts[static_cast<std::size_t>(i)] =
-                        (argmax_ids[static_cast<std::size_t>(i)] + 1) % k_v;
-                }
-            }
-
-            DeviceArray<float> dtgt(tgt);
-            DeviceArray<int32_t> dargmax(argmax_ids);
-            DeviceArray<int32_t> ddrafts(drafts);
-            DeviceArray<head::AcceptResult> out_ref(1);
-            DeviceArray<head::AcceptResult> out_fast(1);
-            head::SamplerRng sr{55, 0};
-
-            draft::Proposal prop{};
-            prop.mode = draft::Mode::greedy_only;
-            prop.tokens_dev = (m > 1) ? ddrafts.get() : nullptr;
-            prop.max_tokens = m - 1;
-            head::verify_accept(dtgt.get(), m, k_v, k_v, prop, {0.0f, 0, 1.0f, 0.0f, 0.0f}, sr, vsc,
-                                out_ref.get(), ws, ctx.stream.get());
-            head::verify_greedy_from_argmax(dargmax.get(), (m > 1) ? ddrafts.get() : nullptr, m,
-                                            out_fast.get(), ctx.stream.get());
-            ctx.sync();
-
-            const auto r_ref = out_ref.download()[0];
-            const auto r_fast = out_fast.download()[0];
-            ok &= (r_fast.accepted == want_acc &&
-                   r_fast.next == argmax_ids[static_cast<std::size_t>(want_acc)]);
-            ok &= (r_fast.accepted == r_ref.accepted && r_fast.next == r_ref.next);
-        }
-    }
-
-    {
-        const int m = 8;
-        const std::vector<int32_t> argmax_ids = {10, 20, 30, 40, 50, 60, 70, 80};
-        const std::vector<int32_t> drafts = {10, 20, 30, 40, 50, 60, 70};
-        DeviceArray<int32_t> dargmax(argmax_ids);
-        DeviceArray<int32_t> ddrafts(drafts);
-        DeviceArray<head::AcceptResult> dout(1);
-        for (const int cap : {0, 3, 7, 12}) {
-            DeviceArray<int32_t> dcnt(std::vector<int32_t>{cap});
-            head::verify_greedy_from_argmax(dargmax.get(), ddrafts.get(), m, dout.get(),
-                                            ctx.stream.get(), dcnt.get());
-            ctx.sync();
-            const auto res = dout.download()[0];
-            const int expect = std::min(cap, m - 1);
-            ok &= (res.accepted == expect && res.next == argmax_ids[static_cast<std::size_t>(expect)]);
-        }
-    }
-
-    std::printf("%s verify_greedy_from_argmax parity (m=1..8, all accept lengths + count_dev)\n",
-                ok ? "PASS" : "FAIL");
-    return ok;
-}
-
 }  // namespace
 
 int main() {
@@ -680,7 +600,6 @@ int main() {
         ok &= test_verify_accept(ctx, rng);
         ok &= test_radix_nonfinite_safety(ctx, rng);
         ok &= test_penalties(ctx, rng);
-        ok &= test_verify_greedy_from_argmax(ctx, rng);
         SEPPIA_TEST_CHECK(ok);
     });
 }

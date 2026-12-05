@@ -43,90 +43,6 @@ double swiglu_vals(double gr, double ur) noexcept {
     return softcap(gr, 4.0) / (1.0 + std::exp(-gr)) * softcap(ur, 25.0);
 }
 
-moe::MoeRoutePlan make_cpu_route_plan(const std::vector<int32_t>& idx, int m) {
-    moe::MoeRoutePlan p{};
-    const int nslots = m * k_topk;
-    int nu = 0;
-    for (int s = 0; s < nslots; ++s) {
-        const int e = idx[static_cast<std::size_t>(s)];
-        int found = -1;
-        for (int u = 0; u < nu; ++u) {
-            if (p.uexp[u] == e) {
-                found = u;
-                break;
-            }
-        }
-        if (found < 0) {
-            found = nu++;
-            p.uexp[found] = e;
-            p.umask[found] = 0ull;
-        }
-        p.umask[found] |= (1ull << s);
-    }
-    p.num_unique = nu;
-    for (int u = 0; u < nu; ++u) {
-        int nt = 0;
-        for (int mi = 0; mi < 8; ++mi) {
-            const uint32_t km =
-                mi < m ? static_cast<uint32_t>((p.umask[u] >> (8 * mi)) & 0xFFu) : 0u;
-            if (km != 0u) {
-                int k = 0;
-                while (((km >> k) & 1u) == 0u) ++k;
-                const int8_t sl = static_cast<int8_t>(mi * k_topk + k);
-                p.tok_id[u][nt] = static_cast<int8_t>(mi);
-                p.tok_slot[u][nt] = sl;
-                p.slot_for_m[u][mi] = sl;
-                ++nt;
-            } else {
-                p.slot_for_m[u][mi] = static_cast<int8_t>(-1);
-            }
-        }
-        p.ntok[u] = static_cast<uint8_t>(nt);
-        for (int ti = nt; ti < 8; ++ti) {
-            p.tok_id[u][ti] = static_cast<int8_t>(-1);
-            p.tok_slot[u][ti] = static_cast<int8_t>(-1);
-        }
-    }
-    return p;
-}
-
-bool check_route_plan_equal(const moe::MoeRoutePlan& got, const moe::MoeRoutePlan& ref) noexcept {
-    if (got.num_unique != ref.num_unique) return false;
-    for (int u = 0; u < ref.num_unique; ++u) {
-        if (got.uexp[u] != ref.uexp[u] || got.umask[u] != ref.umask[u] ||
-            got.ntok[u] != ref.ntok[u]) {
-            return false;
-        }
-        for (int j = 0; j < 8; ++j) {
-            if (got.tok_id[u][j] != ref.tok_id[u][j] ||
-                got.tok_slot[u][j] != ref.tok_slot[u][j] ||
-                got.slot_for_m[u][j] != ref.slot_for_m[u][j]) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-std::size_t count_bit_diffs(const std::vector<float>& a, const std::vector<float>& b) noexcept {
-    if (a.size() != b.size()) return a.size() + b.size() + 1;
-    std::size_t diffs = 0;
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        uint32_t ba = 0, bb = 0;
-        std::memcpy(&ba, &a[i], sizeof(uint32_t));
-        std::memcpy(&bb, &b[i], sizeof(uint32_t));
-        if (ba != bb) ++diffs;
-    }
-    return diffs;
-}
-
-bool all_zeros_u32(const std::vector<uint32_t>& v) noexcept {
-    for (uint32_t x : v) {
-        if (x != 0u) return false;
-    }
-    return true;
-}
-
 double swiglu_ref(double g, double u) noexcept {
     const double gr = rbf(g);
     const double ur = rbf(u);
@@ -1414,7 +1330,7 @@ bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatr
         }
     }
 
-    const double bar = (w13.fmt == weights::ExpertFormat::q8_0) ? 0.012 : 0.015;
+    const double bar = (w13.fmt == weights::ExpertFormat::q8_0) ? 0.01 : 0.015;
     const double l2_up = calc_rel_l2(got_act, ref_act);
     bool ok = std::isfinite(l2_up) && l2_up < bar;
     std::printf("%s qwen4 moe::up %.*s%s/%s i=%d M=%d: rel_l2=%.5f (bar=%.3f)\n",
@@ -1460,12 +1376,11 @@ bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatr
 
     const double bar_dn = (w2.fmt == weights::ExpertFormat::q8_0) ? 0.01 : 0.015;
     const double l2_dn = calc_rel_l2(got_out, ref_out);
-    const bool cnt_zero = all_zeros_u32(dcnt.download());
-    const bool ok_dn = std::isfinite(l2_dn) && l2_dn < bar_dn && cnt_zero;
-    std::printf("%s qwen4 moe::down %.*s%s i=%d M=%d: rel_l2=%.5f (bar=%.3f) cnt_zero=%d\n",
+    const bool ok_dn = std::isfinite(l2_dn) && l2_dn < bar_dn;
+    std::printf("%s qwen4 moe::down %.*s%s i=%d M=%d: rel_l2=%.5f (bar=%.3f)\n",
                 ok_dn ? "PASS" : "FAIL", static_cast<int>(weights::name_of(w2.fmt).size()),
                 weights::name_of(w2.fmt).data(), w2.scales ? "-split" : "", sh.inter, m, l2_dn,
-                bar_dn, cnt_zero ? 1 : 0);
+                bar_dn);
     ok &= ok_dn;
 
     if (raw_w13 != nullptr && raw_w2 != nullptr) {
@@ -1483,9 +1398,9 @@ bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatr
         std::vector<double> out_rd(out_r.begin(), out_r.end());
         const double l2_u_raw = calc_rel_l2(got_act, act_rd);
         const double l2_d_raw = calc_rel_l2(got_out, out_rd);
-        const bool ok_raw = std::isfinite(l2_u_raw) && std::isfinite(l2_d_raw) &&
-                            l2_u_raw < 0.012 && l2_d_raw < 0.01;
-        std::printf("%s qwen4 split vs unsplit (i=%d M=%d): up=%.5f down=%.5f (bar=0.012/0.010)\n",
+        const bool ok_raw =
+            std::isfinite(l2_u_raw) && std::isfinite(l2_d_raw) && l2_u_raw < 0.01 && l2_d_raw < 0.01;
+        std::printf("%s qwen4 split vs unsplit (i=%d M=%d): up=%.5f down=%.5f (bar=0.010)\n",
                     ok_raw ? "PASS" : "FAIL", sh.inter, m, l2_u_raw, l2_d_raw);
         ok &= ok_raw;
     }
@@ -1573,117 +1488,31 @@ bool test_qwen4_fused_q8_up_down(const GpuContext& ctx, Rng& rng, const ExpertMa
         return ok;
     }
 
-    DeviceArray<moe::MoeRoutePlan> dplan(1);
-    moe::build_route_plan(didx.get(), m, dplan.get(), ctx.stream.get(), sh);
-    ctx.sync();
-    const moe::MoeRoutePlan got_plan = dplan.download()[0];
-    const moe::MoeRoutePlan ref_plan = make_cpu_route_plan(idx, m);
-    const bool plan_ok = check_route_plan_equal(got_plan, ref_plan);
-
-    DeviceArray<float> dout_fused2(static_cast<std::size_t>(m) * sh.hidden);
-    DeviceArray<float> dout_fused_noplan(static_cast<std::size_t>(m) * sh.hidden);
-
-    moe::up(dx.get(), m, didx.get(), ex, dact_sentinel.get(), ctx.facts, ctx.paths,
-            ctx.stream.get(), sh, x_q8_qs, x_q8_ds, ws_fused.scratch, dplan.get());
-    moe::down(dact_sentinel.get(), m, didx.get(), dwts.get(), ex, nullptr, nullptr,
-              dout_fused.get(), nullptr, ws_fused, ctx.facts, ctx.paths, ctx.stream.get(), sh,
-              true, dplan.get());
-
-    moe::up(nullptr, m, didx.get(), ex, nullptr, ctx.facts, ctx.paths, ctx.stream.get(), sh,
-            x_q8_qs, x_q8_ds, ws_fused.scratch, dplan.get());
-    moe::down(nullptr, m, didx.get(), dwts.get(), ex, nullptr, nullptr, dout_fused2.get(), nullptr,
-              ws_fused, ctx.facts, ctx.paths, ctx.stream.get(), sh, true, dplan.get());
-
-    moe::up(dx.get(), m, didx.get(), ex, dact_sentinel.get(), ctx.facts, ctx.paths,
-            ctx.stream.get(), sh, x_q8_qs, x_q8_ds, ws_fused.scratch, nullptr);
-    moe::down(dact_sentinel.get(), m, didx.get(), dwts.get(), ex, nullptr, nullptr,
-              dout_fused_noplan.get(), nullptr, ws_fused, ctx.facts, ctx.paths, ctx.stream.get(),
-              sh, true, nullptr);
-
     moe::up(dx.get(), m, didx.get(), ex, dact_preq.get(), ctx.facts, ctx.paths, ctx.stream.get(),
-            sh, x_q8_qs, x_q8_ds, nullptr, dplan.get());
+            sh, x_q8_qs, x_q8_ds, nullptr);
     moe::down(dact_preq.get(), m, didx.get(), dwts.get(), ex, nullptr, nullptr, dout_preq.get(),
-              nullptr, ws_unfused, ctx.facts, ctx.paths, ctx.stream.get(), sh, false, dplan.get());
+              nullptr, ws_unfused, ctx.facts, ctx.paths, ctx.stream.get(), sh, false);
 
     moe::up(dx.get(), m, didx.get(), ex, dact_bf16.get(), ctx.facts, ctx.paths, ctx.stream.get(),
             sh);
     moe::down(dact_bf16.get(), m, didx.get(), dwts.get(), ex, nullptr, nullptr, dout_bf16.get(),
-              nullptr, ws_unfused, ctx.facts, ctx.paths, ctx.stream.get(), sh, false, nullptr);
+              nullptr, ws_unfused, ctx.facts, ctx.paths, ctx.stream.get(), sh, false);
     ctx.sync();
 
-    const auto got_fused = dout_fused.download();
-    const auto got_fused2 = dout_fused2.download();
-    const auto got_noplan = dout_fused_noplan.download();
     const auto got_preq = dout_preq.download();
     const auto got_bf16 = dout_bf16.download();
-    const bool cnt_zero = all_zeros_u32(dcnt.download());
-
-    const bool split = (layout == weights::GateUpLayout::split);
-    std::vector<double> ref_fp64(got_fused.size(), 0.0);
-    std::vector<double> act_ref(pairs * sh.inter, 0.0);
-    for (int mi = 0; mi < m; ++mi) {
-        for (int k = 0; k < sh.top_k; ++k) {
-            const std::size_t sl = static_cast<std::size_t>(mi) * sh.top_k + k;
-            const int e = idx[sl];
-            for (int i = 0; i < sh.inter; ++i) {
-                const int gr = split ? i : (2 * i);
-                const int ur = split ? (sh.inter + i) : (2 * i + 1);
-                const float* grow =
-                    &w13.decoded[(static_cast<std::size_t>(e) * 2 * sh.inter + gr) * sh.hidden];
-                const float* urow =
-                    &w13.decoded[(static_cast<std::size_t>(e) * 2 * sh.inter + ur) * sh.hidden];
-                double g = 0.0, u = 0.0;
-                for (int h = 0; h < sh.hidden; ++h) {
-                    const double xv = x[static_cast<std::size_t>(mi) * sh.hidden + h];
-                    g += static_cast<double>(grow[h]) * xv;
-                    u += static_cast<double>(urow[h]) * xv;
-                }
-                act_ref[sl * sh.inter + i] = rbf((g / (1.0 + std::exp(-g))) * u);
-            }
-        }
-        for (int c = 0; c < sh.hidden; ++c) {
-            double sum = 0.0;
-            for (int k = 0; k < sh.top_k; ++k) {
-                const std::size_t sl = static_cast<std::size_t>(mi) * sh.top_k + k;
-                const int e = idx[sl];
-                const float* row =
-                    &w2.decoded[(static_cast<std::size_t>(e) * sh.hidden + c) * sh.inter];
-                double y = 0.0;
-                for (int i = 0; i < sh.inter; ++i) {
-                    y += static_cast<double>(row[i]) * act_ref[sl * sh.inter + i];
-                }
-                sum += static_cast<double>(wts[sl]) * y;
-            }
-            ref_fp64[static_cast<std::size_t>(mi) * sh.hidden + c] = rbf(sum);
-        }
-    }
-
-    std::vector<double> ref_preq(got_preq.begin(), got_preq.end());
     std::vector<double> ref_bf16(got_bf16.begin(), got_bf16.end());
 
-    double max_abs_preq = 0.0;
     bool all_finite = true;
-    for (std::size_t i = 0; i < got_fused.size(); ++i) {
-        if (!std::isfinite(got_fused[i]) || !std::isfinite(got_preq[i]) ||
-            !std::isfinite(got_bf16[i])) {
-            all_finite = false;
-        }
-        max_abs_preq =
-            std::max(max_abs_preq, std::fabs(static_cast<double>(got_fused[i]) - ref_preq[i]));
+    for (float v : got_preq) {
+        if (!std::isfinite(v)) all_finite = false;
     }
-    const std::size_t det_diffs = count_bit_diffs(got_fused, got_fused2);
-    const std::size_t noplan_diffs = count_bit_diffs(got_fused, got_noplan);
-    const double l2_preq = calc_rel_l2(got_fused, ref_preq);
-    const double l2_bf16 = calc_rel_l2(got_fused, ref_bf16);
-    const double l2_fp64 = calc_rel_l2(got_fused, ref_fp64);
-    const bool ok = plan_ok && cnt_zero && all_finite && det_diffs == 0 && noplan_diffs == 0 &&
-                    std::isfinite(l2_preq) && std::isfinite(l2_bf16) && std::isfinite(l2_fp64) &&
-                    l2_preq < 1e-4 && max_abs_preq < 1e-3 && l2_bf16 < 0.01 && l2_fp64 < 0.015;
-    std::printf(
-        "%s qwen4 fused Q8 MMA up->down (%s i=%d M=%d): plan=%d det_diff=%zu noplan_diff=%zu "
-        "cnt0=%d vs_preq=%.6f max_abs=%.6f vs_bf16=%.5f vs_fp64=%.5f\n",
-        ok ? "PASS" : "FAIL", split ? "split" : "interleaved", sh.inter, m, plan_ok ? 1 : 0,
-        det_diffs, noplan_diffs, cnt_zero ? 1 : 0, l2_preq, max_abs_preq, l2_bf16, l2_fp64);
+    const double l2_bf16 = calc_rel_l2(got_preq, ref_bf16);
+    const bool ok = all_finite && std::isfinite(l2_bf16) && l2_bf16 < 0.01;
+    std::printf("%s qwen4 preq Q8 up->down (%s i=%d M=%d): vs_bf16_l2=%.5f\n",
+                ok ? "PASS" : "FAIL",
+                layout == weights::GateUpLayout::split ? "split" : "interleaved", sh.inter, m,
+                l2_bf16);
     return ok;
 }
 
@@ -2125,7 +1954,7 @@ int main() {
             ok &= test_dequant(ctx, q4_w2_q8_sp);
             for (const auto layout :
                  {weights::GateUpLayout::split, weights::GateUpLayout::interleaved}) {
-                for (int m : {1, 2, 4, 7, 8}) {
+                for (int m : {1, 2, 4, 8}) {
                     ok &= test_qwen4_decode_up_down(ctx, q8_sp_rng, q4_w13_q8_sp, q4_w2_q8_sp,
                                                     layout, m, k_q4, &q4_w13_q8_raw, &q4_w2_q8_raw);
                     ok &= test_qwen4_fused_q8_up_down(ctx, q8_sp_rng, q4_w13_q8_sp, q4_w2_q8_sp,
@@ -2140,7 +1969,7 @@ int main() {
             const ExpertMatrix q4_w2_q8_256_sp = split_q8_0_matrix(ctx, q4_w2_q8_256_raw);
             for (const auto layout :
                  {weights::GateUpLayout::split, weights::GateUpLayout::interleaved}) {
-                for (int m : {1, 2, 4, 7, 8}) {
+                for (int m : {1, 2, 4, 8}) {
                     ok &= test_qwen4_decode_up_down(ctx, q8_sp_rng, q4_w13_q8_256_sp,
                                                     q4_w2_q8_256_sp, layout, m, k_q4_256,
                                                     &q4_w13_q8_256_raw, &q4_w2_q8_256_raw);
@@ -2219,65 +2048,12 @@ int main() {
                 ctx.sync();
                 const auto out_s = dout_sp.download();
                 const auto out_r = dout_raw.download();
-                const bool cnt_zero = all_zeros_u32(dcnt.download());
                 std::vector<double> out_rd(out_r.begin(), out_r.end());
                 const double l2_tree = calc_rel_l2(out_s, out_rd);
-                const bool ok_tree = std::isfinite(l2_tree) && l2_tree < 0.01 && cnt_zero;
-                std::printf(
-                    "%s qwen4 moe::down_tree q8_0-split vs unsplit M=4: rel_l2=%.5f (bar=0.010) "
-                    "cnt0=%d\n",
-                    ok_tree ? "PASS" : "FAIL", l2_tree, cnt_zero ? 1 : 0);
+                const bool ok_tree = std::isfinite(l2_tree) && l2_tree < 0.01;
+                std::printf("%s qwen4 moe::down_tree q8_0-split vs unsplit M=4: rel_l2=%.5f (bar=0.010)\n",
+                            ok_tree ? "PASS" : "FAIL", l2_tree);
                 ok &= ok_tree;
-
-                const int m_conv = 7;
-                const std::vector<float> act_c = randn_bf16(
-                    q8_sp_rng, static_cast<std::size_t>(m_conv) * k_q4.top_k * k_q4.inter, 0.5);
-                std::vector<float> wts_c(static_cast<std::size_t>(m_conv) * k_q4.top_k);
-                for (float& v : wts_c) v = static_cast<float>(q8_sp_rng.uniform(0.2, 1.5));
-                const std::vector<int32_t> idx_c = make_routing(q8_sp_rng, m_conv);
-                DeviceArray<uint16_t> dact_c(to_bf16(act_c));
-                DeviceArray<int32_t> didx_c(idx_c);
-                DeviceArray<float> dwts_c(wts_c), dst_c1(st0), dst_c2(st0), dst_cr(st0),
-                    dout_c1(static_cast<std::size_t>(m_conv) * k_q4.hidden),
-                    dout_c2(static_cast<std::size_t>(m_conv) * k_q4.hidden),
-                    dout_cr(static_cast<std::size_t>(m_conv) * k_q4.hidden),
-                    dhist_c1(static_cast<std::size_t>(m_conv) * k_q4.hidden),
-                    dhist_c2(static_cast<std::size_t>(m_conv) * k_q4.hidden),
-                    dhist_cr(static_cast<std::size_t>(m_conv) * k_q4.hidden);
-                DeviceArray<moe::MoeRoutePlan> dplan_c(1);
-                moe::build_route_plan(didx_c.get(), m_conv, dplan_c.get(), ctx.stream.get(), k_q4);
-                const auto wb_c = moe::workspace_bytes(ctx.facts, ctx.paths, m_conv, 0, k_q4);
-                DeviceArray<uint8_t> dscr_c(std::max<std::size_t>(wb_c.scratch_bytes, 256));
-                DeviceArray<uint32_t> dcnt_c(std::max<std::size_t>(wb_c.counter_bytes / 4, 64));
-                moe::Workspace mws_c{dscr_c.get(), dscr_c.bytes(), dcnt_c.get(), dcnt_c.bytes()};
-                moe::down(dact_c.get(), m_conv, didx_c.get(), dwts_c.get(), ex_sp, dcw.get(),
-                          dst_c1.get(), dout_c1.get(), dhist_c1.get(), mws_c, ctx.facts, ctx.paths,
-                          ctx.stream.get(), k_q4, false, dplan_c.get());
-                moe::down(dact_c.get(), m_conv, didx_c.get(), dwts_c.get(), ex_sp, dcw.get(),
-                          dst_c2.get(), dout_c2.get(), dhist_c2.get(), mws_c, ctx.facts, ctx.paths,
-                          ctx.stream.get(), k_q4, false, dplan_c.get());
-                moe::down(dact_c.get(), m_conv, didx_c.get(), dwts_c.get(), ex_raw, dcw.get(),
-                          dst_cr.get(), dout_cr.get(), dhist_cr.get(), mws_c, ctx.facts, ctx.paths,
-                          ctx.stream.get(), k_q4, false, nullptr);
-                ctx.sync();
-                const auto oc1 = dout_c1.download();
-                const auto oc2 = dout_c2.download();
-                const auto ocr = dout_cr.download();
-                const auto sc1 = dst_c1.download();
-                const auto sc2 = dst_c2.download();
-                const auto hc1 = dhist_c1.download();
-                const auto hc2 = dhist_c2.download();
-                const bool cnt_c_zero = all_zeros_u32(dcnt_c.download());
-                std::vector<double> ocrd(ocr.begin(), ocr.end());
-                const double l2_conv = calc_rel_l2(oc1, ocrd);
-                const std::size_t c_diffs = count_bit_diffs(oc1, oc2) + count_bit_diffs(sc1, sc2) +
-                                            count_bit_diffs(hc1, hc2);
-                const bool ok_conv =
-                    std::isfinite(l2_conv) && l2_conv < 0.01 && c_diffs == 0 && cnt_c_zero;
-                std::printf(
-                    "%s qwen4 moe::down conv q8_0-split M=7: rel_l2=%.5f det_diff=%zu cnt0=%d\n",
-                    ok_conv ? "PASS" : "FAIL", l2_conv, c_diffs, cnt_c_zero ? 1 : 0);
-                ok &= ok_conv;
             }
         }
 

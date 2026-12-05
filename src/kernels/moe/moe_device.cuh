@@ -75,30 +75,6 @@ __device__ __forceinline__ float load_ro_f32(const float* ptr) {
 #endif
 }
 
-__device__ __forceinline__ uint64_t load_ro_u64(const uint64_t* ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    unsigned long long v;
-    asm volatile("ld.global.u64 %0, [%1];" : "=l"(v) : "l"(ptr) : "memory");
-    return static_cast<uint64_t>(v);
-#else
-    return __ldg(ptr);
-#endif
-}
-
-__device__ __forceinline__ uint8_t load_ro_u8(const uint8_t* ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    unsigned short v;
-    asm volatile("ld.global.u8 %0, [%1];" : "=h"(v) : "l"(ptr) : "memory");
-    return static_cast<uint8_t>(v);
-#else
-    return __ldg(ptr);
-#endif
-}
-
-__device__ __forceinline__ int8_t load_ro_i8(const int8_t* ptr) {
-    return static_cast<int8_t>(load_ro_u8(reinterpret_cast<const uint8_t*>(ptr)));
-}
-
 __device__ __forceinline__ float load_rw_f32(const float* ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     return pdl_load_dep_f32(ptr);
@@ -3769,8 +3745,7 @@ __global__ void __launch_bounds__(256, 4)
 moe_up_q8_split_multi_preq_kernel(const int32_t* __restrict__ x_qs, const float* __restrict__ x_ds,
                                   const int32_t* __restrict__ idx, const uint8_t* __restrict__ w_qs,
                                   const uint16_t* __restrict__ w_ds, int m,
-                                  uint16_t* __restrict__ out,
-                                  const MoeRoutePlan* __restrict__ plan = nullptr) {
+                                  uint16_t* __restrict__ out) {
     static_assert(kH == 2048 && (kI % (8 * kPairs)) == 0);
     constexpr int k_warps = 8;
     constexpr int k_blocks = kH / 32;
@@ -3779,7 +3754,7 @@ moe_up_q8_split_multi_preq_kernel(const int32_t* __restrict__ x_qs, const float*
     __shared__ float q_d[k_max_m][k_blocks];
     __shared__ int uexp[k_topk * k_max_m];
     __shared__ uint64_t umask[k_topk * k_max_m];
-    __shared__ alignas(4) uint8_t first_lo_slot[kExperts];
+    __shared__ uint8_t first_lo_slot[kExperts];
     __shared__ uint32_t hi_for_lo[32];
     __shared__ int nuniq;
     __shared__ int tok_id[k_max_m];
@@ -3793,54 +3768,32 @@ moe_up_q8_split_multi_preq_kernel(const int32_t* __restrict__ x_qs, const float*
     const uint64_t pol = l2::policy<E>();
 
     pdl_wait();
-    const int u = static_cast<int>(blockIdx.y);
-    if (plan != nullptr) {
-        const int nu = load_ro_i32(&plan->num_unique);
-        if (u >= nu) return;
-        if (tid == 0) {
-            nuniq = nu;
-            uexp[u] = load_ro_i32(&plan->uexp[u]);
-            const uint64_t mask = load_ro_u64(&plan->umask[u]);
-            umask[u] = mask;
-            int nt_local = 0;
+    if (warp == 0) {
+        compact_unique_warp0<kExperts>(idx, m * k_topk, uexp, umask, &nuniq, first_lo_slot,
+                                       hi_for_lo);
+        if (lane == 0) {
+            const int u = static_cast<int>(blockIdx.y);
+            int nt = 0;
+            if (u < nuniq) {
+                const uint64_t mask = umask[u];
 #pragma unroll
-            for (int mi = 0; mi < k_max_m; ++mi) {
-                const uint32_t km =
-                    mi < m ? static_cast<uint32_t>((mask >> (8 * mi)) & 0xFFu) : 0u;
-                if (km != 0u) {
-                    tok_id[nt_local] = mi;
-                    tok_km[nt_local] = static_cast<uint8_t>(km);
-                    ++nt_local;
-                }
-            }
-            ntok = nt_local;
-        }
-        __syncthreads();
-    } else {
-        if (warp == 0) {
-            compact_unique_warp0<kExperts>(idx, m * k_topk, uexp, umask, &nuniq, first_lo_slot,
-                                           hi_for_lo);
-            if (lane == 0) {
-                int nt_local = 0;
-                if (u < nuniq) {
-                    const uint64_t mask = umask[u];
-#pragma unroll
-                    for (int mi = 0; mi < k_max_m; ++mi) {
-                        const uint32_t km =
-                            mi < m ? static_cast<uint32_t>((mask >> (8 * mi)) & 0xFFu) : 0u;
-                        if (km != 0u) {
-                            tok_id[nt_local] = mi;
-                            tok_km[nt_local] = static_cast<uint8_t>(km);
-                            ++nt_local;
-                        }
+                for (int mi = 0; mi < k_max_m; ++mi) {
+                    const uint32_t km =
+                        mi < m ? static_cast<uint32_t>((mask >> (8 * mi)) & 0xFFu) : 0u;
+                    if (km != 0u) {
+                        tok_id[nt] = mi;
+                        tok_km[nt] = static_cast<uint8_t>(km);
+                        ++nt;
                     }
                 }
-                ntok = nt_local;
             }
+            ntok = nt;
         }
-        __syncthreads();
-        if (u >= nuniq) return;
     }
+    __syncthreads();
+
+    const int u = static_cast<int>(blockIdx.y);
+    if (u >= nuniq) return;
 
     const int nt = ntok;
     const int e = uexp[u];
@@ -4026,8 +3979,7 @@ template <int kH, int kI, int kExperts, int kPairs, bool k_split, bool k_softcap
 __global__ void __launch_bounds__(256, 4)
 moe_up_q8_split_multi_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
                              const uint8_t* __restrict__ w_qs, const uint16_t* __restrict__ w_ds,
-                             int m, uint16_t* __restrict__ out,
-                             const MoeRoutePlan* __restrict__ plan = nullptr) {
+                             int m, uint16_t* __restrict__ out) {
     static_assert(kH == 2048 && (kI % (8 * kPairs)) == 0);
     constexpr int k_warps = 8;
     constexpr int k_blocks = kH / 32;
@@ -4036,7 +3988,7 @@ moe_up_q8_split_multi_kernel(const uint16_t* __restrict__ x, const int32_t* __re
     __shared__ float q_d[k_max_m][k_blocks];
     __shared__ int uexp[k_topk * k_max_m];
     __shared__ uint64_t umask[k_topk * k_max_m];
-    __shared__ alignas(4) uint8_t first_lo_slot[kExperts];
+    __shared__ uint8_t first_lo_slot[kExperts];
     __shared__ uint32_t hi_for_lo[32];
     __shared__ int nuniq;
     __shared__ int tok_id[k_max_m];
@@ -4050,54 +4002,32 @@ moe_up_q8_split_multi_kernel(const uint16_t* __restrict__ x, const int32_t* __re
     const uint64_t pol = l2::policy<E>();
 
     pdl_wait();
-    const int u = static_cast<int>(blockIdx.y);
-    if (plan != nullptr) {
-        const int nu = load_ro_i32(&plan->num_unique);
-        if (u >= nu) return;
-        if (tid == 0) {
-            nuniq = nu;
-            uexp[u] = load_ro_i32(&plan->uexp[u]);
-            const uint64_t mask = load_ro_u64(&plan->umask[u]);
-            umask[u] = mask;
-            int nt_local = 0;
+    if (warp == 0) {
+        compact_unique_warp0<kExperts>(idx, m * k_topk, uexp, umask, &nuniq, first_lo_slot,
+                                       hi_for_lo);
+        if (lane == 0) {
+            const int u = static_cast<int>(blockIdx.y);
+            int nt = 0;
+            if (u < nuniq) {
+                const uint64_t mask = umask[u];
 #pragma unroll
-            for (int mi = 0; mi < k_max_m; ++mi) {
-                const uint32_t km =
-                    mi < m ? static_cast<uint32_t>((mask >> (8 * mi)) & 0xFFu) : 0u;
-                if (km != 0u) {
-                    tok_id[nt_local] = mi;
-                    tok_km[nt_local] = static_cast<uint8_t>(km);
-                    ++nt_local;
-                }
-            }
-            ntok = nt_local;
-        }
-        __syncthreads();
-    } else {
-        if (warp == 0) {
-            compact_unique_warp0<kExperts>(idx, m * k_topk, uexp, umask, &nuniq, first_lo_slot,
-                                           hi_for_lo);
-            if (lane == 0) {
-                int nt_local = 0;
-                if (u < nuniq) {
-                    const uint64_t mask = umask[u];
-#pragma unroll
-                    for (int mi = 0; mi < k_max_m; ++mi) {
-                        const uint32_t km =
-                            mi < m ? static_cast<uint32_t>((mask >> (8 * mi)) & 0xFFu) : 0u;
-                        if (km != 0u) {
-                            tok_id[nt_local] = mi;
-                            tok_km[nt_local] = static_cast<uint8_t>(km);
-                            ++nt_local;
-                        }
+                for (int mi = 0; mi < k_max_m; ++mi) {
+                    const uint32_t km =
+                        mi < m ? static_cast<uint32_t>((mask >> (8 * mi)) & 0xFFu) : 0u;
+                    if (km != 0u) {
+                        tok_id[nt] = mi;
+                        tok_km[nt] = static_cast<uint8_t>(km);
+                        ++nt;
                     }
                 }
-                ntok = nt_local;
             }
+            ntok = nt;
         }
-        __syncthreads();
-        if (u >= nuniq) return;
     }
+    __syncthreads();
+
+    const int u = static_cast<int>(blockIdx.y);
+    if (u >= nuniq) return;
 
     const int nt = ntok;
     const int e = uexp[u];
@@ -4512,8 +4442,7 @@ moe_down_q8_split_multi_preq_kernel(const Q8Block* __restrict__ q_act,
                                     const float* __restrict__ conv_w,
                                     float* __restrict__ conv_state, float* __restrict__ out,
                                     float* __restrict__ conv_hist,
-                                    const uint8_t* __restrict__ tree_mask = nullptr,
-                                    const MoeRoutePlan* __restrict__ plan = nullptr) {
+                                    const uint8_t* __restrict__ tree_mask = nullptr) {
     static_assert((kI == 512 || kI == 256) && (kWarps == 4 || kWarps == 8));
     constexpr int k_rows = 4;
     constexpr int k_blocks = kI / 32;
@@ -4522,7 +4451,7 @@ moe_down_q8_split_multi_preq_kernel(const Q8Block* __restrict__ q_act,
     __shared__ int uexp[k_max_slots];
     __shared__ uint64_t umask[k_max_slots];
     __shared__ float swts[k_max_slots];
-    __shared__ alignas(4) uint8_t first_lo_slot[kExperts];
+    __shared__ uint8_t first_lo_slot[kExperts];
     __shared__ uint32_t hi_for_lo[32];
     __shared__ int nuniq;
     __shared__ float s_acc[kWarps][k_rows][k_max_m];
@@ -4538,19 +4467,11 @@ moe_down_q8_split_multi_preq_kernel(const Q8Block* __restrict__ q_act,
     for (int i = tid; i < kWarps * k_rows * k_max_m; i += kWarps * 32) {
         (&s_acc[0][0][0])[i] = 0.0f;
     }
-    pdl_wait();
-    if (plan != nullptr) {
-        if (tid < nslots) swts[tid] = load_ro_f32(wts + tid);
-        const int nu = load_ro_i32(&plan->num_unique);
-        if (tid == 0) nuniq = nu;
-        if (tid < nu) {
-            uexp[tid] = load_ro_i32(&plan->uexp[tid]);
-            umask[tid] = load_ro_u64(&plan->umask[tid]);
-        }
-    } else if (warp == 0) {
+    if (warp == 0) {
         load_wts_and_compact_warp0<kExperts>(idx, wts, nslots, uexp, umask, swts, &nuniq,
                                              first_lo_slot, hi_for_lo);
     }
+    pdl_wait();
     __syncthreads();
 
     const int u_count = nuniq;
@@ -4675,620 +4596,6 @@ moe_down_q8_split_multi_preq_kernel(const Q8Block* __restrict__ q_act,
     __syncthreads();
     apply_down_epilogue<k_rows, Tree, kH>(tile, m, sbuf, conv_w, conv_state, out, conv_hist,
                                           tree_mask);
-}
-
-struct MoeFallbackScratch {
-    MoeRoutePlan* plan = nullptr;
-    int32_t* x_qs = nullptr;
-    float* x_ds = nullptr;
-};
-
-MoeFallbackScratch fallback_moe_scratch();
-
-template <l2::Evict E>
-__device__ __forceinline__ void cp_async4_hinted(void* smem, const void* gmem, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    const uint32_t dst = smem_addr(smem);
-    if constexpr (l2::k_hinted<E>) {
-        asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 4, %2;"
-                     :: "r"(dst), "l"(gmem), "l"(pol)
-                     : "memory");
-    } else {
-        asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" :: "r"(dst), "l"(gmem) : "memory");
-    }
-#else
-    (void)pol;
-    *static_cast<uint32_t*>(smem) = *static_cast<const uint32_t*>(gmem);
-#endif
-}
-
-__device__ __forceinline__ uint32_t moe_splitu_arrive_acq_rel(uint32_t* cnt) {
-    uint32_t ticket;
-    // Acquire-release atomic orders prior __stcg split_partial writes before last-CTA __ldcg reads.
-    asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
-                 : "=r"(ticket)
-                 : "l"(cnt)
-                 : "memory");
-    return ticket;
-}
-
-template <int kExperts>
-__global__ void __launch_bounds__(64, 4)
-build_moe_route_plan_kernel(const int32_t* __restrict__ idx, int m,
-                            MoeRoutePlan* __restrict__ plan) {
-    __shared__ int s_uexp[k_topk * k_max_m];
-    __shared__ uint64_t s_umask[k_topk * k_max_m];
-    __shared__ alignas(4) uint8_t first_lo_slot[kExperts];
-    __shared__ uint32_t hi_for_lo[32];
-    __shared__ int s_nuniq;
-
-    const int tid = static_cast<int>(threadIdx.x);
-    pdl_wait();
-    if (tid < 32) {
-        compact_unique_warp0<kExperts>(idx, m * k_topk, s_uexp, s_umask, &s_nuniq, first_lo_slot,
-                                       hi_for_lo);
-    }
-    __syncthreads();
-
-    const int nu = s_nuniq;
-    if (tid == 0) {
-        plan->num_unique = nu;
-        plan->pad0[0] = 0;
-        plan->pad0[1] = 0;
-        plan->pad0[2] = 0;
-    }
-    if (tid < nu) {
-        const uint64_t mask = s_umask[tid];
-        plan->uexp[tid] = s_uexp[tid];
-        plan->umask[tid] = mask;
-        int nt = 0;
-#pragma unroll
-        for (int mi = 0; mi < k_max_m; ++mi) {
-            const uint32_t km = mi < m ? static_cast<uint32_t>((mask >> (8 * mi)) & 0xFFu) : 0u;
-            if (km != 0u) {
-                const int k = __ffs(static_cast<int>(km)) - 1;
-                const int8_t sl = static_cast<int8_t>(mi * k_topk + k);
-                plan->tok_id[tid][nt] = static_cast<int8_t>(mi);
-                plan->tok_slot[tid][nt] = sl;
-                plan->slot_for_m[tid][mi] = sl;
-                ++nt;
-            } else {
-                plan->slot_for_m[tid][mi] = static_cast<int8_t>(-1);
-            }
-        }
-        plan->ntok[tid] = static_cast<uint8_t>(nt);
-        for (int ti = nt; ti < k_max_m; ++ti) {
-            plan->tok_id[tid][ti] = static_cast<int8_t>(-1);
-            plan->tok_slot[tid][ti] = static_cast<int8_t>(-1);
-        }
-    }
-    __threadfence();
-    __syncthreads();
-    pdl_trigger();
-}
-
-template <int kH>
-__global__ void __launch_bounds__(128, 4)
-quantize_x_q8_for_up_kernel(const uint16_t* __restrict__ src, int m,
-                            int32_t* __restrict__ out_qs, float* __restrict__ out_ds) {
-    static_assert((kH % 32) == 0);
-    constexpr int k_blocks = kH / 32;
-    const int mi = static_cast<int>(blockIdx.x);
-    if (mi >= m) return;
-    const int tid = static_cast<int>(threadIdx.x);
-    const int grp = tid >> 2;
-    const int t = tid & 3;
-    const uint32_t gmask = 0xFu << ((tid & 31) & ~3);
-    pdl_wait();
-    for (int b = grp; b < k_blocks; b += 32) {
-        const uint4 v = load_ro_u4(src + static_cast<std::size_t>(mi) * kH + b * 32 + t * 8);
-        __nv_bfloat162 vm = __hmax2(__habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.x)),
-                                    __habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.y)));
-        vm = __hmax2(vm, __hmax2(__habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.z)),
-                                 __habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.w))));
-        const float2 fm = __bfloat1622float2(vm);
-        float amax = fmaxf(fm.x, fm.y);
-        amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 2));
-        amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 1));
-        const float d = amax * (1.0f / 127.0f);
-        const float inv_d = amax > 0.0f ? (127.0f * __frcp_rn(amax)) : 0.0f;
-        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
-        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
-        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
-        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
-        const std::size_t q_off = static_cast<std::size_t>(mi) * (kH / 4) + b * 8 + 2 * t;
-        out_qs[q_off + 0] = static_cast<int32_t>(f32x4_to_i8x4(f0.x, f0.y, f1.x, f1.y, inv_d));
-        out_qs[q_off + 1] = static_cast<int32_t>(f32x4_to_i8x4(f2.x, f2.y, f3.x, f3.y, inv_d));
-        if (t == 0) {
-            const std::size_t d_off = static_cast<std::size_t>(mi) * (2 * k_blocks) + b * 2;
-            out_ds[d_off + 0] = d;
-            out_ds[d_off + 1] = 0.0f;
-        }
-    }
-    pdl_trigger();
-}
-
-template <int kCols>
-__global__ void __launch_bounds__(64, 8)
-quantize_q8_1_split_kernel(const uint16_t* __restrict__ src, int rows,
-                           int32_t* __restrict__ out_qs, float* __restrict__ out_d) {
-    static_assert((kCols % 32) == 0);
-    constexpr int k_blocks = kCols / 32;
-    const int r = static_cast<int>(blockIdx.x);
-    if (r >= rows) return;
-    const int tid = static_cast<int>(threadIdx.x);
-    const int grp = tid >> 2;
-    const int t = tid & 3;
-    const uint32_t gmask = 0xFu << ((tid & 31) & ~3);
-    pdl_wait();
-    for (int b = grp; b < k_blocks; b += 16) {
-        const uint4 v = load_ro_u4(src + static_cast<std::size_t>(r) * kCols + b * 32 + t * 8);
-        __nv_bfloat162 vm = __hmax2(__habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.x)),
-                                    __habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.y)));
-        vm = __hmax2(vm, __hmax2(__habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.z)),
-                                 __habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.w))));
-        const float2 fm = __bfloat1622float2(vm);
-        float amax = fmaxf(fm.x, fm.y);
-        amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 2));
-        amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 1));
-        const float d = amax * (1.0f / 127.0f);
-        const float inv_d = amax > 0.0f ? (127.0f * __frcp_rn(amax)) : 0.0f;
-        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
-        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
-        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
-        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
-        const std::size_t q_off = static_cast<std::size_t>(r) * (kCols / 4) + b * 8 + 2 * t;
-        out_qs[q_off + 0] = static_cast<int32_t>(f32x4_to_i8x4(f0.x, f0.y, f1.x, f1.y, inv_d));
-        out_qs[q_off + 1] = static_cast<int32_t>(f32x4_to_i8x4(f2.x, f2.y, f3.x, f3.y, inv_d));
-        if (t == 0) out_d[static_cast<std::size_t>(r) * k_blocks + b] = d;
-    }
-    pdl_trigger();
-}
-
-template <int kH, int kI, bool k_split, bool k_softcap, l2::Evict E>
-__global__ void __launch_bounds__(128, 4)
-moe_up_q8_split_mma_s8_kernel(const int32_t* __restrict__ x_qs, const float* __restrict__ x_ds,
-                              const MoeRoutePlan* __restrict__ plan,
-                              const uint8_t* __restrict__ w_qs, const uint16_t* __restrict__ w_ds,
-                              uint16_t* __restrict__ out_bf16, int32_t* __restrict__ q8_act_qs,
-                              float* __restrict__ q8_act_d) {
-    static_assert((kH % 128) == 0 && (kI % 32) == 0);
-    constexpr int k_warps = 4;
-    constexpr int k_blocks = kH / 32;
-    constexpr int k_stage_k = 128;
-    constexpr int k_stage_blocks = k_stage_k / 32;
-    constexpr int k_stages = kH / k_stage_k;
-    constexpr int k_ds_stride = k_blocks + 2;
-    constexpr std::size_t k_row_step = k_split ? 1 : 2;
-
-    // 1 CTA = 1 unique expert x 32 inter channels; warps own disjoint sm.qs slices -> 0 K-loop __syncthreads.
-    __shared__ alignas(16) uint16_t sm_ds[k_warps][16][k_ds_stride];
-    __shared__ alignas(16) union {
-        uint8_t qs[2][k_warps][16][k_stage_k];
-        struct {
-            float gate[k_max_m][32];
-            float up[k_max_m][32];
-        } act;
-    } sm;
-
-    pdl_wait();
-    const int u = static_cast<int>(blockIdx.y);
-    if (u >= load_ro_i32(&plan->num_unique)) return;
-
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-    const int blk = static_cast<int>(blockIdx.x);
-    const int col_base = blk * 32;
-    const int is_up = warp >> 1;
-    const int half = warp & 1;
-    const uint64_t pol = l2::policy<E>();
-
-    const int e = load_ro_i32(&plan->uexp[u]);
-    const int nt = static_cast<int>(load_ro_u8(&plan->ntok[u]));
-    const uint64_t tok_pack =
-        load_ro_u64(reinterpret_cast<const uint64_t*>(&plan->tok_id[u][0]));
-    const int mi_g = static_cast<int>(static_cast<int8_t>((tok_pack >> (8 * g)) & 0xFFu));
-    const int mi0 = static_cast<int>(static_cast<int8_t>((tok_pack >> (8 * (2 * t))) & 0xFFu));
-    const int mi1 = static_cast<int>(static_cast<int8_t>((tok_pack >> (8 * (2 * t + 1))) & 0xFFu));
-    const int x_qs_base_g = (mi_g >= 0) ? (mi_g * (kH / 4) + t) : -1;
-    const int x_ds_base0 = (mi0 >= 0) ? (mi0 * (2 * k_blocks)) : -1;
-    const int x_ds_base1 = (mi1 >= 0) ? (mi1 * (2 * k_blocks)) : -1;
-
-    const std::size_t ebase = static_cast<std::size_t>(e) * (2 * kI);
-    const std::size_t row0 =
-        k_split ? (ebase + static_cast<std::size_t>(is_up ? kI : 0) + col_base + half * 16)
-                : (ebase + 2 * static_cast<std::size_t>(col_base + half * 16) + is_up);
-
-    // Preload all K/32 FP16 weight scales once into SMEM (4B aligned, 0 bank conflicts on stride 66).
-#pragma unroll
-    for (int r = 0; r < 16; ++r) {
-        const auto* src_ds = reinterpret_cast<const uint32_t*>(
-            w_ds + (row0 + static_cast<std::size_t>(r) * k_row_step) * k_blocks);
-        auto* dst_ds = reinterpret_cast<uint32_t*>(sm_ds[warp][r]);
-        for (int j = lane; j < k_blocks / 2; j += 32) {
-            dst_ds[j] = ld_u32_hinted<E>(src_ds + j, pol);
-        }
-    }
-
-    auto prefetch_stage = [&](int st, int ks) {
-        const std::size_t k_off = static_cast<std::size_t>(ks) * k_stage_k;
-#pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const int idx16 = it * 32 + lane;
-            const int r = idx16 >> 3;
-            const int ch = idx16 & 7;
-            const int sw_ch = ch ^ (r & 7);
-            const uint8_t* gptr =
-                w_qs + (row0 + static_cast<std::size_t>(r) * k_row_step) * kH + k_off + ch * 16;
-            l2::cp_async16<E>(&sm.qs[st][warp][r][sw_ch * 16], gptr, pol);
-        }
-    };
-
-    const int ld_row = lane & 15;
-    const uint32_t a_off0 = static_cast<uint32_t>(ld_row * k_stage_k +
-                                                  (((lane >> 4) ^ (ld_row & 7)) << 4));
-    const uint32_t qs_addr0 = smem_addr(&sm.qs[0][warp][0][0]);
-    const uint32_t qs_addr1 = smem_addr(&sm.qs[1][warp][0][0]);
-
-    prefetch_stage(0, 0);
-    cp_async_commit();
-
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-#pragma unroll 1
-    for (int ks = 0; ks < k_stages; ++ks) {
-        const int st = ks & 1;
-        if (ks + 1 < k_stages) {
-            if (ks > 0) __syncwarp();
-            prefetch_stage(st ^ 1, ks + 1);
-            cp_async_commit();
-            cp_async_wait<1>();
-        } else {
-            cp_async_wait<0>();
-        }
-        __syncwarp();
-        const uint32_t stage_addr = (st == 0) ? qs_addr0 : qs_addr1;
-        const int blk_base = ks * k_stage_blocks;
-
-#pragma unroll
-        for (int kk = 0; kk < k_stage_blocks; ++kk) {
-            uint32_t a[4];
-            ldmatrix_x4(a, stage_addr + (a_off0 ^ (static_cast<uint32_t>(kk) << 5)));
-            const int b = blk_base + kk;
-            uint32_t b0 = 0u;
-            uint32_t b1 = 0u;
-            if (x_qs_base_g >= 0) {
-                b0 = static_cast<uint32_t>(load_ro_i32(x_qs + x_qs_base_g + b * 8));
-                b1 = static_cast<uint32_t>(load_ro_i32(x_qs + x_qs_base_g + b * 8 + 4));
-            }
-            int32_t d[4];
-            mma_m16n8k32_s8_z(d, a, b0, b1);
-            const float ws0 = quant_f16_to_f32(sm_ds[warp][g][b]);
-            const float ws1 = quant_f16_to_f32(sm_ds[warp][g + 8][b]);
-            if (x_ds_base0 >= 0) {
-                const float xd0 = load_ro_f32(x_ds + x_ds_base0 + b * 2);
-                acc[0] = fmaf(ws0 * xd0, static_cast<float>(d[0]), acc[0]);
-                acc[2] = fmaf(ws1 * xd0, static_cast<float>(d[2]), acc[2]);
-            }
-            if (x_ds_base1 >= 0) {
-                const float xd1 = load_ro_f32(x_ds + x_ds_base1 + b * 2);
-                acc[1] = fmaf(ws0 * xd1, static_cast<float>(d[1]), acc[1]);
-                acc[3] = fmaf(ws1 * xd1, static_cast<float>(d[3]), acc[3]);
-            }
-        }
-    }
-
-    __syncthreads();
-    float (&dst_act)[k_max_m][32] = is_up ? sm.act.up : sm.act.gate;
-    const int c0 = half * 16 + g;
-    const int c1 = c0 + 8;
-    const int ti0 = 2 * t;
-    const int ti1 = ti0 + 1;
-    if (ti0 < nt) {
-        dst_act[ti0][c0] = acc[0];
-        dst_act[ti0][c1] = acc[2];
-    }
-    if (ti1 < nt) {
-        dst_act[ti1][c0] = acc[1];
-        dst_act[ti1][c1] = acc[3];
-    }
-    __syncthreads();
-
-    const uint64_t slot_pack =
-        load_ro_u64(reinterpret_cast<const uint64_t*>(&plan->tok_slot[u][0]));
-#pragma unroll
-    for (int pass = 0; pass < 2; ++pass) {
-        const int ti = warp + pass * k_warps;
-        if (ti < nt) {
-            const float gv = sm.act.gate[ti][lane];
-            const float uv = sm.act.up[ti][lane];
-            const uint16_t ob = f32_to_bf16_bits(swiglu_act<k_softcap>(gv, uv));
-            const int sl = static_cast<int>(static_cast<int8_t>((slot_pack >> (8 * ti)) & 0xFFu));
-            if (q8_act_qs != nullptr) {
-                int32_t q_word = 0;
-                float d_val = 0.0f;
-                quantize_q8_block_warp32(bf16_bits_to_f32(ob), lane, q_word, d_val);
-                if ((lane & 3) == 0) {
-                    q8_act_qs[static_cast<std::size_t>(sl) * (kI / 4) +
-                              static_cast<std::size_t>(blk) * 8 + (lane >> 2)] = q_word;
-                }
-                if (lane == 0) {
-                    q8_act_d[static_cast<std::size_t>(sl) * (kI / 32) + blk] = d_val;
-                }
-            } else {
-                out_bf16[static_cast<std::size_t>(sl) * kI + col_base + lane] = ob;
-            }
-        }
-    }
-    pdl_trigger();
-}
-
-template <int kStageK>
-__device__ __forceinline__ int swizzle_q8_ch(int r, int ch) {
-    if constexpr (kStageK == 128) {
-        return ch ^ (r & 7);
-    } else if constexpr (kStageK == 64) {
-        return ch ^ ((r >> 1) & 3);
-    } else {
-        return ch ^ ((r >> 2) & 1);
-    }
-}
-
-template <int kH, int kI, int kSplitU, bool Tree, l2::Evict E>
-__global__ void __launch_bounds__(128, 4)
-moe_down_q8_split_mma_s8_kernel(const int32_t* __restrict__ q_act_qs,
-                                const float* __restrict__ q_act_d,
-                                const MoeRoutePlan* __restrict__ plan,
-                                const float* __restrict__ wts, const uint8_t* __restrict__ w_qs,
-                                const uint16_t* __restrict__ w_ds, int m,
-                                const float* __restrict__ conv_w, float* __restrict__ conv_state,
-                                float* __restrict__ out, float* __restrict__ conv_hist,
-                                float* __restrict__ split_partial, uint32_t* __restrict__ arrived,
-                                const uint8_t* __restrict__ tree_mask = nullptr) {
-    static_assert((kH % 16) == 0 && (kI % 128) == 0 && kSplitU >= 1);
-    constexpr int k_warps = 4;
-    constexpr int k_rows = 16;
-    constexpr int k_warp_k = kI / k_warps;
-    constexpr int k_stage_k = (k_warp_k >= 128) ? 128 : k_warp_k;
-    constexpr int k_k_passes = k_warp_k / k_stage_k;
-    constexpr int k_stage_blocks = k_stage_k / 32;
-    constexpr int k_chunks = k_stage_k / 16;
-    constexpr int k_ds_stride = 6;
-    constexpr int k_max_slots = k_topk * k_max_m;
-
-    // 4 warps split K=kI across disjoint SMEM slices -> 0 __syncthreads inside expert loop.
-    __shared__ float swts[k_max_slots];
-    __shared__ alignas(16) union {
-        struct {
-            uint8_t qs[2][k_warps][k_rows][k_stage_k];
-            uint16_t ds[2][k_warps][k_rows][k_ds_stride];
-        } d;
-        struct {
-            float wred[k_warps][k_max_m][k_rows];
-            float sbuf[k_max_m][k_rows];
-        } epi;
-    } sm;
-    __shared__ bool s_last;
-
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-    const int tile = static_cast<int>(blockIdx.x);
-    const int su = static_cast<int>(blockIdx.y);
-    const int nslots = m * k_topk;
-    const std::size_t tile_row = static_cast<std::size_t>(tile) * k_rows;
-    const uint64_t pol = l2::policy<E>();
-
-    pdl_wait();
-    if (tid < nslots) swts[tid] = load_ro_f32(wts + tid);
-    __syncthreads();
-
-    const int u_count = load_ro_i32(&plan->num_unique);
-    const int u_iters = (u_count > su) ? ((u_count - 1 - su) / kSplitU + 1) : 0;
-    const int total_steps = u_iters * k_k_passes;
-
-    auto prefetch_step = [&](int st, int step) {
-        const int u_idx = step / k_k_passes;
-        const int u = su + u_idx * kSplitU;
-        const int kp = step - u_idx * k_k_passes;
-        const int e = load_ro_i32(&plan->uexp[u]);
-        const std::size_t row_base = static_cast<std::size_t>(e) * kH + tile_row;
-        const int k_off = warp * k_warp_k + kp * k_stage_k;
-        const int blk_base = k_off / 32;
-        static_assert((k_rows * k_chunks) % 32 == 0);
-        constexpr int k_iters16 = (k_rows * k_chunks) / 32;
-#pragma unroll
-        for (int it = 0; it < k_iters16; ++it) {
-            const int idx16 = it * 32 + lane;
-            const int r = idx16 / k_chunks;
-            const int ch = idx16 - r * k_chunks;
-            const int sw_ch = swizzle_q8_ch<k_stage_k>(r, ch);
-            const uint8_t* gptr = w_qs + (row_base + r) * kI + k_off + ch * 16;
-            l2::cp_async16<E>(&sm.d.qs[st][warp][r][sw_ch * 16], gptr, pol);
-        }
-        if constexpr (k_stage_blocks == 4) {
-            const int r = lane >> 1;
-            const int j = lane & 1;
-            const uint16_t* gds = w_ds + (row_base + r) * (kI / 32) + blk_base + j * 2;
-            cp_async4_hinted<E>(&sm.d.ds[st][warp][r][j * 2], gds, pol);
-        } else if constexpr (k_stage_blocks == 2) {
-            if (lane < k_rows) {
-                const uint16_t* gds = w_ds + (row_base + lane) * (kI / 32) + blk_base;
-                cp_async4_hinted<E>(&sm.d.ds[st][warp][lane][0], gds, pol);
-            }
-        } else {
-            if (lane < k_rows) {
-                sm.d.ds[st][warp][lane][0] =
-                    l2::ld_u16_hinted<E>(w_ds + (row_base + lane) * (kI / 32) + blk_base, pol);
-            }
-        }
-    };
-
-    const int ld_row = lane & 15;
-    const uint32_t a_off0 = static_cast<uint32_t>(
-        ld_row * k_stage_k + (swizzle_q8_ch<k_stage_k>(ld_row, lane >> 4) << 4));
-    const uint32_t qs_addr0 = smem_addr(&sm.d.qs[0][warp][0][0]);
-    const uint32_t qs_addr1 = smem_addr(&sm.d.qs[1][warp][0][0]);
-
-    float out_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-    if (total_steps > 0) {
-        prefetch_step(0, 0);
-        cp_async_commit();
-    }
-
-#pragma unroll 1
-    for (int step = 0; step < total_steps; ++step) {
-        const int st = step & 1;
-        if (step + 1 < total_steps) {
-            if (step > 0) __syncwarp();
-            prefetch_step(st ^ 1, step + 1);
-            cp_async_commit();
-            cp_async_wait<1>();
-        } else {
-            cp_async_wait<0>();
-        }
-        __syncwarp();
-
-        const int u_idx = step / k_k_passes;
-        const int u = su + u_idx * kSplitU;
-        const int kp = step - u_idx * k_k_passes;
-        const int blk_base = (warp * k_warp_k + kp * k_stage_k) / 32;
-        const uint32_t stage_addr = (st == 0) ? qs_addr0 : qs_addr1;
-
-        const uint64_t sl_pack =
-            load_ro_u64(reinterpret_cast<const uint64_t*>(&plan->slot_for_m[u][0]));
-        const int sl_g = static_cast<int>(static_cast<int8_t>((sl_pack >> (8 * g)) & 0xFFu));
-        const int sl_c0 =
-            static_cast<int>(static_cast<int8_t>((sl_pack >> (8 * (2 * t))) & 0xFFu));
-        const int sl_c1 =
-            static_cast<int>(static_cast<int8_t>((sl_pack >> (8 * (2 * t + 1))) & 0xFFu));
-
-        const int q_qs_base_g = (sl_g >= 0) ? (sl_g * (kI / 4) + t) : -1;
-        const int q_d_base0 = (sl_c0 >= 0) ? (sl_c0 * (kI / 32)) : -1;
-        const int q_d_base1 = (sl_c1 >= 0) ? (sl_c1 * (kI / 32)) : -1;
-        const float w0 = (sl_c0 >= 0) ? swts[sl_c0] : 0.0f;
-        const float w1 = (sl_c1 >= 0) ? swts[sl_c1] : 0.0f;
-
-#pragma unroll
-        for (int kk = 0; kk < k_stage_blocks; ++kk) {
-            uint32_t a[4];
-            ldmatrix_x4(a, stage_addr + (a_off0 ^ (static_cast<uint32_t>(kk) << 5)));
-            const int b = blk_base + kk;
-            uint32_t b0 = 0u;
-            uint32_t b1 = 0u;
-            if (q_qs_base_g >= 0) {
-                b0 = static_cast<uint32_t>(load_ro_i32(q_act_qs + q_qs_base_g + b * 8));
-                b1 = static_cast<uint32_t>(load_ro_i32(q_act_qs + q_qs_base_g + b * 8 + 4));
-            }
-            int32_t d[4];
-            mma_m16n8k32_s8_z(d, a, b0, b1);
-            const float ws0 = quant_f16_to_f32(sm.d.ds[st][warp][g][kk]);
-            const float ws1 = quant_f16_to_f32(sm.d.ds[st][warp][g + 8][kk]);
-            if (q_d_base0 >= 0) {
-                const float xd0 = load_ro_f32(q_act_d + q_d_base0 + b) * w0;
-                out_acc[0] = fmaf(ws0 * xd0, static_cast<float>(d[0]), out_acc[0]);
-                out_acc[2] = fmaf(ws1 * xd0, static_cast<float>(d[2]), out_acc[2]);
-            }
-            if (q_d_base1 >= 0) {
-                const float xd1 = load_ro_f32(q_act_d + q_d_base1 + b) * w1;
-                out_acc[1] = fmaf(ws0 * xd1, static_cast<float>(d[1]), out_acc[1]);
-                out_acc[3] = fmaf(ws1 * xd1, static_cast<float>(d[3]), out_acc[3]);
-            }
-        }
-    }
-
-    __syncthreads();
-    sm.epi.wred[warp][2 * t][g] = out_acc[0];
-    sm.epi.wred[warp][2 * t + 1][g] = out_acc[1];
-    sm.epi.wred[warp][2 * t][g + 8] = out_acc[2];
-    sm.epi.wred[warp][2 * t + 1][g + 8] = out_acc[3];
-    __syncthreads();
-
-    if constexpr (kSplitU == 1) {
-        (void)split_partial;
-        (void)arrived;
-        (void)s_last;
-        pdl_trigger();
-        if (tid < m * k_rows) {
-            const int r = tid & 15;
-            const int mi = tid >> 4;
-            float s = sm.epi.wred[0][mi][r];
-#pragma unroll
-            for (int wp = 1; wp < k_warps; ++wp) s = __fadd_rn(s, sm.epi.wred[wp][mi][r]);
-            const float rounded = round_bf16(s);
-            if constexpr (!Tree) {
-                if (conv_w == nullptr) {
-                    out[static_cast<std::size_t>(mi) * kH + tile_row + r] = rounded;
-                } else {
-                    sm.epi.sbuf[mi][r] = rounded;
-                }
-            } else {
-                sm.epi.sbuf[mi][r] = rounded;
-            }
-        }
-        if constexpr (!Tree) {
-            if (conv_w == nullptr) return;
-        }
-        __syncthreads();
-        apply_down_epilogue<k_rows, Tree, kH>(tile, m, sm.epi.sbuf, conv_w, conv_state, out,
-                                              conv_hist, tree_mask);
-    } else {
-        const std::size_t part_stride = static_cast<std::size_t>(m) * k_rows;
-        const std::size_t tile_part_base = static_cast<std::size_t>(tile) * kSplitU * part_stride;
-        if (tid < m * k_rows) {
-            const int r = tid & 15;
-            const int mi = tid >> 4;
-            float s = sm.epi.wred[0][mi][r];
-#pragma unroll
-            for (int wp = 1; wp < k_warps; ++wp) s = __fadd_rn(s, sm.epi.wred[wp][mi][r]);
-            __stcg(&split_partial[tile_part_base + static_cast<std::size_t>(su) * part_stride +
-                                  tid],
-                   s);
-        }
-        __threadfence();
-        __syncthreads();
-        if (tid == 0) {
-            s_last =
-                moe_splitu_arrive_acq_rel(arrived + tile) == static_cast<uint32_t>(kSplitU - 1);
-        }
-        __syncthreads();
-        if (!s_last) return;
-        if (tid == 0) __stcg(arrived + tile, 0u);
-        if (tid < m * k_rows) {
-            const int r = tid & 15;
-            const int mi = tid >> 4;
-            float total = __ldcg(&split_partial[tile_part_base + tid]);
-#pragma unroll
-            for (int s_idx = 1; s_idx < kSplitU; ++s_idx) {
-                total = __fadd_rn(
-                    total,
-                    __ldcg(&split_partial[tile_part_base +
-                                          static_cast<std::size_t>(s_idx) * part_stride + tid]));
-            }
-            const float rounded = round_bf16(total);
-            if constexpr (!Tree) {
-                if (conv_w == nullptr) {
-                    out[static_cast<std::size_t>(mi) * kH + tile_row + r] = rounded;
-                } else {
-                    sm.epi.sbuf[mi][r] = rounded;
-                }
-            } else {
-                sm.epi.sbuf[mi][r] = rounded;
-            }
-        }
-        if constexpr (!Tree) {
-            if (conv_w == nullptr) return;
-        }
-        __syncthreads();
-        apply_down_epilogue<k_rows, Tree, kH>(tile, m, sm.epi.sbuf, conv_w, conv_state, out,
-                                              conv_hist, tree_mask);
-    }
 }
 
 #ifdef SEPPIA_HAS_SM120A

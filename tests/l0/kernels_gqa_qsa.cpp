@@ -2235,6 +2235,16 @@ void test_qsa_select_topk_multi_cta_parity(const GpuContext& gpu, uint64_t seed)
     SEPPIA_TEST_CHECK(attn::qsa_select_topk_scratch_bytes(1, 512) > 0);
     SEPPIA_TEST_CHECK(attn::qsa_select_topk_scratch_bytes(8, 512) > 0);
     SEPPIA_TEST_EQ(attn::qsa_select_topk_scratch_bytes(8, 512) % 256, std::size_t{0});
+    SEPPIA_TEST_EQ(attn::qsa_index_select_scratch_bytes(512, 14500),
+                   static_cast<std::size_t>(512) * 14500 * sizeof(float));
+    SEPPIA_TEST_EQ(attn::qsa_index_select_scratch_bytes(16, 14500),
+                   static_cast<std::size_t>(16) * 14500 * sizeof(float));
+    SEPPIA_TEST_CHECK(attn::qsa_index_select_scratch_bytes(1, 14500) >=
+                      static_cast<std::size_t>(14500) * sizeof(float) +
+                          attn::qsa_select_topk_scratch_bytes(1, 512));
+    SEPPIA_TEST_CHECK(attn::qsa_index_select_scratch_bytes(8, 14500) >=
+                      static_cast<std::size_t>(8) * 14500 * sizeof(float) +
+                          attn::qsa_select_topk_scratch_bytes(8, 512));
 
     auto verify_parity = [&](const std::vector<float>& scores, int m, int n_blocks, int top_blocks,
                              int64_t pos0, bool use_pos_dev) {

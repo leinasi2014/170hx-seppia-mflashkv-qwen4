@@ -18,7 +18,6 @@
 #ifdef SEPPIA_HAS_CUDA
 #include "core/cuda/graph.h"
 #include "core/cuda/heap.h"
-#include "core/cuda/memory.h"
 #include "nn/linear.h"
 #include "nn/mlp.h"
 #include "nn/norm.h"
@@ -35,21 +34,11 @@ inline constexpr int k_max_conv_taps = 4;
 inline constexpr int k_ctx_chunk_rows = 256;
 inline constexpr int k_topk_chunks = 32;
 inline constexpr int k_q6k_topk_max_blocks = 512;
-inline constexpr int k_int4_g32_topk_max_blocks = 512;
 
 constexpr int q6k_topk_blocks(int valid_vocab) noexcept {
     if (valid_vocab <= 0) return 0;
     const int tiles = (valid_vocab + 7) / 8;
     return tiles < k_q6k_topk_max_blocks ? tiles : k_q6k_topk_max_blocks;
-}
-
-constexpr int int4_g32_topk_blocks(int valid_vocab, int sms = 0) noexcept {
-    if (valid_vocab <= 0) return 0;
-    const int tiles = (valid_vocab + 15) / 16;
-    const int cap = (sms > 0 && sms * 4 < k_int4_g32_topk_max_blocks)
-                        ? (sms * 4)
-                        : k_int4_g32_topk_max_blocks;
-    return tiles < cap ? tiles : cap;
 }
 
 enum class SoftcapMode : uint8_t {
@@ -164,15 +153,6 @@ bool supports_q6k_lm_head_topk(const weights::Dense& w, int m, int top_k) noexce
 void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense& w,
                       int valid_vocab, int top_k, int32_t* q8_qs_ws, float* q8_d_ws,
                       float* stage_vals, int32_t* stage_ids, Stream stream);
-
-bool supports_int4_g32_lm_head_topk(const weights::Dense& w, int m, int top_k) noexcept;
-
-void quantize_q8_split_to_int4_g32(const weights::Dense& src_q8, uint32_t* out_qwords,
-                                   uint16_t* out_scales_f16, Stream stream);
-
-void int4_g32_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense& w,
-                           int valid_vocab, int top_k, float* stage_vals, int32_t* stage_ids,
-                           const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 
 void grouped_conv_add_norm(const __nv_bfloat16* x, const __nv_bfloat16* delta,
                            const __nv_bfloat16* base, const __nv_bfloat16* norm_w,
@@ -316,8 +296,6 @@ class DFlash2 final : public draft::Drafter {
 
     cuda::Heap heap_;
     draft::SharedWeights shared_{};
-    cuda::DeviceBuffer draft_lm_head_int4_buf_{};
-    weights::Dense draft_lm_head_int4_{};
     nn::Linear fc_{};
     nn::RmsNorm<__nv_bfloat16> hidden_norm_{};
     nn::RmsNorm<__nv_bfloat16> final_norm_{};

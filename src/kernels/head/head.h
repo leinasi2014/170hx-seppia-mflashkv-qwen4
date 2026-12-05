@@ -151,10 +151,6 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
 void verify_accept_greedy(const int32_t* target_argmax, int m, const draft::Proposal& proposal,
                           AcceptResult* out, Stream stream);
 
-void verify_greedy_from_argmax(const int32_t* target_argmax, const int32_t* draft_tokens, int m,
-                               AcceptResult* out, Stream stream,
-                               const int32_t* count_dev = nullptr);
-
 void mark_prompt_tokens(uint32_t* penalty_state, int vocab, const int32_t* tokens_dev, int count,
                         Stream stream);
 

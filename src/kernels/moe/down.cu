@@ -1,6 +1,5 @@
 #include "core/cuda/check.h"
 #include "core/host/check.h"
-#include "core/host/perf.h"
 #include "kernels/moe/moe_device.cuh"
 
 #include <algorithm>
@@ -578,41 +577,12 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
     }
 }
 
-template <int kH, int kI, bool Tree, l2::Evict kE>
-void launch_down_q8_split_mma_dispatch(int split_u, const int32_t* q_act_qs,
-                                       const float* q_act_d, const MoeRoutePlan* plan,
-                                       const float* wts, const uint8_t* w_qs,
-                                       const uint16_t* w_ds, int m, const float* conv_w,
-                                       float* conv_state, float* out_f32, float* conv_hist_f32,
-                                       float* split_partial, uint32_t* arrived,
-                                       const uint8_t* tree_mask, bool enable_pdl, Stream stream) {
-    const dim3 grid(kH / 16, split_u);
-    const dim3 block(128);
-    if (split_u == 4) {
-        CUDA_CHECK(pdl_launch(moe_down_q8_split_mma_s8_kernel<kH, kI, 4, Tree, kE>, grid, block, 0,
-                              stream, false, q_act_qs, q_act_d, plan, wts, w_qs, w_ds, m, conv_w,
-                              conv_state, out_f32, conv_hist_f32, split_partial, arrived,
-                              tree_mask));
-    } else if (split_u == 2) {
-        CUDA_CHECK(pdl_launch(moe_down_q8_split_mma_s8_kernel<kH, kI, 2, Tree, kE>, grid, block, 0,
-                              stream, false, q_act_qs, q_act_d, plan, wts, w_qs, w_ds, m, conv_w,
-                              conv_state, out_f32, conv_hist_f32, split_partial, arrived,
-                              tree_mask));
-    } else {
-        CUDA_CHECK(pdl_launch(moe_down_q8_split_mma_s8_kernel<kH, kI, 1, Tree, kE>, grid, block, 0,
-                              stream, enable_pdl, q_act_qs, q_act_d, plan, wts, w_qs, w_ds, m,
-                              conv_w, conv_state, out_f32, conv_hist_f32, nullptr, nullptr,
-                              tree_mask));
-    }
-}
-
 template <int kH, int kI, int kExperts, l2::Evict kE>
 bool launch_down_q8_split_fast(const uint16_t* act_bf16, int m, const int32_t* idx,
                                const float* wts, const weights::Expert& expert, const float* conv_w,
                                float* conv_state, float* out_f32, float* conv_hist_f32,
                                const uint8_t* active_tree_mask, const Workspace& ws, bool use_tree,
-                               bool enable_pdl, bool act_q8_ready, const void* route_plan,
-                               Stream stream) {
+                               bool enable_pdl, bool act_q8_ready, Stream stream) {
     const auto* w_qs = static_cast<const uint8_t*>(expert.w2);
     const auto* w_ds = static_cast<const uint16_t*>(expert.w2_scale);
     const int nslots = m * k_topk;
@@ -632,91 +602,29 @@ bool launch_down_q8_split_fast(const uint16_t* act_bf16, int m, const int32_t* i
                               conv_state, out_f32, conv_hist_f32));
         return true;
     }
-
-    constexpr bool k_use_q8_split_mma = true;
-    if constexpr (k_use_q8_split_mma) {
-        const Shape sh{.hidden = kH, .inter = kI, .experts = kExperts, .top_k = k_topk};
-        const std::size_t qs_bytes = q8_act_split_qs_bytes(m, sh);
-        const std::size_t act_bytes = q8_act_split_bytes(m, sh);
-        if (ws.scratch == nullptr || ws.scratch_bytes < act_bytes) {
-            SEPPIA_CHECK(!act_q8_ready, "moe::down: act_q8_ready requires compact q8 scratch");
-            perf::state().note("moe_down_q8_split_fallback", "scratch_too_small");
-            return false;
-        }
-        const int want_split_u = (m >= 3) ? 4 : 2;
-        const std::size_t partial_bytes = down_splitu_partial_bytes(m, want_split_u, sh);
-        const std::size_t need_counters = static_cast<std::size_t>(kH / 16) * sizeof(uint32_t);
-        int split_u = want_split_u;
-        if (ws.counters == nullptr || ws.counter_bytes < need_counters ||
-            ws.scratch_bytes < act_bytes + partial_bytes) {
-            split_u = 1;
-            perf::state().note("moe_down_q8_splitu_fallback",
-                               (ws.counters == nullptr || ws.counter_bytes < need_counters)
-                                   ? "insufficient_counters"
-                                   : "insufficient_scratch");
-        }
-        auto* scratch_base = static_cast<uint8_t*>(ws.scratch);
-        auto* q_act_qs = reinterpret_cast<int32_t*>(scratch_base);
-        auto* q_act_d = reinterpret_cast<float*>(scratch_base + qs_bytes);
-        float* split_partial =
-            (split_u > 1) ? reinterpret_cast<float*>(scratch_base + act_bytes) : nullptr;
-        const MoeRoutePlan* active_plan = static_cast<const MoeRoutePlan*>(route_plan);
-        if (active_plan == nullptr) {
-            const std::size_t used_bytes = act_bytes + (split_u > 1 ? partial_bytes : 0);
-            const std::size_t plan_bytes =
-                math::align_up(sizeof(MoeRoutePlan), k_workspace_align_bytes);
-            uint8_t* candidate = scratch_base + used_bytes;
-            MoeRoutePlan* plan_dst =
-                (ws.scratch_bytes >= used_bytes + plan_bytes &&
-                 (reinterpret_cast<std::uintptr_t>(candidate) & 15u) == 0u)
-                    ? reinterpret_cast<MoeRoutePlan*>(candidate)
-                    : fallback_moe_scratch().plan;
-            CUDA_CHECK(pdl_launch(build_moe_route_plan_kernel<kExperts>, dim3(1), dim3(64), 0,
-                                  stream, enable_pdl, idx, m, plan_dst));
-            active_plan = plan_dst;
-        }
-        if (!act_q8_ready) {
-            CUDA_CHECK(pdl_launch(quantize_q8_1_split_kernel<kI>, dim3(nslots), dim3(64), 0, stream,
-                                  enable_pdl, act_bf16, nslots, q_act_qs, q_act_d));
-        }
-        if (use_tree) {
-            launch_down_q8_split_mma_dispatch<kH, kI, true, kE>(
-                split_u, q_act_qs, q_act_d, active_plan, wts, w_qs, w_ds, m, conv_w, conv_state,
-                out_f32, conv_hist_f32, split_partial, ws.counters, active_tree_mask, enable_pdl,
-                stream);
-        } else {
-            launch_down_q8_split_mma_dispatch<kH, kI, false, kE>(
-                split_u, q_act_qs, q_act_d, active_plan, wts, w_qs, w_ds, m, conv_w, conv_state,
-                out_f32, conv_hist_f32, split_partial, ws.counters, active_tree_mask, enable_pdl,
-                stream);
-        }
-        return true;
-    } else {
-        SEPPIA_CHECK(!act_q8_ready || m == 1, "moe::down: act_q8_ready requires m == 1");
-        if (ws.scratch == nullptr || ws.scratch_bytes < q8_bytes) return false;
-        auto* q_act = static_cast<Q8Block*>(ws.scratch);
-        const auto* plan_ptr = static_cast<const MoeRoutePlan*>(route_plan);
-        CUDA_CHECK(pdl_launch(quantize_q8_1_global_kernel<kI, false>, dim3(nslots), dim3(64), 0,
-                              stream, enable_pdl, act_bf16, nslots, q_act));
-        dispatch_bool(use_tree, [&](auto tree_c) {
-            CUDA_CHECK(pdl_launch(
-                moe_down_q8_split_multi_preq_kernel<kH, kI, kExperts, 4,
-                                                    std::decay_t<decltype(tree_c)>::value, kE>,
-                dim3(kH / 4), dim3(128), 0, stream, enable_pdl, q_act, idx, wts, w_qs, w_ds, m,
-                conv_w, conv_state, out_f32, conv_hist_f32, active_tree_mask, plan_ptr));
-        });
-        return true;
-    }
+    SEPPIA_CHECK(!act_q8_ready || m == 1, "moe::down: act_q8_ready requires m == 1");
+    if (ws.scratch == nullptr || ws.scratch_bytes < q8_bytes) return false;
+    auto* q_act = static_cast<Q8Block*>(ws.scratch);
+    CUDA_CHECK(pdl_launch(quantize_q8_1_global_kernel<kI, false>, dim3(nslots), dim3(64), 0,
+                          stream, enable_pdl, act_bf16, nslots, q_act));
+    dispatch_bool(use_tree, [&](auto tree_c) {
+        CUDA_CHECK(pdl_launch(
+            moe_down_q8_split_multi_preq_kernel<kH, kI, kExperts, 4,
+                                                std::decay_t<decltype(tree_c)>::value, kE>,
+            dim3(kH / 4), dim3(128), 0, stream, enable_pdl, q_act, idx, wts, w_qs, w_ds, m, conv_w,
+            conv_state, out_f32, conv_hist_f32, active_tree_mask));
+    });
+    return true;
 }
 
 template <int kH, int kI, int kExperts>
 void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                const weights::Expert& expert, const float* conv_w, float* conv_state,
                float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask, const Workspace& ws,
-               const gpu::Facts& facts, const gpu::Paths& paths, Stream stream, bool act_q8_ready,
-               const void* route_plan) {
+               const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+               bool act_q8_ready) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_m, "moe::down: m must be in 1..8");
-    SEPPIA_CHECK((act_bf16 != nullptr || act_q8_ready) && idx != nullptr && wts != nullptr &&
+    SEPPIA_CHECK(act_bf16 != nullptr && idx != nullptr && wts != nullptr &&
                      expert.w2 != nullptr && out_f32 != nullptr,
                  "moe::down: null argument");
     SEPPIA_CHECK((conv_w == nullptr) == (conv_state == nullptr),
@@ -734,16 +642,12 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     SEPPIA_CHECK(kI % expert_block_qk(fmt) == 0,
                  "moe::down: inter dim is not divisible by expert w2 block size");
     if (act_q8_ready) {
-        SEPPIA_CHECK(kH == 2048 && (kI == 512 || kI == 256) && kExperts == 256 &&
+        SEPPIA_CHECK(m == 1 && kH == 2048 && (kI == 512 || kI == 256) && kExperts == 256 &&
                          fmt == weights::ExpertFormat::q8_0 &&
                          is_q8_0_split_aligned(expert.w2, expert.w2_scale, 4) &&
                          ws.scratch != nullptr &&
                          (reinterpret_cast<std::uintptr_t>(ws.scratch) & 15u) == 0u,
-                     "moe::down: act_q8_ready requires aligned split q8_0 fast path and scratch");
-    }
-    if (route_plan != nullptr) {
-        SEPPIA_CHECK((reinterpret_cast<std::uintptr_t>(route_plan) & 15u) == 0u,
-                     "moe::down: route_plan must be 16-byte aligned");
+                     "moe::down: act_q8_ready requires m == 1 aligned split q8_0 fast path and scratch");
     }
 
     constexpr bool k_narrow = (kI / 128) * 32 < k_tile * k_max_m;
@@ -835,8 +739,7 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                     handled = launch_down_q8_split_fast<kH, kI, kExperts,
                                                         std::decay_t<decltype(evict_c)>::value>(
                         act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
-                        active_tree_mask, ws, use_tree, enable_pdl, act_q8_ready, route_plan,
-                        stream);
+                        active_tree_mask, ws, use_tree, enable_pdl, act_q8_ready, stream);
                 });
                 if (handled) return;
             }
@@ -864,23 +767,22 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
 void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
           const weights::Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
           float* conv_hist_f32, const Workspace& ws, const gpu::Facts& facts,
-          const gpu::Paths& paths, Stream stream, const Shape& shape, bool act_q8_ready,
-          const void* route_plan) {
+          const gpu::Paths& paths, Stream stream, const Shape& shape, bool act_q8_ready) {
     switch (shape.tile_spec()) {
         case TileSpec::h2304_i1152_e128:
             down_impl<2304, 1152, 128>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
                                        conv_hist_f32, nullptr, ws, facts, paths, stream,
-                                       act_q8_ready, route_plan);
+                                       act_q8_ready);
             return;
         case TileSpec::h2048_i512_e256:
             down_impl<2048, 512, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
                                       conv_hist_f32, nullptr, ws, facts, paths, stream,
-                                      act_q8_ready, route_plan);
+                                      act_q8_ready);
             return;
         case TileSpec::h2048_i256_e256:
             down_impl<2048, 256, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
                                       conv_hist_f32, nullptr, ws, facts, paths, stream,
-                                      act_q8_ready, route_plan);
+                                      act_q8_ready);
             return;
         case TileSpec::unsupported:
             SEPPIA_CHECK(false, "moe::down: unsupported MoE shape");
@@ -892,22 +794,19 @@ void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                const weights::Expert& expert, const float* conv_w, float* conv_state,
                float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask,
                const Workspace& ws, const gpu::Facts& facts, const gpu::Paths& paths,
-               Stream stream, const Shape& shape, const void* route_plan) {
+               Stream stream, const Shape& shape) {
     switch (shape.tile_spec()) {
         case TileSpec::h2304_i1152_e128:
             down_impl<2304, 1152, 128>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
-                                       conv_hist_f32, tree_mask, ws, facts, paths, stream, false,
-                                       route_plan);
+                                       conv_hist_f32, tree_mask, ws, facts, paths, stream, false);
             return;
         case TileSpec::h2048_i512_e256:
             down_impl<2048, 512, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
-                                      conv_hist_f32, tree_mask, ws, facts, paths, stream, false,
-                                      route_plan);
+                                      conv_hist_f32, tree_mask, ws, facts, paths, stream, false);
             return;
         case TileSpec::h2048_i256_e256:
             down_impl<2048, 256, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
-                                      conv_hist_f32, tree_mask, ws, facts, paths, stream, false,
-                                      route_plan);
+                                      conv_hist_f32, tree_mask, ws, facts, paths, stream, false);
             return;
         case TileSpec::unsupported:
             SEPPIA_CHECK(false, "moe::down_tree: unsupported MoE shape");

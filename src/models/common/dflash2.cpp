@@ -7,7 +7,6 @@
 #include "core/host/convert.h"
 #include "core/host/log.h"
 #include "core/host/math.h"
-#include "core/host/perf.h"
 #include "core/host/safetensors.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
@@ -43,7 +42,6 @@ struct DraftView {
     float min_confidence = 0.0f;
     nn::Embedding embed{};
     nn::LmHead lm_head{};
-    weights::Dense draft_lm_head_int4{};
     nn::RmsNorm<__nv_bfloat16> final_norm{};
     nn::RoPE rope{};
     nn::Linear selector_proj{};
@@ -304,28 +302,15 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
         const float pre_cap = (cfg.softcap_mode == SoftcapMode::before_correction)
                                   ? cfg.final_logit_softcapping
                                   : 0.0f;
-        const gpu::Facts f = v.lm_head.facts ? *v.lm_head.facts : gpu::Facts{};
-        const gpu::Paths p = v.lm_head.paths ? *v.lm_head.paths : gpu::Paths{};
-        if (kernels::supports_int4_g32_lm_head_topk(v.draft_lm_head_int4, num_pred, top_k)) {
-            const int n_blocks = int4_g32_topk_blocks(v.valid_vocab, f.sms);
-            auto stage_vals = c.alloc<float>(num_pred, n_blocks * top_k);
-            auto stage_ids = c.alloc<int32_t>(num_pred, n_blocks * top_k);
-            if (!c.is_measuring()) {
-                kernels::int4_g32_lm_head_topk(pred_hidden.data, num_pred, hidden,
-                                               v.draft_lm_head_int4, v.valid_vocab, top_k,
-                                               stage_vals.data, stage_ids.data, f, p, c.stream);
-                kernels::topk_merge(stage_vals.data, stage_ids.data, num_pred, n_blocks, top_k,
-                                    cfg.output_multiplier, pre_cap, cand_ids.data,
-                                    unary_logits.data, c.stream);
-            }
-        } else if (seppia::kernels::dense::supports_gemv_topk(hw, num_pred, top_k)) {
-            const int n_blocks = seppia::kernels::dense::gemv_topk_blocks(hw, v.valid_vocab, f);
+        if (seppia::kernels::dense::supports_gemv_topk(hw, num_pred, top_k)) {
+            const int n_blocks = seppia::kernels::dense::gemv_topk_blocks(v.valid_vocab);
             auto stage_vals = c.alloc<float>(num_pred, n_blocks * top_k);
             auto stage_ids = c.alloc<int32_t>(num_pred, n_blocks * top_k);
             if (!c.is_measuring()) {
                 seppia::kernels::dense::gemv_topk(pred_hidden.data, num_pred, hidden, hw,
                                                   v.valid_vocab, top_k, stage_vals.data,
-                                                  stage_ids.data, f, p, c.stream);
+                                                  stage_ids.data, *v.lm_head.facts,
+                                                  *v.lm_head.paths, c.stream);
                 kernels::topk_merge(stage_vals.data, stage_ids.data, num_pred, n_blocks, top_k,
                                     cfg.output_multiplier, pre_cap, cand_ids.data,
                                     unary_logits.data, c.stream);
@@ -689,10 +674,10 @@ class HybridDFlash2 final : public draft::Drafter {
     uint64_t fingerprint_hash_ = 0;
 };
 
-std::size_t measure_draft_scratch_for(const Config& cfg, weights::DenseFormat weight_format,
-                                      const weights::Dense& unembed, int valid_vocab,
-                                      int max_tokens, const gpu::Facts* facts,
-                                      const gpu::Paths* paths) {
+}
+
+std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
+                                        int unembed_rows, weights::DenseFormat unembed_format) {
     cfg.validate();
     const int hidden = cfg.hidden_size;
     const int q_dim = cfg.q_dim();
@@ -706,50 +691,38 @@ std::size_t measure_draft_scratch_for(const Config& cfg, weights::DenseFormat we
         ly.post_attn_norm = {nullptr, cfg.rms_norm_eps};
         ly.q_norm = {nullptr, cfg.rms_norm_eps};
         ly.k_norm = {nullptr, cfg.rms_norm_eps};
-        ly.qkv_proj = make_linear_desc(q_dim + 2 * kv_dim, hidden, weight_format, facts, paths);
-        ly.kv_proj = make_linear_desc(2 * kv_dim, hidden, weight_format, facts, paths);
-        ly.o_proj = make_linear_desc(hidden, q_dim, weight_format, facts, paths);
+        ly.qkv_proj = make_linear_desc(q_dim + 2 * kv_dim, hidden, weight_format, nullptr, nullptr);
+        ly.kv_proj = make_linear_desc(2 * kv_dim, hidden, weight_format, nullptr, nullptr);
+        ly.o_proj = make_linear_desc(hidden, q_dim, weight_format, nullptr, nullptr);
         ly.mlp.fc1 =
-            make_linear_desc(2 * cfg.intermediate_size, hidden, weight_format, facts, paths);
-        ly.mlp.fc2 = make_linear_desc(hidden, cfg.intermediate_size, weight_format, facts, paths);
+            make_linear_desc(2 * cfg.intermediate_size, hidden, weight_format, nullptr, nullptr);
+        ly.mlp.fc2 = make_linear_desc(hidden, cfg.intermediate_size, weight_format, nullptr, nullptr);
         ly.mlp.act = nn::Activation::swiglu;
         ly.mlp.chunk_rows = k_ctx_chunk_rows;
         if (cfg.conv_kernel_size > 0) {
-            ly.attn_conv_proj = make_linear_desc(conv_proj, hidden, weight_format, facts, paths);
-            ly.mlp_conv_proj = make_linear_desc(conv_proj, hidden, weight_format, facts, paths);
+            ly.attn_conv_proj = make_linear_desc(conv_proj, hidden, weight_format, nullptr, nullptr);
+            ly.mlp_conv_proj = make_linear_desc(conv_proj, hidden, weight_format, nullptr, nullptr);
         }
     }
 
     DraftView dv{};
     dv.cfg = &cfg;
     dv.ring_slots = cfg.effective_ring_slots(cfg.block_size);
-    dv.valid_vocab = valid_vocab;
-    dv.max_tokens = max_tokens;
+    dv.valid_vocab = unembed_rows;
     dv.embed.table = weights::Dense{nullptr, nullptr, nullptr, nullptr, cfg.vocab_size, hidden, 0,
                                     weights::DenseFormat::bf16};
-    dv.lm_head.w = unembed;
-    dv.lm_head.facts = facts;
-    dv.lm_head.paths = paths;
+    dv.lm_head.w = weights::Dense{nullptr, nullptr, nullptr, nullptr, unembed_rows, hidden, 0,
+                                  unembed_format};
     dv.lm_head.blas_workspace_bytes = k_blas_ws_bytes;
     dv.final_norm = {nullptr, cfg.rms_norm_eps};
     dv.rope.params.theta = cfg.rope_theta;
     dv.rope.params.head_dim = cfg.head_dim;
-    dv.selector_proj = make_linear_desc(cfg.selector_rank, hidden, weight_format, facts, paths);
+    dv.selector_proj = make_linear_desc(cfg.selector_rank, hidden, weight_format, nullptr, nullptr);
     dv.layers = layers;
 
     nn::Ctx c = nn::Ctx::measure();
     run_draft_graph(dv, c);
     return c.total_bytes();
-}
-
-}
-
-std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
-                                        int unembed_rows, weights::DenseFormat unembed_format) {
-    const weights::Dense unembed{nullptr, nullptr, nullptr, nullptr, unembed_rows, cfg.hidden_size,
-                                 0,       unembed_format};
-    return measure_draft_scratch_for(cfg, weight_format, unembed, unembed_rows, 0, nullptr,
-                                     nullptr);
 }
 
 std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
@@ -822,8 +795,9 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     rope_.params.theta = cfg_.rope_theta;
     rope_.params.head_dim = cfg_.head_dim;
 
-    const std::size_t draft_ws = measure_draft_scratch_for(
-        cfg_, weight_format_, shared_.unembed, valid_vocab_, max_tokens_, &facts_, &paths_);
+    const std::size_t draft_ws =
+        measure_draft_scratch_bytes(cfg_, weight_format_, shared_weights.unembed.rows,
+                                    shared_weights.unembed.format);
     const std::size_t commit_ws =
         measure_commit_scratch_bytes(cfg_, weight_format_, k_ctx_chunk_rows);
     scratch_bytes_ = std::max(draft_ws, commit_ws);
@@ -1000,42 +974,6 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         ly.v_ring = reinterpret_cast<__nv_bfloat16*>(kv_ring_base_ + off + layer_kv_bytes);
     }
 
-    stage.reset();
-    if (settings.int4_lm_head && shared_.unembed.format == weights::DenseFormat::q8_0 &&
-        shared_.unembed.scales != nullptr && shared_.unembed.row_map == nullptr &&
-        (shared_.unembed.cols % 512) == 0 && (shared_.unembed.cols >> 5) <= 512 &&
-        (reinterpret_cast<std::uintptr_t>(shared_.unembed.data) & 15u) == 0u &&
-        (reinterpret_cast<std::uintptr_t>(shared_.unembed.scales) & 15u) == 0u) {
-        const std::size_t q4_bytes =
-            static_cast<std::size_t>(shared_.unembed.rows) *
-            (static_cast<std::size_t>(shared_.unembed.cols) / 2u);
-        const std::size_t s4_bytes =
-            static_cast<std::size_t>(shared_.unembed.rows) *
-            (static_cast<std::size_t>(shared_.unembed.cols) / 32u) * sizeof(uint16_t);
-        const std::size_t q4_aligned = math::align_up(q4_bytes, std::size_t{256});
-        const std::size_t need_b = q4_aligned + math::align_up(s4_bytes, std::size_t{256});
-        std::size_t free_b = 0;
-        std::size_t total_b = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-        if (free_b < need_b + (std::size_t{1} << 30)) {
-            perf::state().note("draft_lm_head_int4_fallback", "vram_headroom");
-        } else {
-            draft_lm_head_int4_buf_ = cuda::DeviceBuffer(need_b);
-            auto* base = static_cast<std::byte*>(draft_lm_head_int4_buf_.data());
-            auto* q4_dst = reinterpret_cast<uint32_t*>(base);
-            auto* s4_dst = reinterpret_cast<uint16_t*>(base + q4_aligned);
-            kernels::quantize_q8_split_to_int4_g32(shared_.unembed, q4_dst, s4_dst, stream);
-            draft_lm_head_int4_ = weights::Dense{q4_dst,
-                                                 s4_dst,
-                                                 nullptr,
-                                                 nullptr,
-                                                 shared_.unembed.rows,
-                                                 shared_.unembed.cols,
-                                                 32,
-                                                 weights::DenseFormat::int4};
-        }
-    }
-
     CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
     CUDA_CHECK(cudaMemsetAsync(params_dev_, 0, sizeof(DeviceParams), stream));
     cuda::sync_setup(stream);
@@ -1047,7 +985,6 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     fp = math::hash_combine(fp, static_cast<uint64_t>(cfg_.selector_rank));
     fp = math::hash_combine(fp, static_cast<uint64_t>(ring_slots_));
     fp = math::hash_combine(fp, static_cast<uint64_t>(weight_format_));
-    fp = math::hash_combine(fp, static_cast<uint64_t>(draft_lm_head_int4_.data != nullptr ? 1 : 0));
     fingerprint_hash_ = fp;
 
     if (use_cuda_graphs_) ensure_graph(stream);
@@ -1084,7 +1021,6 @@ void DFlash2::run_draft_pass(nn::Ctx& c) const {
     dv.min_confidence = min_confidence_;
     dv.embed = {shared_.embed, shared_.embed_norm_dev, &paths_, cfg_.rms_norm_eps};
     dv.lm_head = {shared_.unembed, &facts_, &paths_, {}, k_blas_ws_bytes};
-    dv.draft_lm_head_int4 = draft_lm_head_int4_;
     dv.final_norm = final_norm_;
     dv.rope = rope_;
     dv.selector_proj = selector_proj_;

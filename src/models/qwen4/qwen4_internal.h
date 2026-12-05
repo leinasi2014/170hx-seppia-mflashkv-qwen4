@@ -170,7 +170,6 @@ struct GraphKey {
     int part = 0;
     bool snapshots = false;
     bool sparse_qsa = false;
-    bool argmax_only = false;
     int qsa_block_bucket = 0;
     bool operator==(const GraphKey&) const noexcept = default;
 };
@@ -574,16 +573,13 @@ class Qwen4Runtime final : public ModelRuntime {
                    bool record_snapshots, uint16_t* taps_out, int qsa_block_bucket = 0) const;
 
     void emit_decode_segment(nn::Ctx& c, const StageState& st, const DecodeSegment& seg, int m,
-                             bool record_snapshots, bool sparse_qsa, bool argmax_only = false,
+                             bool record_snapshots, bool sparse_qsa,
                              int qsa_block_bucket = 0) const;
     void run_decode_segment(StageState& st, int seg_index, const DecodeSegment& seg, int m,
                             bool use_graph, bool record_snapshots, bool sparse_qsa,
-                            bool argmax_only, int qsa_block_bucket, bool& graph_ok,
-                            const char*& graph_err);
+                            int qsa_block_bucket, bool& graph_ok, const char*& graph_err);
     void transfer_hc(int from_stage, int rows);
-    const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots,
-                                 bool argmax_only = false);
-    void decode_argmax1(int32_t token, int position);
+    const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots);
     void commit_verify_to(int accepted_idx);
     void seal_step_stage(const StageState& st, int m) const;
 

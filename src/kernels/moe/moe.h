@@ -70,22 +70,6 @@ struct Workspace {
     std::size_t counter_bytes = 0;
 };
 
-struct alignas(16) MoeRoutePlan {
-    int32_t num_unique;
-    int32_t pad0[3];
-    int32_t uexp[64];
-    uint64_t umask[64];
-    uint8_t ntok[64];
-    int8_t tok_id[64][8];
-    int8_t tok_slot[64][8];
-    int8_t slot_for_m[64][8];
-};
-static_assert(sizeof(MoeRoutePlan) == 2384 && alignof(MoeRoutePlan) == 16);
-static_assert(offsetof(MoeRoutePlan, tok_id) % 8 == 0);
-static_assert(offsetof(MoeRoutePlan, tok_slot) % 8 == 0);
-static_assert(offsetof(MoeRoutePlan, slot_for_m) % 8 == 0);
-static_assert(std::is_trivially_copyable_v<MoeRoutePlan>);
-
 struct alignas(16) TileDesc {
     int32_t expert = 0;
     int32_t pair_begin = 0;
@@ -156,59 +140,25 @@ constexpr std::size_t route_scratch_bytes(int max_prefill_tokens, const Shape& s
     return bytes;
 }
 
-constexpr std::size_t q8_act_split_qs_bytes(int m, const Shape& shape = {}) noexcept {
-    if (m <= 0 || shape.inter <= 0 || shape.top_k <= 0) return 0;
-    const std::size_t nslots =
-        static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k);
-    return math::align_up(nslots * static_cast<std::size_t>(shape.inter), k_workspace_align_bytes);
-}
-
-constexpr std::size_t q8_act_split_bytes(int m, const Shape& shape = {}) noexcept {
-    if (m <= 0 || shape.inter <= 0 || shape.top_k <= 0) return 0;
-    const std::size_t nslots =
-        static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k);
-    const std::size_t qs_b = q8_act_split_qs_bytes(m, shape);
-    const std::size_t ds_b = nslots * static_cast<std::size_t>(shape.inter / 32) * sizeof(float);
-    return math::align_up(qs_b + ds_b, k_workspace_align_bytes);
-}
-
-constexpr std::size_t down_splitu_partial_bytes(int m, int split_u = 4,
-                                                const Shape& shape = {}) noexcept {
-    if (m <= 0 || split_u <= 0 || shape.hidden <= 0) return 0;
-    const std::size_t elems = static_cast<std::size_t>(down_tiles(shape.hidden)) *
-                              static_cast<std::size_t>(split_u) * static_cast<std::size_t>(m) *
-                              static_cast<std::size_t>(k_tile_rows_decode);
-    return math::align_up(elems * sizeof(float), k_workspace_align_bytes);
-}
-
 constexpr WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Paths& paths,
                                          int max_m, int max_prefill_tokens,
                                          const Shape& shape = {}) noexcept {
-    const int m_clamped = max_m > k_max_decode_m ? k_max_decode_m : max_m;
     const bool need_decode_split =
         paths.moe_down_nvfp4 == gpu::MoeDownPath::split_k ||
         paths.moe_down_mxfp8 == gpu::MoeDownPath::split_k ||
         (facts.sms >= 100 && max_m > 1);
-    const bool need_q8_splitu = (m_clamped >= 2 && shape.hidden > 0 && shape.inter > 0);
-    const std::size_t q8_blk_dec =
+    const int m_clamped = max_m > k_max_decode_m ? k_max_decode_m : max_m;
+    const std::size_t q8_dec =
         (m_clamped >= 1 && shape.inter > 0)
             ? math::align_up(static_cast<std::size_t>(m_clamped) * shape.top_k *
                                  static_cast<std::size_t>(shape.inter / 32) * 48u,
                              k_workspace_align_bytes)
             : 0;
-    const std::size_t q8_mma_dec =
-        need_q8_splitu
-            ? (q8_act_split_bytes(m_clamped, shape) +
-               down_splitu_partial_bytes(m_clamped, 4, shape) +
-               math::align_up(sizeof(MoeRoutePlan), k_workspace_align_bytes))
-            : 0;
-    const std::size_t q8_dec = q8_mma_dec > q8_blk_dec ? q8_mma_dec : q8_blk_dec;
     const std::size_t split_dec = need_decode_split ? decode_scratch_bytes(max_m, shape) : 0;
     const std::size_t dec = split_dec > q8_dec ? split_dec : q8_dec;
     const std::size_t pre = route_scratch_bytes(max_prefill_tokens, shape);
-    const std::size_t ctr =
-        (need_decode_split || need_q8_splitu) ? decode_counter_bytes(max_m, shape) : 0;
-    return WorkspaceBytes{dec > pre ? dec : pre, ctr};
+    return WorkspaceBytes{dec > pre ? dec : pre,
+                          need_decode_split ? decode_counter_bytes(max_m, shape) : 0};
 }
 
 inline RouteWork bind_route_work(const Workspace& ws, int max_prefill_tokens,
@@ -257,26 +207,22 @@ inline bool supports_q8_fused_up_down(const weights::Expert& expert, const Shape
     return ((a13 | a2) & 15u) == 0u && ((s13 | s2) & 3u) == 0u;
 }
 
-void build_route_plan(const int32_t* idx, int m, MoeRoutePlan* out_plan, Stream stream,
-                      const Shape& shape = {});
-
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert& expert,
         uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
         const Shape& shape = {}, const int32_t* x_q8_qs = nullptr,
-        const float* x_q8_ds = nullptr, void* out_q8_act = nullptr,
-        const void* route_plan = nullptr);
+        const float* x_q8_ds = nullptr, void* out_q8_act = nullptr);
 
 void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
           const weights::Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
           float* conv_hist_f32, const Workspace& ws, const gpu::Facts& facts,
           const gpu::Paths& paths, Stream stream, const Shape& shape = {},
-          bool act_q8_ready = false, const void* route_plan = nullptr);
+          bool act_q8_ready = false);
 
 void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                const weights::Expert& expert, const float* conv_w, float* conv_state,
                float* out_f32, float* conv_hist_f32, const uint8_t* tree_mask,
                const Workspace& ws, const gpu::Facts& facts, const gpu::Paths& paths,
-               Stream stream, const Shape& shape = {}, const void* route_plan = nullptr);
+               Stream stream, const Shape& shape = {});
 
 void dequant_experts(const void* codes, const void* scales, const float* factor,
                      const int32_t* experts, int n, int rows, int cols,

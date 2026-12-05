@@ -1120,10 +1120,9 @@ std::size_t qsa_index_select_scratch_bytes(int max_m, int max_blocks) noexcept {
     if (max_m <= 0 || max_blocks <= 0) return 0;
     const std::size_t scores_bytes =
         static_cast<std::size_t>(max_m) * static_cast<std::size_t>(max_blocks) * sizeof(float);
-    if (max_blocks < k_topk_multi_min_blocks) return scores_bytes;
-    const std::size_t topk_cap =
-        std::size_t{2} *
-        topk_half_bytes(k_topk_multi_max_m, k_topk_multi_splits_lo, k_qsa_max_top_blocks);
+    if (max_blocks < k_topk_multi_min_blocks || max_m > k_topk_multi_max_m) return scores_bytes;
+    const int cap_m = (max_m <= 4) ? max_m : k_topk_multi_max_m;
+    const std::size_t topk_cap = qsa_select_topk_scratch_bytes(cap_m, k_qsa_max_top_blocks);
     return math::align_up(scores_bytes, std::size_t{256}) + topk_cap;
 }
 

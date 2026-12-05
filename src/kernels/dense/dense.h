@@ -90,16 +90,11 @@ constexpr int gemv_topk_blocks(int valid_rows) noexcept {
     return tiles < k_gemv_topk_max_blocks ? tiles : k_gemv_topk_max_blocks;
 }
 
-int gemv_topk_blocks(const weights::Dense& w, int valid_rows, const gpu::Facts& facts) noexcept;
-
 bool supports_gemv_topk(const weights::Dense& w, int m, int top_k) noexcept;
 
 void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int valid_rows, int top_k,
                float* stage_vals, int32_t* stage_ids, const gpu::Facts& facts,
                const gpu::Paths& paths, Stream stream);
-
-void gemv_topk_merge(const float* stage_vals, const int32_t* stage_ids, int m, int n_blocks,
-                     int top_k, int32_t* out_ids, float* out_vals, Stream stream);
 
 void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream);
 
@@ -188,7 +183,6 @@ struct Router {
     bool use_softmax = false;
     const void* extra_row_w_bf16 = nullptr;
     void* extra_row_out_bf16 = nullptr;
-    void* route_plan = nullptr;
 };
 
 void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
