@@ -233,6 +233,7 @@ void Session::note_decoded(std::span<const int32_t> materialized_tokens, bool dr
 }
 
 void Session::forget_state() noexcept {
+    runtime_.drain_all();
     cuda::drain_teardown(runtime_.stream());
     tokens_in_state_.clear();
     checkpoint_ids_.clear();

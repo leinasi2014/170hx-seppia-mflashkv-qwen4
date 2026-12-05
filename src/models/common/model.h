@@ -107,6 +107,7 @@ class ModelRuntime {
     virtual const gpu::Facts& facts() const noexcept = 0;
     virtual const gpu::Paths& paths() const noexcept = 0;
     virtual Stream stream() const noexcept = 0;
+    virtual void drain_all() noexcept {}
     virtual const edit::Plan& edit_plan() const noexcept = 0;
     virtual const weights::Policy& resolved_policy() const noexcept = 0;
     virtual uint64_t model_hash() const noexcept = 0;

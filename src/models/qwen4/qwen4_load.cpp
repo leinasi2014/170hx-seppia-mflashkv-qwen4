@@ -8,6 +8,7 @@
 #include "core/host/convert.h"
 #include "core/host/math.h"
 #include "kernels/dense/dense.h"
+#include "kernels/moe/moe.h"
 #include "models/common/host_stage.h"
 #include "models/common/nvfp4_reorder.h"
 
@@ -183,18 +184,23 @@ class Loader {
         q8_stage_used_ = 0;
     }
 
-    void queue_slice(const checkpoint::TensorInfo& t, void* dst, std::size_t byte_off = 0,
-                     std::size_t byte_len = 0) {
+    cuda::UploadSlice make_slice(const checkpoint::TensorInfo& t, void* dst,
+                                 std::size_t byte_off = 0, std::size_t byte_len = 0) const {
         const std::size_t n = byte_len == 0 ? (t.bytes - byte_off) : byte_len;
         SEPPIA_CHECK(byte_off <= t.bytes && n <= t.bytes - byte_off,
                      "qwen4 load: upload slice out of bounds");
-        pending_.push_back(cuda::UploadSlice{
+        return cuda::UploadSlice{
             t.mapped,
             t.file_offset + byte_off,
             n,
             dst,
             t.mapped ? nullptr : (t.data ? (t.data + byte_off) : nullptr),
-        });
+        };
+    }
+
+    void queue_slice(const checkpoint::TensorInfo& t, void* dst, std::size_t byte_off = 0,
+                     std::size_t byte_len = 0) {
+        pending_.push_back(make_slice(t, dst, byte_off, byte_len));
     }
 
     void* raw_upload(const checkpoint::TensorInfo& t) {
@@ -730,6 +736,52 @@ class Loader {
         return weights::Dense{q_dev, sc_dev, nullptr, nullptr, rows, cols, 0, req};
     }
 
+    struct SplitExpertBuf {
+        void* qs = nullptr;
+        void* ds = nullptr;
+    };
+
+    template <class FillBatchFn>
+    SplitExpertBuf upload_q8_split_experts_batched(int num_experts, int rows_per_exp, int cols,
+                                                   FillBatchFn&& fill_batch) {
+        SEPPIA_CHECK(num_experts > 0 && rows_per_exp > 0 && cols > 0 && (cols % 32) == 0,
+                     "qwen4 load: invalid q8_0 split expert shape");
+        const std::size_t blk_per_exp =
+            static_cast<std::size_t>(rows_per_exp) * static_cast<std::size_t>(cols / 32);
+        const std::size_t exp_raw_b = blk_per_exp * 34;
+        const std::size_t exp_qs = kernels::moe::q8_0_split_qs_bytes(blk_per_exp);
+        const std::size_t exp_ds = kernels::moe::q8_0_split_ds_bytes(blk_per_exp);
+        const std::size_t total_qs = static_cast<std::size_t>(num_experts) * exp_qs;
+        const std::size_t total_ds = static_cast<std::size_t>(num_experts) * exp_ds;
+        auto* qs_base = static_cast<std::byte*>(heap_.alloc(total_qs + total_ds, 256));
+        auto* ds_base = qs_base + total_qs;
+
+        if (q8_stage_used_ > 0) flush();
+        std::byte* stage_ptr = nullptr;
+        cuda::DeviceBuffer temp_stage;
+        int chunk_exps = 1;
+        if (exp_raw_b <= k_q8_batch_bytes) {
+            if (!q8_stage_) q8_stage_ = cuda::DeviceBuffer(k_q8_batch_bytes);
+            stage_ptr = static_cast<std::byte*>(q8_stage_.data());
+            chunk_exps = std::max(1, static_cast<int>(q8_stage_.bytes() / exp_raw_b));
+        } else {
+            temp_stage = cuda::DeviceBuffer(math::align_up(exp_raw_b, std::size_t{256}));
+            stage_ptr = static_cast<std::byte*>(temp_stage.data());
+            chunk_exps = 1;
+        }
+
+        for (int e0 = 0; e0 < num_experts; e0 += chunk_exps) {
+            const int cnt = std::min(chunk_exps, num_experts - e0);
+            fill_batch(e0, cnt, stage_ptr);
+            kernels::moe::split_q8_0_experts(
+                stage_ptr, static_cast<std::size_t>(cnt) * blk_per_exp,
+                qs_base + static_cast<std::size_t>(e0) * exp_qs,
+                ds_base + static_cast<std::size_t>(e0) * exp_ds, stream_);
+        }
+        if (temp_stage) cuda::sync_setup(stream_);
+        return SplitExpertBuf{qs_base, ds_base};
+    }
+
     weights::Expert experts_for_layer(int layer, int num_experts, int inter, int hidden,
                                       int rank = 0, int tp = 1,
                                       std::string_view hf_layer_prefix = {}) {
@@ -774,6 +826,24 @@ class Loader {
                 const auto fmt = storage_to_expert(t.storage);
                 SEPPIA_CHECK(fmt.has_value(),
                              "qwen4 load: unsupported expert format for " + t.name);
+                if (*fmt == weights::ExpertFormat::q8_0 && (hidden % 32) == 0) {
+                    const std::size_t exp_raw_b = static_cast<std::size_t>(2 * inter) *
+                                                  static_cast<std::size_t>(hidden / 32) * 34;
+                    SEPPIA_CHECK(t.bytes == static_cast<std::size_t>(num_experts) * exp_raw_b,
+                                 "qwen4 load: expert w13 byte size mismatch for " + t.name);
+                    const SplitExpertBuf sp = upload_q8_split_experts_batched(
+                        num_experts, 2 * inter, hidden,
+                        [&](int e0, int cnt, std::byte* stage) {
+                            const std::size_t off = static_cast<std::size_t>(e0) * exp_raw_b;
+                            const std::size_t len = static_cast<std::size_t>(cnt) * exp_raw_b;
+                            const cuda::UploadSlice s = make_slice(t, stage, off, len);
+                            uploader_.upload(std::span<const cuda::UploadSlice>(&s, 1), stream_);
+                        });
+                    ex.w13 = sp.qs;
+                    ex.w13_scale = sp.ds;
+                    ex.w13_format = *fmt;
+                    return;
+                }
                 ex.w13 = raw_upload(t);
                 ex.w13_format = *fmt;
                 return;
@@ -809,6 +879,32 @@ class Loader {
             const std::size_t loc_gate_b = static_cast<std::size_t>(loc_inter) * rb;
             SEPPIA_CHECK(t.bytes == static_cast<std::size_t>(num_experts) * 2 * full_gate_b,
                          "qwen4 load: expert w13 byte size mismatch for " + t.name);
+            if (*fmt == weights::ExpertFormat::q8_0 && (hidden % 32) == 0) {
+                std::vector<cuda::UploadSlice> slices;
+                const SplitExpertBuf sp = upload_q8_split_experts_batched(
+                    num_experts, 2 * loc_inter, hidden,
+                    [&](int e0, int cnt, std::byte* stage) {
+                        slices.clear();
+                        slices.reserve(static_cast<std::size_t>(cnt) * 2);
+                        for (int i = 0; i < cnt; ++i) {
+                            const int e = e0 + i;
+                            const std::size_t src_e = static_cast<std::size_t>(e) * 2 * full_gate_b;
+                            const std::size_t dst_i = static_cast<std::size_t>(i) * 2 * loc_gate_b;
+                            const std::size_t g_off =
+                                src_e + static_cast<std::size_t>(rank) * loc_gate_b;
+                            const std::size_t u_off =
+                                src_e + full_gate_b + static_cast<std::size_t>(rank) * loc_gate_b;
+                            slices.push_back(make_slice(t, stage + dst_i, g_off, loc_gate_b));
+                            slices.push_back(
+                                make_slice(t, stage + dst_i + loc_gate_b, u_off, loc_gate_b));
+                        }
+                        uploader_.upload(slices, stream_);
+                    });
+                ex.w13 = sp.qs;
+                ex.w13_scale = sp.ds;
+                ex.w13_format = *fmt;
+                return;
+            }
             auto* dst = static_cast<std::byte*>(
                 heap_.alloc(static_cast<std::size_t>(num_experts) * 2 * loc_gate_b, 256));
             for (int e = 0; e < num_experts; ++e) {
@@ -857,6 +953,24 @@ class Loader {
                 const auto fmt = storage_to_expert(t.storage);
                 SEPPIA_CHECK(fmt.has_value(),
                              "qwen4 load: unsupported expert format for " + t.name);
+                if (*fmt == weights::ExpertFormat::q8_0 && (inter % 32) == 0) {
+                    const std::size_t exp_raw_b = static_cast<std::size_t>(hidden) *
+                                                  static_cast<std::size_t>(inter / 32) * 34;
+                    SEPPIA_CHECK(t.bytes == static_cast<std::size_t>(num_experts) * exp_raw_b,
+                                 "qwen4 load: expert w2 byte size mismatch for " + t.name);
+                    const SplitExpertBuf sp = upload_q8_split_experts_batched(
+                        num_experts, hidden, inter,
+                        [&](int e0, int cnt, std::byte* stage) {
+                            const std::size_t off = static_cast<std::size_t>(e0) * exp_raw_b;
+                            const std::size_t len = static_cast<std::size_t>(cnt) * exp_raw_b;
+                            const cuda::UploadSlice s = make_slice(t, stage, off, len);
+                            uploader_.upload(std::span<const cuda::UploadSlice>(&s, 1), stream_);
+                        });
+                    ex.w2 = sp.qs;
+                    ex.w2_scale = sp.ds;
+                    ex.w2_format = *fmt;
+                    return;
+                }
                 ex.w2 = raw_upload(t);
                 ex.w2_format = *fmt;
                 return;
@@ -891,14 +1005,10 @@ class Loader {
             const std::size_t exp_dst_b = static_cast<std::size_t>(hidden) * dst_rb;
             SEPPIA_CHECK(t.bytes == static_cast<std::size_t>(num_experts) * exp_src_b,
                          "qwen4 load: expert w2 byte size mismatch for " + t.name);
-            auto* dst_dev = static_cast<std::byte*>(
-                heap_.alloc(static_cast<std::size_t>(num_experts) * exp_dst_b, 256));
             const std::size_t col_byte_off = static_cast<std::size_t>(rank) * dst_rb;
-            constexpr int k_exp_chunk = 16;
             std::vector<std::byte> src_chunk;
             std::vector<std::byte> dst_chunk;
-            for (int e0 = 0; e0 < num_experts; e0 += k_exp_chunk) {
-                const int cnt = std::min(k_exp_chunk, num_experts - e0);
+            auto slice_chunk_to = [&](int e0, int cnt, void* dev_dst) {
                 const std::size_t c_src_b = static_cast<std::size_t>(cnt) * exp_src_b;
                 const std::size_t c_dst_b = static_cast<std::size_t>(cnt) * exp_dst_b;
                 const std::size_t c_src_off = static_cast<std::size_t>(e0) * exp_src_b;
@@ -920,10 +1030,24 @@ class Loader {
                     std::memcpy(dst_chunk.data() + r * dst_rb, src_ptr + r * src_rb + col_byte_off,
                                 dst_rb);
                 }
-                const cuda::UploadSlice s{nullptr, 0, c_dst_b,
-                                          dst_dev + static_cast<std::size_t>(e0) * exp_dst_b,
-                                          dst_chunk.data()};
+                const cuda::UploadSlice s{nullptr, 0, c_dst_b, dev_dst, dst_chunk.data()};
                 uploader_.upload(std::span<const cuda::UploadSlice>(&s, 1), stream_);
+            };
+            if (*fmt == weights::ExpertFormat::q8_0 && (loc_inter % 32) == 0) {
+                const SplitExpertBuf sp = upload_q8_split_experts_batched(
+                    num_experts, hidden, loc_inter,
+                    [&](int e0, int cnt, std::byte* stage) { slice_chunk_to(e0, cnt, stage); });
+                ex.w2 = sp.qs;
+                ex.w2_scale = sp.ds;
+                ex.w2_format = *fmt;
+                return;
+            }
+            auto* dst_dev = static_cast<std::byte*>(
+                heap_.alloc(static_cast<std::size_t>(num_experts) * exp_dst_b, 256));
+            constexpr int k_exp_chunk = 16;
+            for (int e0 = 0; e0 < num_experts; e0 += k_exp_chunk) {
+                const int cnt = std::min(k_exp_chunk, num_experts - e0);
+                slice_chunk_to(e0, cnt, dst_dev + static_cast<std::size_t>(e0) * exp_dst_b);
             }
             ex.w2 = dst_dev;
             ex.w2_format = *fmt;
@@ -958,17 +1082,44 @@ class Loader {
             SEPPIA_CHECK((exp_bytes % static_cast<std::size_t>(tp)) == 0,
                          "qwen4 load: expert TP byte alignment mismatch");
             const std::size_t loc_exp_bytes = exp_bytes / static_cast<std::size_t>(tp);
-            auto* dst = static_cast<std::byte*>(
-                heap_.alloc(static_cast<std::size_t>(num_experts) * 2 * loc_exp_bytes, 256));
-            for (int e = 0; e < num_experts; ++e) {
-                const std::size_t src_off = static_cast<std::size_t>(e) * exp_bytes +
-                                            static_cast<std::size_t>(rank) * loc_exp_bytes;
-                const std::size_t dst_off = static_cast<std::size_t>(e) * 2 * loc_exp_bytes;
-                queue_slice(wg, dst + dst_off, src_off, loc_exp_bytes);
-                queue_slice(wu, dst + dst_off + loc_exp_bytes, src_off, loc_exp_bytes);
+            if (*fmt == weights::ExpertFormat::q8_0 && (hidden % 32) == 0) {
+                const std::size_t expect_loc = static_cast<std::size_t>(loc_inter) *
+                                               static_cast<std::size_t>(hidden / 32) * 34;
+                SEPPIA_CHECK(loc_exp_bytes == expect_loc,
+                             "qwen4 load: separate q8_0 expert byte size mismatch");
+                std::vector<cuda::UploadSlice> slices;
+                const SplitExpertBuf sp = upload_q8_split_experts_batched(
+                    num_experts, 2 * loc_inter, hidden,
+                    [&](int e0, int cnt, std::byte* stage) {
+                        slices.clear();
+                        slices.reserve(static_cast<std::size_t>(cnt) * 2);
+                        for (int i = 0; i < cnt; ++i) {
+                            const int e = e0 + i;
+                            const std::size_t src_off = static_cast<std::size_t>(e) * exp_bytes +
+                                                        static_cast<std::size_t>(rank) * loc_exp_bytes;
+                            const std::size_t dst_i = static_cast<std::size_t>(i) * 2 * loc_exp_bytes;
+                            slices.push_back(make_slice(wg, stage + dst_i, src_off, loc_exp_bytes));
+                            slices.push_back(make_slice(wu, stage + dst_i + loc_exp_bytes, src_off,
+                                                        loc_exp_bytes));
+                        }
+                        uploader_.upload(slices, stream_);
+                    });
+                ex.w13 = sp.qs;
+                ex.w13_scale = sp.ds;
+                ex.w13_format = *fmt;
+            } else {
+                auto* dst = static_cast<std::byte*>(
+                    heap_.alloc(static_cast<std::size_t>(num_experts) * 2 * loc_exp_bytes, 256));
+                for (int e = 0; e < num_experts; ++e) {
+                    const std::size_t src_off = static_cast<std::size_t>(e) * exp_bytes +
+                                                static_cast<std::size_t>(rank) * loc_exp_bytes;
+                    const std::size_t dst_off = static_cast<std::size_t>(e) * 2 * loc_exp_bytes;
+                    queue_slice(wg, dst + dst_off, src_off, loc_exp_bytes);
+                    queue_slice(wu, dst + dst_off + loc_exp_bytes, src_off, loc_exp_bytes);
+                }
+                ex.w13 = dst;
+                ex.w13_format = *fmt;
             }
-            ex.w13 = dst;
-            ex.w13_format = *fmt;
         }
 
         const checkpoint::TensorInfo& w2 = bundle_.require(pfx + "ffn_down_exps.weight");

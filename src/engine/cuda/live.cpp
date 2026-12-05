@@ -209,11 +209,19 @@ class LiveEngine final : public Engine {
             drafter_ckpt_bytes;
         tier::Settings tier_settings = resolved.options.tier;
         if (options.parallel != ParallelMode::none) {
+            const bool host_enabled =
+                tier_settings.host_mode == tier::HostMode::auto_size ||
+                (tier_settings.host_mode == tier::HostMode::fixed_bytes &&
+                 tier_settings.host_budget_bytes > 0);
+            const bool disk_enabled =
+                tier_settings.disk_dir.has_value() && !tier_settings.disk_dir->empty();
             tier_settings.host_mode = tier::HostMode::disabled;
             tier_settings.disk_dir.reset();
-            perf::state().note(
-                options.parallel == ParallelMode::pp ? "pp_park_disabled" : "tp_park_disabled",
-                "KV parking spans several devices; parking disabled under multi-GPU parallelism");
+            if (host_enabled || disk_enabled) {
+                perf::state().note(
+                    options.parallel == ParallelMode::pp ? "pp_park_disabled" : "tp_park_disabled",
+                    "KV parking spans several devices; parking disabled under multi-GPU parallelism");
+            }
         }
         store_ = tier::make(tier_settings, fp, full_snapshot_bytes);
         session_ = std::make_unique<Session>(*runtime_, drafter_.get(), store_.get(),

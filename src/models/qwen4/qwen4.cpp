@@ -7,6 +7,7 @@
 #include "core/host/check.h"
 #include "core/host/math.h"
 #include "core/host/perf.h"
+#include "kernels/moe/moe.h"
 #include "models/common/registry.h"
 #include "models/qwen4/qwen4_kernels.h"
 
@@ -235,11 +236,36 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     auto& ps = perf::state();
     ps.decode_graph.hit(graphs_enabled_, "disabled by config", false);
     ps.l2_hints.hit(paths.l2_hints == gpu::L2HintMode::evict_first,
-                    cfg_.facts.has_l2_evict_first ? "disabled by profile" : "requires sm_89+",
+                    cfg_.facts.has_l2_evict_first ? "disabled by profile"
+                                                  : "requires sm_80+ & CUDA 12.4/13.4+",
                     false);
     ps.prefill_gemm_pin.hit(paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo,
                             "heuristic cuBLASLt", false);
-    ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a, "bf16 dequant MMA", false);
+    const LayerWeights& first_lw =
+        weights_->stages[0].layers[static_cast<std::size_t>(state_->stages[0].spec.layer_begin)];
+    const kernels::moe::Shape loc_shape = kernels::moe::Shape::from(local_model_);
+    const bool q8_split_mma =
+        first_lw.moe.experts.w13_format == weights::ExpertFormat::q8_0 &&
+        first_lw.moe.experts.w13_scale != nullptr &&
+        first_lw.moe.experts.w2_format == weights::ExpertFormat::q8_0 &&
+        first_lw.moe.experts.w2_scale != nullptr &&
+        kernels::moe::wgemm_q8_supported(first_lw.moe.experts.w13_format,
+                                         first_lw.moe.experts.gate_up, true, cfg_.facts,
+                                         loc_shape);
+    ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a || q8_split_mma,
+                   "bf16 dequant MMA", false);
+}
+
+void Qwen4Runtime::drain_all() noexcept {
+    if (!state_) return;
+    int prev = -1;
+    (void)cudaGetDevice(&prev);
+    for (StageState& st : state_->stages) {
+        (void)cudaSetDevice(st.spec.device);
+        if (st.ple_copy_stream) cuda::drain_teardown(st.ple_copy_stream.get());
+        if (st.stream) cuda::drain_teardown(st.stream.get());
+    }
+    if (prev >= 0) (void)cudaSetDevice(prev);
 }
 
 void Qwen4Runtime::clear_graphs() noexcept {
@@ -260,16 +286,10 @@ void Qwen4Runtime::check_allreduce() const {
 
 Qwen4Runtime::~Qwen4Runtime() noexcept {
     tp_worker_.shutdown();
+    drain_all();
+    clear_graphs();
     int prev = -1;
     (void)cudaGetDevice(&prev);
-    if (state_) {
-        for (StageState& st : state_->stages) {
-            (void)cudaSetDevice(st.spec.device);
-            if (st.ple_copy_stream) cuda::drain_teardown(st.ple_copy_stream.get());
-            if (st.stream) cuda::drain_teardown(st.stream.get());
-        }
-    }
-    clear_graphs();
     if (state_ && !state_->stages.empty()) {
         (void)cudaSetDevice(state_->front().spec.device);
     }

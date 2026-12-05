@@ -391,6 +391,7 @@ class Qwen4Runtime final : public ModelRuntime {
     const gpu::Facts& facts() const noexcept override { return cfg_.facts; }
     const gpu::Paths& paths() const noexcept override { return cfg_.profile.precision.paths; }
     Stream stream() const noexcept override { return state_->head().stream.get(); }
+    void drain_all() noexcept override;
     const edit::Plan& edit_plan() const noexcept override { return edit_plan_; }
     const weights::Policy& resolved_policy() const noexcept override {
         return weights_->resolved_policy;
