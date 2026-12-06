@@ -190,6 +190,7 @@ void test_cancel_after_decode_logits_accounting() {
     SEPPIA_TEST_EQ(session.used_ctx_tokens(), 4);
 
     rt.decode_logits(50, 4);
+    const draft::Drafter* no_drafter = nullptr;
     models::SpecStats dec{};
     dec.generated_tokens = 1;
     dec.materialized_tokens = 1;
@@ -198,7 +199,7 @@ void test_cancel_after_decode_logits_accounting() {
     const std::vector<int32_t> generated{50};
     session.note_decoded(
         std::span<const int32_t>(generated.data(), static_cast<std::size_t>(dec.materialized_tokens)),
-        true);
+        (no_drafter == nullptr) || dec.drafter_synced);
     SEPPIA_TEST_EQ(session.used_ctx_tokens(), 5);
     SEPPIA_TEST_EQ(rt.live_tokens().size(), std::size_t{5});
 

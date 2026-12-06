@@ -114,11 +114,16 @@ std::vector<uint64_t> gguf_u64_array(const gguf::File& file, std::string_view ke
 
 void validate_ple_params(const PleParams& p) {
     SEPPIA_CHECK(p.ngram_size >= 2 && p.ngram_size <= k_max_ple_ngram, "ple: invalid ngram_size");
-    SEPPIA_CHECK(p.heads_per_ngram > 0, "ple: invalid heads_per_ngram");
+    SEPPIA_CHECK(p.heads_per_ngram > 0 && p.heads_per_ngram <= k_max_ple_heads,
+                 "ple: invalid heads_per_ngram");
+    const int64_t expected_heads =
+        static_cast<int64_t>(p.ngram_size - 1) * static_cast<int64_t>(p.heads_per_ngram);
     SEPPIA_CHECK(p.n_heads > 0 && p.n_heads <= k_max_ple_heads &&
-                     p.n_heads == (p.ngram_size - 1) * p.heads_per_ngram,
+                     static_cast<int64_t>(p.n_heads) == expected_heads,
                  "ple: invalid n_heads");
-    SEPPIA_CHECK(p.head_dim > 0 && p.embed_dim > 0 && p.head_dim * p.n_heads == p.embed_dim,
+    SEPPIA_CHECK(p.head_dim > 0 && p.embed_dim > 0 &&
+                     static_cast<int64_t>(p.head_dim) * static_cast<int64_t>(p.n_heads) ==
+                         static_cast<int64_t>(p.embed_dim),
                  "ple: invalid head_dim or embed_dim");
     for (int h = 0; h < p.n_heads; ++h) {
         const uint64_t off = p.head_offsets[static_cast<std::size_t>(h)];
@@ -186,22 +191,27 @@ uint64_t splitmix64(uint64_t value) noexcept {
 }
 
 PleParams PleParams::from_config(const ModelConfig& cfg, uint64_t seed, int ple_index) {
+    SEPPIA_CHECK(ple_index >= 0, "ple: negative ple_index");
     PleParams p{};
     p.layer_idx = cfg.ple_layer_idx;
     p.ngram_size = cfg.ple_ngram_size > 0 ? cfg.ple_ngram_size : k_ple_ngram_size;
     p.heads_per_ngram =
         cfg.ple_heads_per_ngram > 0 ? cfg.ple_heads_per_ngram : k_ple_heads_per_ngram;
-    p.n_heads = (p.ngram_size - 1) * p.heads_per_ngram;
+    SEPPIA_CHECK(p.ngram_size >= 2 && p.ngram_size <= k_max_ple_ngram, "ple: invalid ngram_size");
+    SEPPIA_CHECK(p.heads_per_ngram > 0 && p.heads_per_ngram <= k_max_ple_heads,
+                 "ple: invalid heads_per_ngram");
+    const int64_t n_heads_i64 =
+        static_cast<int64_t>(p.ngram_size - 1) * static_cast<int64_t>(p.heads_per_ngram);
+    SEPPIA_CHECK(n_heads_i64 > 0 && n_heads_i64 <= k_max_ple_heads, "ple: invalid n_heads");
+    p.n_heads = static_cast<int>(n_heads_i64);
     p.embed_dim = cfg.ple_embed_dim > 0 ? cfg.ple_embed_dim : k_ple_embed_dim;
-    p.head_dim = p.n_heads > 0 ? (p.embed_dim / p.n_heads) : k_ple_head_dim;
+    p.head_dim = p.embed_dim / p.n_heads;
     p.conv_k = cfg.ple_conv_k > 0 ? cfg.ple_conv_k : k_ple_conv_k;
     p.eos_token_id = cfg.ple_eos_token_id > 0 ? cfg.ple_eos_token_id : 248044;
     p.image_token_id = cfg.ple_image_token_id > 0 ? cfg.ple_image_token_id : p.eos_token_id;
-
-    SEPPIA_CHECK(p.ngram_size >= 2 && p.ngram_size <= k_max_ple_ngram, "ple: invalid ngram_size");
-    SEPPIA_CHECK(p.heads_per_ngram > 0 && p.n_heads > 0 && p.n_heads <= k_max_ple_heads,
-                 "ple: invalid n_heads");
-    SEPPIA_CHECK(p.head_dim > 0 && p.head_dim * p.n_heads == p.embed_dim,
+    SEPPIA_CHECK(p.head_dim > 0 &&
+                     static_cast<int64_t>(p.head_dim) * static_cast<int64_t>(p.n_heads) ==
+                         static_cast<int64_t>(p.embed_dim),
                  "ple: invalid head_dim or embed_dim");
 
     const uint64_t vocab =
@@ -218,7 +228,8 @@ PleParams PleParams::from_config(const ModelConfig& cfg, uint64_t seed, int ple_
         cfg.ple_vocab_base > 0 ? static_cast<uint64_t>(cfg.ple_vocab_base) : uint64_t{10000000};
     SEPPIA_CHECK(base_vocab >= 2 && base_vocab <= k_max_ple_rows, "ple: invalid ple_vocab_base");
     uint64_t prime = base_vocab - 1;
-    for (int skip = 0; skip < ple_index * p.n_heads; ++skip) prime = next_prime_after(prime);
+    const int64_t skip_count = static_cast<int64_t>(ple_index) * static_cast<int64_t>(p.n_heads);
+    for (int64_t skip = 0; skip < skip_count; ++skip) prime = next_prime_after(prime);
 
     uint64_t offset = 0;
     for (int h = 0; h < p.n_heads; ++h) {

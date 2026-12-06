@@ -486,6 +486,30 @@ void test_ple_malformed_metadata_rejected() {
         std::array<int32_t, 32> rows{};
         SEPPIA_TEST_THROWS(q4::hash_tokens(bad, toks, {}, rows), std::runtime_error);
     }
+
+    {
+        ModelConfig ovf_cfg = cfg;
+        ovf_cfg.ple_ngram_size = 4;
+        ovf_cfg.ple_heads_per_ngram = 1431655766;
+        SEPPIA_TEST_THROWS((void)q4::PleParams::from_config(ovf_cfg), std::runtime_error);
+
+        q4::PleParams bad_ovf = q4::PleParams::from_config(cfg);
+        bad_ovf.ngram_size = 4;
+        bad_ovf.heads_per_ngram = 1431655766;
+        bad_ovf.n_heads = 2;
+        bad_ovf.head_dim = bad_ovf.embed_dim / 2;
+        const std::array<int32_t, 2> toks{10, 20};
+        std::array<int32_t, 32> rows{};
+        SEPPIA_TEST_THROWS(q4::hash_tokens(bad_ovf, toks, {}, rows), std::runtime_error);
+
+        q4::PleParams bad_dim = q4::PleParams::from_config(cfg);
+        bad_dim.ngram_size = 2;
+        bad_dim.heads_per_ngram = 2;
+        bad_dim.n_heads = 2;
+        bad_dim.head_dim = 1073741825;
+        bad_dim.embed_dim = 2;
+        SEPPIA_TEST_THROWS(q4::hash_tokens(bad_dim, toks, {}, rows), std::runtime_error);
+    }
 }
 
 }  // namespace

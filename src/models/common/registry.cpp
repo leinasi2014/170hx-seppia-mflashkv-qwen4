@@ -8,6 +8,7 @@
 #include <array>
 #include <cctype>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -255,8 +256,16 @@ void parse_gguf_config(const std::filesystem::path& gguf_path, DetectedModel& ou
         cfg.ple_eos_token_id = kv_i("ple.eos_token_id", cfg.ple_eos_token_id);
         cfg.ple_image_token_id = kv_i("ple.image_token_id", cfg.ple_image_token_id);
         const int head_dim_ple = kv_i("embedding_length_per_layer_input", 0);
-        const int n_heads_ple = (cfg.ple_ngram_size - 1) * cfg.ple_heads_per_ngram;
-        if (head_dim_ple > 0 && n_heads_ple > 0) cfg.ple_embed_dim = head_dim_ple * n_heads_ple;
+        if (head_dim_ple > 0 && cfg.ple_ngram_size >= 2 && cfg.ple_heads_per_ngram > 0) {
+            const int64_t n_heads_ple =
+                static_cast<int64_t>(cfg.ple_ngram_size - 1) *
+                static_cast<int64_t>(cfg.ple_heads_per_ngram);
+            constexpr int64_t k_int_max = std::numeric_limits<int>::max();
+            if (n_heads_ple > 0 && n_heads_ple <= k_int_max &&
+                head_dim_ple <= k_int_max / n_heads_ple) {
+                cfg.ple_embed_dim = static_cast<int>(n_heads_ple * head_dim_ple);
+            }
+        }
     } else if (out.family == ArchFamily::qwen4) {
         cfg.ple_layer_idx = -1;
     }
