@@ -147,7 +147,7 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
             if (x.parser.finished()) continue;
             if (!x.first_token_at.has_value()) x.first_token_at = Clock::now();
             x.parser.feed(tok, deltas);
-            if (x.parser.finished()) x.job->cancel();
+            if (x.parser.finished()) x.job->stop();
         }
         if (batch.failure.has_value()) x.failure = std::move(batch.failure);
         if (x.parser.finished() || batch.end) x.parser.finish(deltas);

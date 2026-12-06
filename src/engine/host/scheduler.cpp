@@ -173,7 +173,7 @@ void Scheduler::worker_loop() {
 }
 
 void Scheduler::run_job(Job& job) {
-    if (job.is_cancelled()) return;
+    if (job.is_cancelled() || job.is_stopped()) return;
     job.mark_started();
 
     int emitted = 0;
@@ -182,13 +182,14 @@ void Scheduler::run_job(Job& job) {
         batch.clear();
         bool keep_going = true;
         for (int32_t tok : tokens) {
-            if (job.is_cancelled()) {
+            if (job.is_cancelled() || job.is_stopped()) {
                 keep_going = false;
                 break;
             }
             batch.push_back(tok);
             ++emitted;
-            if (stop_set_.contains(tok) || emitted >= job.max_new_tokens || job.is_cancelled()) {
+            if (stop_set_.contains(tok) || emitted >= job.max_new_tokens || job.is_cancelled() ||
+                job.is_stopped()) {
                 keep_going = false;
                 break;
             }

@@ -1,5 +1,6 @@
 #include "engine/host/fake.h"
 #include "engine/host/scheduler.h"
+#include "models/common/model.h"
 #include "test_support.h"
 
 #include <atomic>
@@ -230,6 +231,101 @@ void test_reused_tokens_atomic_publication() {
     SEPPIA_TEST_EQ(j3->reused_tokens(), 17);
 }
 
+void test_finish_reason_separation() {
+    static_assert(models::finish_reason_of(false, false, false, true) == FinishReason::stop);
+    static_assert(models::finish_reason_of(false, true, false, true) == FinishReason::stop);
+    static_assert(models::finish_reason_of(false, true, true, true) == FinishReason::stop);
+    static_assert(models::finish_reason_of(false, false, true, true) == FinishReason::length);
+    static_assert(models::finish_reason_of(false, false, true, false) == FinishReason::length);
+    static_assert(models::finish_reason_of(false, false, false, false) == FinishReason::ctx_limit);
+    static_assert(models::finish_reason_of(true, false, false, true) == FinishReason::cancelled);
+    static_assert(models::finish_reason_of(true, true, false, true) == FinishReason::cancelled);
+    static_assert(models::finish_reason_of(true, false, true, true) == FinishReason::cancelled);
+
+    FakeConfig direct_cfg;
+    direct_cfg.chunk_tokens = 1;
+    direct_cfg.default_tokens.assign(20, 42);
+    FakeEngine direct_engine(std::move(direct_cfg));
+    const std::vector<int32_t> prompt_ids{1, 2, 3};
+    const Prompt prompt{prompt_ids, {}};
+
+    int seen = 0;
+    const GenerateStats stop_st = direct_engine.generate(
+        prompt, 20, Sampling{}, {},
+        [&](std::span<const int32_t> chunk) {
+            seen += static_cast<int>(chunk.size());
+            return seen < 3;
+        });
+    SEPPIA_TEST_EQ(seen, 3);
+    SEPPIA_TEST_CHECK(stop_st.finish == FinishReason::stop);
+    SEPPIA_TEST_CHECK(direct_engine.live_stats().last_request.finish == FinishReason::stop);
+    SEPPIA_TEST_CHECK(!direct_engine.calls().back().cancelled);
+
+    const GenerateStats len_st = direct_engine.generate(
+        prompt, 5, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_EQ(len_st.generated_tokens, 5);
+    SEPPIA_TEST_CHECK(len_st.finish == FinishReason::length);
+    SEPPIA_TEST_CHECK(direct_engine.live_stats().last_request.finish == FinishReason::length);
+
+    std::atomic<bool> cancel_flag{false};
+    int seen_cancel = 0;
+    const GenerateStats cancel_st = direct_engine.generate(
+        prompt, 20, Sampling{}, {},
+        [&](std::span<const int32_t> chunk) {
+            seen_cancel += static_cast<int>(chunk.size());
+            if (seen_cancel >= 2) cancel_flag.store(true, std::memory_order_release);
+            return !cancel_flag.load(std::memory_order_acquire);
+        },
+        CancelToken{&cancel_flag});
+    SEPPIA_TEST_EQ(seen_cancel, 2);
+    SEPPIA_TEST_CHECK(cancel_st.finish == FinishReason::cancelled);
+    SEPPIA_TEST_CHECK(direct_engine.live_stats().last_request.finish == FinishReason::cancelled);
+    SEPPIA_TEST_CHECK(direct_engine.calls().back().cancelled);
+
+    FakeConfig sched_cfg;
+    sched_cfg.token_delay_s = 0.005;
+    sched_cfg.chunk_tokens = 1;
+    sched_cfg.default_tokens.assign(40, 77);
+    FakeEngine sched_engine(std::move(sched_cfg));
+    Scheduler sched(sched_engine, {999}, 2);
+
+    auto stop_job = std::make_shared<Job>(std::vector<int32_t>{1, 2}, 40, Sampling{});
+    SEPPIA_TEST_CHECK(sched.submit(stop_job));
+    int stop_received = 0;
+    for (;;) {
+        JobBatch b = stop_job->take(std::chrono::milliseconds(100));
+        stop_received += static_cast<int>(b.tokens.size());
+        if (stop_received >= 3) stop_job->stop();
+        if (b.end) break;
+    }
+    SEPPIA_TEST_CHECK(stop_received >= 3 && stop_received < 40);
+    SEPPIA_TEST_CHECK(sched_engine.calls().back().finish == FinishReason::stop);
+    SEPPIA_TEST_CHECK(!sched_engine.calls().back().cancelled);
+    SEPPIA_TEST_CHECK(sched_engine.live_stats().last_request.finish == FinishReason::stop);
+
+    auto len_job = std::make_shared<Job>(std::vector<int32_t>{1, 2}, 4, Sampling{});
+    SEPPIA_TEST_CHECK(sched.submit(len_job));
+    const auto len_out = drain_job(*len_job);
+    SEPPIA_TEST_EQ(len_out.size(), std::size_t{4});
+    SEPPIA_TEST_CHECK(sched_engine.calls().back().finish == FinishReason::length);
+    SEPPIA_TEST_CHECK(!sched_engine.calls().back().cancelled);
+    SEPPIA_TEST_CHECK(sched_engine.live_stats().last_request.finish == FinishReason::length);
+
+    auto cancel_job = std::make_shared<Job>(std::vector<int32_t>{1, 2}, 40, Sampling{});
+    SEPPIA_TEST_CHECK(sched.submit(cancel_job));
+    int cancel_received = 0;
+    for (;;) {
+        JobBatch b = cancel_job->take(std::chrono::milliseconds(100));
+        cancel_received += static_cast<int>(b.tokens.size());
+        if (cancel_received >= 2) sched.withdraw(cancel_job);
+        if (b.end) break;
+    }
+    SEPPIA_TEST_CHECK(cancel_received >= 2 && cancel_received < 40);
+    SEPPIA_TEST_CHECK(sched_engine.calls().back().finish == FinishReason::cancelled);
+    SEPPIA_TEST_CHECK(sched_engine.calls().back().cancelled);
+    SEPPIA_TEST_CHECK(sched_engine.live_stats().last_request.finish == FinishReason::cancelled);
+}
+
 }  // namespace
 
 int main() {
@@ -239,5 +335,6 @@ int main() {
         test_mid_run_cancel_token();
         test_close_fails_waiting_jobs();
         test_reused_tokens_atomic_publication();
+        test_finish_reason_separation();
     });
 }

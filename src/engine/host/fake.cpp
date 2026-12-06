@@ -137,6 +137,7 @@ GenerateStats FakeEngine::generate(
     int yielded = 0;
     FinishReason finish = FinishReason::stop;
     bool cancelled = false;
+    bool stopped = false;
     std::vector<int32_t> emitted;
     emitted.reserve(static_cast<std::size_t>(cap));
 
@@ -176,26 +177,27 @@ GenerateStats FakeEngine::generate(
                                                                        static_cast<std::size_t>(count)))
                                   : true;
             i = emit_end;
+            if (cancel.is_requested()) {
+                finish = FinishReason::cancelled;
+                cancelled = true;
+                break;
+            }
             if (hit_stop) {
                 finish = FinishReason::stop;
+                stopped = true;
                 break;
             }
             if (!more) {
                 if (yielded >= requested) {
                     finish = FinishReason::length;
                 } else {
-                    finish = FinishReason::cancelled;
-                    cancelled = true;
+                    finish = FinishReason::stop;
+                    stopped = true;
                 }
                 break;
             }
-            if (cancel.is_requested()) {
-                finish = FinishReason::cancelled;
-                cancelled = true;
-                break;
-            }
         }
-        if (!cancelled && finish == FinishReason::stop && i >= cap) {
+        if (!cancelled && !stopped && finish == FinishReason::stop && i >= cap) {
             if (cap == room && room < requested && room < static_cast<int>(output.size())) {
                 finish = FinishReason::ctx_limit;
             } else if (cap == requested && requested < static_cast<int>(output.size())) {

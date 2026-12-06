@@ -225,21 +225,14 @@ SpecStats Inkling2Runtime::run_spec_decode(
     }
 
     ++stats.generated_tokens;
-    const bool go_initial = !on_tokens || on_tokens(std::span<const int32_t>(&anchor, 1));
-    if (!go_initial || cancel.is_requested()) {
-        stats.finish = FinishReason::cancelled;
-        return stats;
-    }
-    if (is_stop_token(anchor, stop_ids)) {
-        stats.finish = FinishReason::stop;
-        return stats;
-    }
-    if (stats.generated_tokens >= max_new_tokens) {
-        stats.finish = FinishReason::length;
-        return stats;
-    }
-    if (start_pos >= cfg_.max_ctx_tokens) {
-        stats.finish = FinishReason::ctx_limit;
+    const bool anchor_stopped = on_tokens && !on_tokens(std::span<const int32_t>(&anchor, 1));
+    const bool anchor_cancelled = cancel.is_requested();
+    const bool anchor_stop = is_stop_token(anchor, stop_ids);
+    const bool anchor_len = (stats.generated_tokens >= max_new_tokens);
+    const bool anchor_ctx = (start_pos >= cfg_.max_ctx_tokens);
+    if (anchor_cancelled || anchor_stop || anchor_len || anchor_stopped || anchor_ctx) {
+        stats.finish =
+            finish_reason_of(anchor_cancelled, anchor_stop, anchor_len, anchor_stopped);
         return stats;
     }
     if (has_pen) {
@@ -497,13 +490,13 @@ SpecStats Inkling2Runtime::run_spec_decode(
             }
         }
 
-        const bool keep_going =
-            !on_tokens ||
-            on_tokens(std::span<const int32_t>(round_tokens.data(),
-                                               static_cast<std::size_t>(emit_n)));
-        const bool hit_cancel = !keep_going || cancel.is_requested();
+        const bool stopped_by_cb =
+            on_tokens &&
+            !on_tokens(std::span<const int32_t>(round_tokens.data(),
+                                                static_cast<std::size_t>(emit_n)));
+        const bool cancelled = cancel.is_requested();
         const bool hit_ctx = (pos + emit_n >= cfg_.max_ctx_tokens);
-        const bool terminal = hit_stop || hit_len || hit_cancel || hit_ctx;
+        const bool terminal = cancelled || hit_stop || hit_len || stopped_by_cb || hit_ctx;
 
         const uint16_t* taps_m = drafter.has_taps() ? scratch_->out(m).taps : nullptr;
         auto compact_tree_path = [&](int path_len) {
@@ -538,7 +531,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
             }
             pos = pos + keep_acc + 1;
             state_->length = pos;
-            stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
+            stats.finish = finish_reason_of(cancelled, hit_stop, hit_len, stopped_by_cb);
             break;
         }
 

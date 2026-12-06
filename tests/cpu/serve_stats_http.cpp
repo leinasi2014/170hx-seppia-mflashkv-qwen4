@@ -1191,6 +1191,163 @@ void test_http_prompt_cache_hit_usage() {
     }
 }
 
+void wait_until_idle(httplib::Client& cli) {
+    for (int i = 0; i < 200; ++i) {
+        const auto h = cli.Get("/health");
+        if (h != nullptr && h->status == 200) {
+            const Json j = Json::parse(h->body);
+            if (!j.at("running").get<bool>() && j.at("waiting").get<int>() == 0) return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    SEPPIA_TEST_CHECK(false);
+}
+
+void test_stats_last_request_finish_reasons() {
+    const text::ChatFormat fmt = make_qwen4_http_format();
+
+    {
+        FakeConfig cfg;
+        cfg.model_id = "qwen4-finish-telemetry";
+        cfg.max_ctx_tokens = 32768;
+        cfg.token_delay_s = 0.005;
+        cfg.chunk_tokens = 1;
+        cfg.responder = [&](const Prompt&) {
+            return fmt.tokenizer().encode("OK STOP trailing extra words<|im_end|>", true);
+        };
+
+        FakeEngine engine(std::move(cfg));
+        serve::ServerOptions opts;
+        opts.model_id = "qwen4-finish-telemetry";
+        serve::Server server(engine, fmt, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_read_timeout(5, 0);
+
+        log::clear_recent();
+        const Json eos_req = {
+            {"model", "qwen4-finish-telemetry"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "eos"}}})},
+            {"enable_thinking", false},
+            {"stream", false},
+        };
+        const auto eos_res = cli.Post("/v1/chat/completions", eos_req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(eos_res != nullptr && eos_res->status == 200);
+        const Json eos_j = Json::parse(eos_res->body);
+        SEPPIA_TEST_EQ(eos_j.at("choices")[0].at("finish_reason").get<std::string>(),
+                       std::string("stop"));
+        SEPPIA_TEST_EQ(eos_j.at("choices")[0].at("message").at("content").get<std::string>(),
+                       std::string("OK STOP trailing extra words"));
+        wait_until_idle(cli);
+        const auto eos_st = cli.Get("/v1/stats");
+        SEPPIA_TEST_CHECK(eos_st != nullptr && eos_st->status == 200);
+        const Json eos_lr = Json::parse(eos_st->body).at("last_request");
+        SEPPIA_TEST_EQ(eos_lr.at("finish").get<std::string>(), std::string("stop"));
+        const int full_tokens = eos_lr.at("generated_tokens").get<int>();
+        SEPPIA_TEST_CHECK(full_tokens > 10);
+
+        log::clear_recent();
+        const Json stop_str_req = {
+            {"model", "qwen4-finish-telemetry"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "stop string"}}})},
+            {"enable_thinking", false},
+            {"stop", Json::array({"STOP"})},
+            {"stream", true},
+        };
+        const auto stop_res = cli.Post("/v1/chat/completions", stop_str_req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(stop_res != nullptr && stop_res->status == 200);
+        const SseResult sse = parse_sse_response(stop_res->body);
+        SEPPIA_TEST_CHECK(sse.saw_done);
+        SEPPIA_TEST_EQ(sse.finish, std::string("stop"));
+        SEPPIA_TEST_EQ(sse.content, std::string("OK "));
+        wait_until_idle(cli);
+        const auto stop_st = cli.Get("/v1/stats");
+        SEPPIA_TEST_CHECK(stop_st != nullptr && stop_st->status == 200);
+        const Json stop_lr = Json::parse(stop_st->body).at("last_request");
+        SEPPIA_TEST_EQ(stop_lr.at("finish").get<std::string>(), std::string("stop"));
+        SEPPIA_TEST_CHECK(stop_lr.at("generated_tokens").get<int>() < full_tokens);
+        const auto stop_logs = cli.Get("/v1/logs");
+        SEPPIA_TEST_CHECK(stop_logs != nullptr && stop_logs->status == 200);
+        const Json stop_logs_j = Json::parse(stop_logs->body);
+        bool saw_chat_stop = false;
+        bool saw_cancel_log = false;
+        for (const auto& entry : stop_logs_j.at("logs")) {
+            const std::string msg = entry.at("msg").get<std::string>();
+            if (msg.starts_with("chat ") && msg.find("finish=stop") != std::string::npos) {
+                saw_chat_stop = true;
+            }
+            if (msg.starts_with("cancel ")) saw_cancel_log = true;
+        }
+        SEPPIA_TEST_CHECK(saw_chat_stop);
+        SEPPIA_TEST_CHECK(!saw_cancel_log);
+
+        const Json len_req = {
+            {"model", "qwen4-finish-telemetry"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "budget"}}})},
+            {"enable_thinking", false},
+            {"max_tokens", 4},
+            {"stream", false},
+        };
+        const auto len_res = cli.Post("/v1/chat/completions", len_req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(len_res != nullptr && len_res->status == 200);
+        SEPPIA_TEST_EQ(Json::parse(len_res->body).at("choices")[0].at("finish_reason").get<std::string>(),
+                       std::string("length"));
+        wait_until_idle(cli);
+        const auto len_st = cli.Get("/v1/stats");
+        SEPPIA_TEST_CHECK(len_st != nullptr && len_st->status == 200);
+        SEPPIA_TEST_EQ(Json::parse(len_st->body).at("last_request").at("finish").get<std::string>(),
+                       std::string("length"));
+
+        server.stop();
+    }
+
+    {
+        FakeConfig slow_cfg;
+        slow_cfg.model_id = "qwen4-cancel-telemetry";
+        slow_cfg.token_delay_s = 0.06;
+        slow_cfg.chunk_tokens = 1;
+        slow_cfg.responder = [&](const Prompt&) {
+            return fmt.tokenizer().encode("abcdefghijklmno<|im_end|>", true);
+        };
+        FakeEngine slow_engine(std::move(slow_cfg));
+        serve::ServerOptions topts;
+        topts.model_id = "qwen4-cancel-telemetry";
+        topts.request_timeout_s = 0.10;
+        serve::Server tserver(slow_engine, fmt, topts);
+        SEPPIA_TEST_CHECK(tserver.bind("127.0.0.1", 0));
+        tserver.start();
+        httplib::Client tcli("127.0.0.1", tserver.port());
+        tcli.set_read_timeout(5, 0);
+
+        log::clear_recent();
+        const Json req = {
+            {"model", "qwen4-cancel-telemetry"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "timeout"}}})},
+            {"stream", false},
+        };
+        const auto r504 = tcli.Post("/v1/chat/completions", req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(r504 != nullptr && r504->status == 504);
+        wait_until_idle(tcli);
+        const auto cancel_st = tcli.Get("/v1/stats");
+        SEPPIA_TEST_CHECK(cancel_st != nullptr && cancel_st->status == 200);
+        SEPPIA_TEST_EQ(Json::parse(cancel_st->body).at("last_request").at("finish").get<std::string>(),
+                       std::string("cancelled"));
+        const auto cancel_logs = tcli.Get("/v1/logs");
+        SEPPIA_TEST_CHECK(cancel_logs != nullptr && cancel_logs->status == 200);
+        const Json cancel_logs_j = Json::parse(cancel_logs->body);
+        bool saw_timeout_cancel = false;
+        for (const auto& entry : cancel_logs_j.at("logs")) {
+            const std::string msg = entry.at("msg").get<std::string>();
+            if (msg.starts_with("cancel ") && msg.find("reason=request_timeout") != std::string::npos) {
+                saw_timeout_cancel = true;
+            }
+        }
+        SEPPIA_TEST_CHECK(saw_timeout_cancel);
+        tserver.stop();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1202,5 +1359,6 @@ int main() {
         test_qwen4_openai_sampling_and_timeout();
         test_usage_cache_hit_json();
         test_http_prompt_cache_hit_usage();
+        test_stats_last_request_finish_reasons();
     });
 }

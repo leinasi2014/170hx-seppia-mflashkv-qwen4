@@ -229,27 +229,17 @@ SpecStats Qwen4Runtime::run_plain_decode(
         ++stats.generated_tokens;
         ++stats.rounds;
 
+        bool stopped_by_cb = false;
         if (on_tokens) {
             const std::array<int32_t, 1> emitted{tok};
-            if (!on_tokens(emitted)) {
-                stats.finish = FinishReason::cancelled;
-                break;
-            }
+            stopped_by_cb = !on_tokens(emitted);
         }
-        if (cancel.is_requested()) {
-            stats.finish = FinishReason::cancelled;
-            break;
-        }
-        if (is_stop_token(tok, stop_ids)) {
-            stats.finish = FinishReason::stop;
-            break;
-        }
-        if (step + 1 >= max_new_tokens) {
-            stats.finish = FinishReason::length;
-            break;
-        }
-        if (pos >= state_->max_ctx) {
-            stats.finish = FinishReason::ctx_limit;
+        const bool cancelled = cancel.is_requested();
+        const bool hit_stop = is_stop_token(tok, stop_ids);
+        const bool hit_len = (step + 1 >= max_new_tokens);
+        const bool hit_ctx = (pos >= state_->max_ctx);
+        if (cancelled || hit_stop || hit_len || stopped_by_cb || hit_ctx) {
+            stats.finish = finish_reason_of(cancelled, hit_stop, hit_len, stopped_by_cb);
             break;
         }
         if (pen.active()) {
@@ -320,31 +310,22 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
     int32_t anchor = sample_first(first_logits_dev);
     ++stats.generated_tokens;
+    bool anchor_stopped = false;
     if (on_tokens) {
         const std::array<int32_t, 1> emitted{anchor};
-        if (!on_tokens(emitted)) {
-            stats.finish = FinishReason::cancelled;
-            return stats;
-        }
+        anchor_stopped = !on_tokens(emitted);
     }
-    if (cancel.is_requested()) {
-        stats.finish = FinishReason::cancelled;
-        return stats;
-    }
-    if (is_stop_token(anchor, stop_ids)) {
-        stats.finish = FinishReason::stop;
-        return stats;
-    }
-    if (stats.generated_tokens >= max_new_tokens) {
-        stats.finish = FinishReason::length;
+    const bool anchor_cancelled = cancel.is_requested();
+    const bool anchor_stop = is_stop_token(anchor, stop_ids);
+    const bool anchor_len = (stats.generated_tokens >= max_new_tokens);
+    const bool anchor_ctx = (start_pos >= state_->max_ctx);
+    if (anchor_cancelled || anchor_stop || anchor_len || anchor_stopped || anchor_ctx) {
+        stats.finish =
+            finish_reason_of(anchor_cancelled, anchor_stop, anchor_len, anchor_stopped);
         return stats;
     }
 
     int pos = start_pos;
-    if (pos >= state_->max_ctx) {
-        stats.finish = FinishReason::ctx_limit;
-        return stats;
-    }
     if (pen.active()) {
         const std::array<int32_t, 1> rec{anchor};
         record_generated_tokens(*state_, model_.vocab_size, rec, hs);
@@ -412,20 +393,18 @@ SpecStats Qwen4Runtime::run_spec_decode(
             const int32_t next_tok = sample_first(logits);
             ++stats.generated_tokens;
             ++stats.rounds;
-            bool hit_cancel = false;
+            bool stopped_by_cb = false;
             if (on_tokens) {
                 const std::array<int32_t, 1> emitted{next_tok};
-                if (!on_tokens(emitted)) hit_cancel = true;
+                stopped_by_cb = !on_tokens(emitted);
             }
+            const bool cancelled = cancel.is_requested();
             const bool hit_stop = is_stop_token(next_tok, stop_ids);
             const bool hit_len = stats.generated_tokens >= max_new_tokens;
             const bool hit_ctx = pos >= state_->max_ctx;
-            if (hit_cancel || hit_stop || hit_len || hit_ctx || cancel.is_requested()) {
+            if (cancelled || hit_stop || hit_len || stopped_by_cb || hit_ctx) {
                 drafter.finish_round({}, nullptr, taps_dev, round_pos + 1, state_->head().stream.get());
-                if (hit_cancel || cancel.is_requested()) stats.finish = FinishReason::cancelled;
-                else if (hit_stop) stats.finish = FinishReason::stop;
-                else if (hit_len) stats.finish = FinishReason::length;
-                else stats.finish = FinishReason::ctx_limit;
+                stats.finish = finish_reason_of(cancelled, hit_stop, hit_len, stopped_by_cb);
                 break;
             }
             const std::array<int32_t, 1> verified{next_tok};
@@ -496,14 +475,12 @@ SpecStats Qwen4Runtime::run_spec_decode(
         state_->cur_pos = pos;
 
         const std::span<const int32_t> emit_span(committed.data(), static_cast<std::size_t>(emit_n));
-        bool hit_cancel = cancel.is_requested();
-        if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
-            hit_cancel = true;
-        }
-        if (!hit_cancel && cancel.is_requested()) hit_cancel = true;
+        const bool pre_cancelled = cancel.is_requested();
+        const bool stopped_by_cb = (on_tokens && !emit_span.empty() && !on_tokens(emit_span));
+        const bool cancelled = pre_cancelled || cancel.is_requested();
         const bool hit_len = stats.generated_tokens >= max_new_tokens;
         const bool hit_ctx = (round_pos + emit_n) >= state_->max_ctx;
-        const bool terminal = hit_cancel || hit_stop || hit_len || hit_ctx;
+        const bool terminal = cancelled || hit_stop || hit_len || stopped_by_cb || hit_ctx;
 
         if (terminal) {
             drafter.finish_round(
@@ -514,10 +491,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 const cuda::ScopedDevice guard(st.spec.device);
                 cuda::sync_download(st.stream.get());
             }
-            if (hit_cancel) stats.finish = FinishReason::cancelled;
-            else if (hit_stop) stats.finish = FinishReason::stop;
-            else if (hit_len) stats.finish = FinishReason::length;
-            else stats.finish = FinishReason::ctx_limit;
+            stats.finish = finish_reason_of(cancelled, hit_stop, hit_len, stopped_by_cb);
             break;
         }
 

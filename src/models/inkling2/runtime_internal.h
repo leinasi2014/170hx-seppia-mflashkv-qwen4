@@ -132,13 +132,6 @@ inline void hist_ptrs_for(const DecodeOut& out, const float* (&ptrs)[4]) noexcep
     ptrs[3] = out.hist_mlp;
 }
 
-inline FinishReason finish_reason_of(bool cancel, bool stop, bool len) noexcept {
-    return cancel ? FinishReason::cancelled
-           : stop ? FinishReason::stop
-           : len  ? FinishReason::length
-                  : FinishReason::ctx_limit;
-}
-
 inline uint32_t* measure_counter_sentinel() noexcept {
     static uint32_t dummy = 0;
     return &dummy;

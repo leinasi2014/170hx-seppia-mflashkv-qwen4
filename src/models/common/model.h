@@ -101,6 +101,15 @@ struct SpecStats {
     FinishReason finish = FinishReason::stop;
 };
 
+constexpr FinishReason finish_reason_of(bool cancelled, bool hit_stop, bool hit_len,
+                                        bool stopped_by_cb) noexcept {
+    if (cancelled) return FinishReason::cancelled;
+    if (hit_stop) return FinishReason::stop;
+    if (hit_len) return FinishReason::length;
+    if (stopped_by_cb) return FinishReason::stop;
+    return FinishReason::ctx_limit;
+}
+
 class ModelRuntime {
   public:
     virtual ~ModelRuntime() = default;

@@ -150,21 +150,13 @@ SpecStats Inkling2Runtime::run_plain_decode_forced(
             tok = sample_host_token(eff_logits, sp, rng, host_blk, dev_blk, chain_done_[0], s);
         }
         ++stats.generated_tokens;
-        const bool keep_going = !on_tokens || on_tokens(std::span<const int32_t>(&tok, 1));
-        if (!keep_going || cancel.is_requested()) {
-            stats.finish = FinishReason::cancelled;
-            break;
-        }
-        if (is_stop_token(tok, stop_ids)) {
-            stats.finish = FinishReason::stop;
-            break;
-        }
-        if (stats.generated_tokens >= max_new_tokens) {
-            stats.finish = FinishReason::length;
-            break;
-        }
-        if (pos >= cfg_.max_ctx_tokens) {
-            stats.finish = FinishReason::ctx_limit;
+        const bool stopped_by_cb = on_tokens && !on_tokens(std::span<const int32_t>(&tok, 1));
+        const bool cancelled = cancel.is_requested();
+        const bool hit_stop = is_stop_token(tok, stop_ids);
+        const bool hit_len = (stats.generated_tokens >= max_new_tokens);
+        const bool hit_ctx = (pos >= cfg_.max_ctx_tokens);
+        if (cancelled || hit_stop || hit_len || stopped_by_cb || hit_ctx) {
+            stats.finish = finish_reason_of(cancelled, hit_stop, hit_len, stopped_by_cb);
             break;
         }
         if (pen.active()) {
@@ -246,20 +238,20 @@ SpecStats Inkling2Runtime::run_plain_decode(
         const int32_t tok = static_cast<const volatile int32_t*>(host_blk->chain_tokens)[slot];
         ++stats.generated_tokens;
 
-        const bool keep_going = !on_tokens || on_tokens(std::span<const int32_t>(&tok, 1));
+        const bool stopped_by_cb = on_tokens && !on_tokens(std::span<const int32_t>(&tok, 1));
+        const bool cancelled = cancel.is_requested();
         const bool hit_stop = is_stop_token(tok, stop_ids);
         const bool hit_len = (stats.generated_tokens >= max_new_tokens);
-        const bool hit_cancel = !keep_going || cancel.is_requested();
         const bool hit_ctx = (pos >= cfg_.max_ctx_tokens);
 
-        if (hit_cancel || hit_stop || hit_len || hit_ctx) {
+        if (cancelled || hit_stop || hit_len || stopped_by_cb || hit_ctx) {
             if (inflight_step) {
                 ctrl::chain_undo(state_->control_ptrs(),
                                  scratch_->undo[static_cast<std::size_t>(inflight_pos & 1)],
                                  inflight_pos, s);
                 inflight_step = false;
             }
-            stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
+            stats.finish = finish_reason_of(cancelled, hit_stop, hit_len, stopped_by_cb);
             state_->length = pos;
             break;
         }

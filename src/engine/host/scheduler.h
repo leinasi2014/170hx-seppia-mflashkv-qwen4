@@ -42,6 +42,8 @@ class Job {
     const Sampling sampling;
     const Clock::time_point submitted_at;
 
+    void stop() noexcept { stop_.store(true, std::memory_order_release); }
+    bool is_stopped() const noexcept { return stop_.load(std::memory_order_acquire); }
     void cancel() noexcept { cancel_.store(true, std::memory_order_release); }
     bool is_cancelled() const noexcept { return cancel_.load(std::memory_order_acquire); }
     CancelToken cancel_token() const noexcept { return CancelToken{&cancel_}; }
@@ -60,6 +62,7 @@ class Job {
     void fail(std::string message);
     void finish();
 
+    std::atomic<bool> stop_{false};
     std::atomic<bool> cancel_{false};
     std::atomic<int> reused_tokens_{0};
     mutable std::mutex mu_;
