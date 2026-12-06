@@ -11,7 +11,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -65,6 +68,51 @@ void write_kv_u32_arr(std::vector<std::byte>& buf, std::string_view k,
     write_u32(buf, 4u);
     write_u64(buf, static_cast<uint64_t>(vals.size()));
     for (uint32_t v : vals) write_u32(buf, v);
+}
+
+void write_kv_u64_arr(std::vector<std::byte>& buf, std::string_view k,
+                      std::span<const uint64_t> vals) {
+    write_gguf_str(buf, k);
+    write_u32(buf, 9u);
+    write_u32(buf, 10u);
+    write_u64(buf, static_cast<uint64_t>(vals.size()));
+    for (uint64_t v : vals) write_u64(buf, v);
+}
+
+void write_kv_i64_arr(std::vector<std::byte>& buf, std::string_view k,
+                      std::span<const int64_t> vals) {
+    write_gguf_str(buf, k);
+    write_u32(buf, 9u);
+    write_u32(buf, 11u);
+    write_u64(buf, static_cast<uint64_t>(vals.size()));
+    for (int64_t v : vals) write_u64(buf, static_cast<uint64_t>(v));
+}
+
+void write_ple_meta_gguf(const std::filesystem::path& path, std::span<const uint64_t> offs,
+                         std::span<const uint64_t> vocs, bool signed_i64 = false) {
+    std::vector<std::byte> buf;
+    const char magic[5] = "GGUF";
+    buf.insert(buf.end(), reinterpret_cast<const std::byte*>(magic),
+               reinterpret_cast<const std::byte*>(magic) + 4);
+    write_u32(buf, 3u);
+    write_u64(buf, 0u);
+    write_u64(buf, 3u);
+
+    write_kv_str(buf, "general.architecture", "qwen4exp");
+    if (signed_i64) {
+        std::vector<int64_t> ioffs(offs.size()), ivocs(vocs.size());
+        for (std::size_t i = 0; i < offs.size(); ++i) ioffs[i] = static_cast<int64_t>(offs[i]);
+        for (std::size_t i = 0; i < vocs.size(); ++i) ivocs[i] = static_cast<int64_t>(vocs[i]);
+        write_kv_i64_arr(buf, "qwen4exp.ple.head_offsets", ioffs);
+        write_kv_i64_arr(buf, "qwen4exp.ple.head_vocab_sizes", ivocs);
+    } else {
+        write_kv_u64_arr(buf, "qwen4exp.ple.head_offsets", offs);
+        write_kv_u64_arr(buf, "qwen4exp.ple.head_vocab_sizes", vocs);
+    }
+
+    while ((buf.size() % 32) != 0) buf.push_back(std::byte{0});
+    std::ofstream f(path, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
 }
 
 void write_synthetic_qwen4_gguf(const std::filesystem::path& path) {
@@ -304,7 +352,13 @@ void test_ple_host_table_gather_and_pretouch() {
 
     const checkpoint::Bundle bundle(tmp.path());
     const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
-    const q4::PleParams pp = q4::PleParams::from_config(cfg);
+    q4::PleParams pp = q4::PleParams::from_config(cfg);
+    for (int h = 0; h < pp.n_heads; ++h) {
+        pp.head_offsets[static_cast<std::size_t>(h)] = static_cast<uint32_t>(h * 2);
+        pp.head_vocab_sizes[static_cast<std::size_t>(h)] = 2u;
+    }
+    pp.total_rows = k_rows;
+
     q4::PleHostTable table;
     SEPPIA_TEST_CHECK(table.load_from_bundle(pp, bundle));
     SEPPIA_TEST_EQ(table.total_rows(), uint64_t{k_rows});
@@ -321,6 +375,117 @@ void test_ple_host_table_gather_and_pretouch() {
             SEPPIA_TEST_EQ(gathered[i * k_cols + c], expect);
         }
     }
+
+    q4::PleParams oob_pp = pp;
+    oob_pp.head_offsets[15] = 31u;
+    oob_pp.head_vocab_sizes[15] = 2u;
+    q4::PleHostTable bad_table;
+    SEPPIA_TEST_THROWS((void)bad_table.load_from_bundle(oob_pp, bundle), std::runtime_error);
+    SEPPIA_TEST_CHECK(!bad_table.loaded());
+
+    const q4::PleParams huge_pp = q4::PleParams::from_config(cfg);
+    SEPPIA_TEST_THROWS((void)bad_table.load_from_bundle(huge_pp, bundle), std::runtime_error);
+    SEPPIA_TEST_CHECK(!bad_table.loaded());
+
+    std::vector<int32_t> mt_ids(2048, 0);
+    for (std::size_t i = 0; i < mt_ids.size(); ++i) {
+        mt_ids[i] = static_cast<int32_t>(i % k_rows);
+    }
+    std::vector<uint16_t> mt_out(mt_ids.size() * k_cols, 0);
+    table.gather_rows_raw(mt_ids, reinterpret_cast<std::byte*>(mt_out.data()));
+    SEPPIA_TEST_EQ(mt_out[1500 * k_cols + 7], static_cast<uint16_t>(((1500 % k_rows) << 8) | 7));
+
+    mt_ids[1500] = k_rows;
+    SEPPIA_TEST_THROWS(table.gather_rows_raw(mt_ids, reinterpret_cast<std::byte*>(mt_out.data())),
+                       std::runtime_error);
+    mt_ids[1500] = -1;
+    SEPPIA_TEST_THROWS(table.gather_rows_raw(mt_ids, reinterpret_cast<std::byte*>(mt_out.data())),
+                       std::runtime_error);
+    mt_ids[1500] = 0;
+    mt_ids[10] = k_rows + 5;
+    SEPPIA_TEST_THROWS(table.gather_rows_raw(mt_ids, reinterpret_cast<std::byte*>(mt_out.data())),
+                       std::runtime_error);
+}
+
+void test_ple_malformed_metadata_rejected() {
+    const seppia::test::TempDir tmp("seppia_ple_malformed");
+    const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
+
+    auto make_valid = [] {
+        std::array<uint64_t, 16> offs{};
+        std::array<uint64_t, 16> vocs{};
+        for (std::size_t h = 0; h < 16; ++h) {
+            offs[h] = h * 4ULL;
+            vocs[h] = 4ULL;
+        }
+        return std::pair{offs, vocs};
+    };
+
+    {
+        auto [offs, vocs] = make_valid();
+        const auto p = tmp.child("valid.gguf");
+        write_ple_meta_gguf(p, offs, vocs);
+        const checkpoint::Bundle b(p);
+        const q4::PleParams pp = q4::PleParams::from_bundle(cfg, b);
+        SEPPIA_TEST_EQ(pp.total_rows, 64ULL);
+        SEPPIA_TEST_EQ(pp.head_offsets[15], 60u);
+        SEPPIA_TEST_EQ(pp.head_vocab_sizes[15], 4u);
+    }
+
+    {
+        auto [offs, vocs] = make_valid();
+        vocs[3] = 0ULL;
+        const auto p = tmp.child("zero_vocab.gguf");
+        write_ple_meta_gguf(p, offs, vocs);
+        const checkpoint::Bundle b(p);
+        SEPPIA_TEST_THROWS((void)q4::PleParams::from_bundle(cfg, b), std::runtime_error);
+    }
+
+    {
+        auto [offs, vocs] = make_valid();
+        vocs[0] = uint64_t{1} << 32;
+        const auto p = tmp.child("narrow_zero_vocab.gguf");
+        write_ple_meta_gguf(p, offs, vocs);
+        const checkpoint::Bundle b(p);
+        SEPPIA_TEST_THROWS((void)q4::PleParams::from_bundle(cfg, b), std::runtime_error);
+    }
+
+    {
+        auto [offs, vocs] = make_valid();
+        offs[2] = static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) - 8ULL;
+        vocs[2] = 32ULL;
+        const auto p = tmp.child("i32_range_overflow.gguf");
+        write_ple_meta_gguf(p, offs, vocs);
+        const checkpoint::Bundle b(p);
+        SEPPIA_TEST_THROWS((void)q4::PleParams::from_bundle(cfg, b), std::runtime_error);
+    }
+
+    {
+        auto [offs, vocs] = make_valid();
+        offs[5] = std::numeric_limits<uint64_t>::max() - 4ULL;
+        vocs[5] = 16ULL;
+        const auto p = tmp.child("u64_add_overflow.gguf");
+        write_ple_meta_gguf(p, offs, vocs);
+        const checkpoint::Bundle b(p);
+        SEPPIA_TEST_THROWS((void)q4::PleParams::from_bundle(cfg, b), std::runtime_error);
+    }
+
+    {
+        auto [offs, vocs] = make_valid();
+        offs[1] = static_cast<uint64_t>(int64_t{-1});
+        const auto p = tmp.child("neg_offset.gguf");
+        write_ple_meta_gguf(p, offs, vocs, true);
+        const checkpoint::Bundle b(p);
+        SEPPIA_TEST_THROWS((void)q4::PleParams::from_bundle(cfg, b), std::runtime_error);
+    }
+
+    {
+        q4::PleParams bad = q4::PleParams::from_config(cfg);
+        bad.head_vocab_sizes[0] = 0u;
+        const std::array<int32_t, 2> toks{10, 20};
+        std::array<int32_t, 32> rows{};
+        SEPPIA_TEST_THROWS(q4::hash_tokens(bad, toks, {}, rows), std::runtime_error);
+    }
 }
 
 }  // namespace
@@ -330,6 +495,7 @@ int main() {
     test_layer_pattern();
     test_ple_hash_parity();
     test_ple_host_table_gather_and_pretouch();
+    test_ple_malformed_metadata_rejected();
     test_memory_math_and_profiles();
     return 0;
 }

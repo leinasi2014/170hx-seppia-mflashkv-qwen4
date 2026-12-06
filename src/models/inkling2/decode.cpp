@@ -151,7 +151,7 @@ SpecStats Inkling2Runtime::run_plain_decode_forced(
         }
         ++stats.generated_tokens;
         const bool keep_going = !on_tokens || on_tokens(std::span<const int32_t>(&tok, 1));
-        if (!keep_going) {
+        if (!keep_going || cancel.is_requested()) {
             stats.finish = FinishReason::cancelled;
             break;
         }
@@ -174,6 +174,8 @@ SpecStats Inkling2Runtime::run_plain_decode_forced(
         ++pos;
         state_->length = pos;
     }
+    stats.materialized_tokens = pos - start_pos;
+    stats.drafter_synced = (stats.materialized_tokens == 0);
     return stats;
 }
 
@@ -275,6 +277,8 @@ SpecStats Inkling2Runtime::run_plain_decode(
         }
     }
 
+    stats.materialized_tokens = pos - start_pos;
+    stats.drafter_synced = (stats.materialized_tokens == 0);
     return stats;
 }
 

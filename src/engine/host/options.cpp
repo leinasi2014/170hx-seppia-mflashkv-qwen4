@@ -3,7 +3,9 @@
 #include "core/host/os.h"
 #include "core/host/parse.h"
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -306,6 +308,23 @@ ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts)
     const weights::Policy policy =
         weights::resolve(profile.precision.dense, profile.is_embed_host, options.weight_overrides);
     return ResolvedOptions{options, profile, policy};
+}
+
+DecodePlan plan_decode(int prompt_tokens, int max_ctx, int max_new_tokens,
+                       std::size_t forced_tokens, bool has_drafter) noexcept {
+    int budget = std::max(0, max_new_tokens);
+    if (forced_tokens > 0) {
+        const int forced_cap =
+            forced_tokens > static_cast<std::size_t>(std::numeric_limits<int>::max())
+                ? std::numeric_limits<int>::max()
+                : static_cast<int>(forced_tokens);
+        budget = std::min(budget, forced_cap);
+    }
+    const int ctx_budget = std::max(0, max_ctx - prompt_tokens);
+    const bool hit_ctx_cap = budget > ctx_budget;
+    if (hit_ctx_cap) budget = ctx_budget;
+    const bool use_spec = has_drafter && budget > 1;
+    return DecodePlan{budget, hit_ctx_cap, use_spec};
 }
 
 }  // namespace seppia

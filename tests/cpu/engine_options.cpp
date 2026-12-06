@@ -3,6 +3,7 @@
 #include "engine/host/options.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -391,6 +392,47 @@ void test_multi_device_options() {
     }
 }
 
+void test_decode_plan_monotonic() {
+    constexpr int k_ctx = 1024;
+    int prev_budget = k_ctx;
+    for (int rem = 12; rem >= 1; --rem) {
+        const int prompt_tokens = k_ctx - rem;
+        const DecodePlan p = plan_decode(prompt_tokens, k_ctx, 100, 0, true);
+        SEPPIA_TEST_EQ(p.budget, rem);
+        SEPPIA_TEST_CHECK(p.hit_ctx_cap);
+        SEPPIA_TEST_EQ(p.use_spec, rem > 1);
+        SEPPIA_TEST_CHECK(p.budget < prev_budget);
+        prev_budget = p.budget;
+
+        if (p.use_spec) {
+            const int rem_ctx = k_ctx - prompt_tokens;
+            const int rem_gen = p.budget - 1;
+            const int max_k = std::min({7, rem_ctx - 1, rem_gen - 1});
+            SEPPIA_TEST_CHECK(max_k >= 0);
+            SEPPIA_TEST_CHECK(prompt_tokens + max_k + 1 <= k_ctx);
+        }
+    }
+
+    const DecodePlan exact = plan_decode(k_ctx - 9, k_ctx, 9, 0, true);
+    SEPPIA_TEST_EQ(exact.budget, 9);
+    SEPPIA_TEST_CHECK(!exact.hit_ctx_cap);
+    SEPPIA_TEST_CHECK(exact.use_spec);
+
+    const DecodePlan forced = plan_decode(64, k_ctx, 32, 5, true);
+    SEPPIA_TEST_EQ(forced.budget, 5);
+    SEPPIA_TEST_CHECK(!forced.hit_ctx_cap);
+    SEPPIA_TEST_CHECK(forced.use_spec);
+
+    const DecodePlan forced_one = plan_decode(64, k_ctx, 32, 1, true);
+    SEPPIA_TEST_EQ(forced_one.budget, 1);
+    SEPPIA_TEST_CHECK(!forced_one.use_spec);
+
+    const DecodePlan zero = plan_decode(64, k_ctx, 0, 0, true);
+    SEPPIA_TEST_EQ(zero.budget, 0);
+    SEPPIA_TEST_CHECK(!zero.hit_ctx_cap);
+    SEPPIA_TEST_CHECK(!zero.use_spec);
+}
+
 int main() {
     return seppia::test::run("engine_options", [] {
         test_ctx_and_budget_parsers();
@@ -398,5 +440,6 @@ int main() {
         test_validation_and_resolve();
         test_cli_quant_flags();
         test_multi_device_options();
+        test_decode_plan_monotonic();
     });
 }

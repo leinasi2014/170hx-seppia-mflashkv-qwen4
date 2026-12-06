@@ -165,6 +165,15 @@ struct CheckpointMeta {
 };
 static_assert(std::is_trivially_copyable_v<CheckpointMeta>);
 
+inline constexpr int k_input_stage_slots = 16;
+
+struct alignas(64) InputStageSlot {
+    int32_t tokens[k_max_decode_m]{};
+    int64_t pos[2]{};
+};
+static_assert(std::is_trivially_copyable_v<InputStageSlot>);
+static_assert(sizeof(InputStageSlot) == 64);
+
 struct GraphKey {
     int m = 1;
     int part = 0;
@@ -243,6 +252,8 @@ struct StageState {
     std::size_t ckpt_bytes = 0;
 
     cuda::Arena fixed_io_arena;
+    std::array<cuda::Event, k_input_stage_slots> input_h2d_done;
+    std::array<bool, k_input_stage_slots> input_h2d_in_flight{};
     int32_t* dev_tokens = nullptr;
     int64_t* dev_pos = nullptr;
     __nv_bfloat16* dev_embed_stage = nullptr;
@@ -336,8 +347,8 @@ struct State {
     } ple_pretouch;
 
     cuda::PinnedHost io_pinned;
-    int32_t* host_tokens_pinned = nullptr;
-    int64_t* host_pos_pinned = nullptr;
+    InputStageSlot* host_input_ring_pinned = nullptr;
+    int input_ring_slot = 0;
     int32_t* host_out_token_pinned = nullptr;
     kernels::head::AcceptResult* host_accept_pinned = nullptr;
     int32_t* host_draft_count_pinned = nullptr;

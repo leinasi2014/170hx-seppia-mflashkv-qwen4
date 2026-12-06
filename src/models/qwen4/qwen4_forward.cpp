@@ -454,7 +454,10 @@ void State::PlePretouchWorker::submit(const PleHostTable* tbl, std::span<const i
                         local_rows.swap(rows);
                     }
                     if (cur_tbl != nullptr && !local_rows.empty()) {
-                        cur_tbl->gather_rows_raw(local_rows, nullptr);
+                        try {
+                            cur_tbl->gather_rows_raw(local_rows, nullptr);
+                        } catch (...) {
+                        }
                     }
                     {
                         std::lock_guard<std::mutex> lk(mu);
@@ -1709,14 +1712,19 @@ void Qwen4Runtime::run_decode_segment(StageState& st, int seg_index, const Decod
     };
     if (!use_graph) {
         emit();
-        return;
+    } else {
+        const GraphKey key{m, seg_index, record_snapshots, sparse_qsa, seg_qsa_bucket};
+        const auto r = model::capture_or_replay(*st.graphs, key, st.stream.get(), emit);
+        if (r.status == model::GraphReplay::fallback) {
+            emit();
+            graph_ok = false;
+            if (graph_err == nullptr) graph_err = r.error ? r.error : "capture_fallback";
+        }
     }
-    const GraphKey key{m, seg_index, record_snapshots, sparse_qsa, seg_qsa_bucket};
-    const auto r = model::capture_or_replay(*st.graphs, key, st.stream.get(), emit);
-    if (r.status == model::GraphReplay::fallback) {
-        emit();
-        graph_ok = false;
-        if (graph_err == nullptr) graph_err = r.error ? r.error : "capture_fallback";
+    if (state_->has_ple && st.front && seg.begin <= model_.ple_layer_idx &&
+        model_.ple_layer_idx < seg.end) {
+        st.ple_consumed_event.record(st.stream.get());
+        st.ple_dev_in_use = true;
     }
 }
 

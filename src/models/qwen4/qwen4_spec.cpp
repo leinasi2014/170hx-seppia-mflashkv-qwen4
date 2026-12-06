@@ -89,24 +89,39 @@ void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
     SEPPIA_CHECK(position >= 0 && position + m <= state_->max_ctx,
                  "qwen4::set_inputs: position exceeds max_ctx_tokens");
 
-    for (int i = 0; i < m; ++i) {
-        state_->last_set_tokens[static_cast<std::size_t>(i)] = tokens[static_cast<std::size_t>(i)];
-        state_->host_tokens_pinned[i] = tokens[static_cast<std::size_t>(i)];
+    const auto slot_idx = static_cast<std::size_t>(state_->input_ring_slot);
+    state_->input_ring_slot = (state_->input_ring_slot + 1) % k_input_stage_slots;
+
+    for (StageState& st : state_->stages) {
+        if (!st.input_h2d_in_flight[slot_idx]) continue;
+        const cuda::ScopedDevice guard(st.spec.device);
+        if (!st.input_h2d_done[slot_idx].query()) st.input_h2d_done[slot_idx].sync();
+        st.input_h2d_in_flight[slot_idx] = false;
     }
-    state_->host_pos_pinned[0] = static_cast<int64_t>(position);
-    state_->host_pos_pinned[1] = static_cast<int64_t>(position) + state_->rope_pos_delta;
+
+    InputStageSlot& slot = state_->host_input_ring_pinned[slot_idx];
+    for (int i = 0; i < m; ++i) {
+        const int32_t tok = tokens[static_cast<std::size_t>(i)];
+        state_->last_set_tokens[static_cast<std::size_t>(i)] = tok;
+        slot.tokens[i] = tok;
+    }
+    slot.pos[0] = static_cast<int64_t>(position);
+    slot.pos[1] = static_cast<int64_t>(position) + state_->rope_pos_delta;
     state_->last_set_m = m;
     state_->cur_pos = position;
 
     for (StageState& st : state_->stages) {
         const cuda::ScopedDevice guard(st.spec.device);
+        const Stream s = st.stream.get();
         if (st.front) {
-            CUDA_CHECK(cudaMemcpyAsync(st.dev_tokens, state_->host_tokens_pinned,
+            CUDA_CHECK(cudaMemcpyAsync(st.dev_tokens, slot.tokens,
                                        static_cast<std::size_t>(m) * sizeof(int32_t),
-                                       cudaMemcpyHostToDevice, st.stream.get()));
+                                       cudaMemcpyHostToDevice, s));
         }
-        CUDA_CHECK(cudaMemcpyAsync(st.dev_pos, state_->host_pos_pinned, 2 * sizeof(int64_t),
-                                   cudaMemcpyHostToDevice, st.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(st.dev_pos, slot.pos, 2 * sizeof(int64_t),
+                                   cudaMemcpyHostToDevice, s));
+        st.input_h2d_done[slot_idx].record(s);
+        st.input_h2d_in_flight[slot_idx] = true;
     }
 }
 
@@ -164,6 +179,10 @@ SpecStats Qwen4Runtime::run_plain_decode(
         stats.finish = FinishReason::length;
         return stats;
     }
+    if (cancel.is_requested()) {
+        stats.finish = FinishReason::cancelled;
+        return stats;
+    }
 
     const cuda::ScopedDevice head_guard(state_->head().spec.device);
     const Stream hs = state_->head().stream.get();
@@ -217,6 +236,10 @@ SpecStats Qwen4Runtime::run_plain_decode(
                 break;
             }
         }
+        if (cancel.is_requested()) {
+            stats.finish = FinishReason::cancelled;
+            break;
+        }
         if (is_stop_token(tok, stop_ids)) {
             stats.finish = FinishReason::stop;
             break;
@@ -237,6 +260,8 @@ SpecStats Qwen4Runtime::run_plain_decode(
         ++pos;
     }
 
+    stats.materialized_tokens = pos - start_pos;
+    stats.drafter_synced = (stats.materialized_tokens == 0);
     return stats;
 }
 
@@ -256,6 +281,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
     SpecStats stats{};
     if (max_new_tokens <= 0) {
         stats.finish = FinishReason::length;
+        return stats;
+    }
+    if (cancel.is_requested()) {
+        stats.finish = FinishReason::cancelled;
         return stats;
     }
 
@@ -298,6 +327,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
             return stats;
         }
     }
+    if (cancel.is_requested()) {
+        stats.finish = FinishReason::cancelled;
+        return stats;
+    }
     if (is_stop_token(anchor, stop_ids)) {
         stats.finish = FinishReason::stop;
         return stats;
@@ -331,10 +364,12 @@ SpecStats Qwen4Runtime::run_spec_decode(
     while (stats.generated_tokens < max_new_tokens) {
         if (cancel.is_requested()) {
             stats.finish = FinishReason::cancelled;
+            if (pos > start_pos) stats.drafter_synced = false;
             break;
         }
         if (pos >= state_->max_ctx) {
             stats.finish = FinishReason::ctx_limit;
+            if (pos > start_pos) stats.drafter_synced = false;
             break;
         }
 
@@ -465,6 +500,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
             hit_cancel = true;
         }
+        if (!hit_cancel && cancel.is_requested()) hit_cancel = true;
         const bool hit_len = stats.generated_tokens >= max_new_tokens;
         const bool hit_ctx = (round_pos + emit_n) >= state_->max_ctx;
         const bool terminal = hit_cancel || hit_stop || hit_len || hit_ctx;
@@ -497,6 +533,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             nullptr, taps_dev, round_pos + 1, sampler.params.temperature, next_draft_seed(), hs);
     }
 
+    stats.materialized_tokens = pos - start_pos;
     return stats;
 }
 

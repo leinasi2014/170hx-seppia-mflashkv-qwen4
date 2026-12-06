@@ -2,6 +2,7 @@
 
 #include "core/cuda/check.h"
 #include "core/cuda/peer.h"
+#include "core/host/check.h"
 #include "core/host/math.h"
 #include "core/host/perf.h"
 #include "engine/cuda/session.h"
@@ -29,6 +30,7 @@ namespace seppia {
 namespace {
 
 constexpr std::size_t k_auto_fit_margin_bytes = std::size_t{320} << 20;
+constexpr std::size_t k_vision_fit_margin_bytes = std::size_t{256} << 20;
 constexpr int k_image_tile_px = 40;
 
 double seconds_since(std::chrono::steady_clock::time_point t0) noexcept {
@@ -188,8 +190,10 @@ class LiveEngine final : public Engine {
             fit_model.indexer_head_dim > 0) {
             fit_model.indexer_head_dim *= static_cast<int>(shares.size());
         }
-        runtime_->finalize_ctx_and_graphs(fit_ctx_or_throw(
-            fit_profile, k_auto_fit_margin_bytes, "open_engine", fit_model, shares));
+        const std::size_t fit_margin =
+            k_auto_fit_margin_bytes + (runtime_->has_vision() ? k_vision_fit_margin_bytes : 0);
+        runtime_->finalize_ctx_and_graphs(
+            fit_ctx_or_throw(fit_profile, fit_margin, "open_engine", fit_model, shares));
 
         const weights::Policy& resolved_policy = runtime_->resolved_policy();
         gpu::Precision precision = resolved.profile.precision;
@@ -318,20 +322,12 @@ class LiveEngine final : public Engine {
                                         " tokens does not fit max_ctx " + std::to_string(max_ctx));
         }
 
-        int budget = max_new_tokens;
-        if (!sampling.forced.empty()) {
-            budget = std::min(budget, static_cast<int>(sampling.forced.size()));
-        }
-
-        int verify_reserve = 0;
-        if (drafter_ != nullptr && !runtime_->verify_widths().empty()) {
-            verify_reserve = *std::max_element(runtime_->verify_widths().begin(),
-                                               runtime_->verify_widths().end());
-        }
-        const bool use_spec = drafter_ != nullptr && (prompt_tokens + verify_reserve < max_ctx);
-        const int ctx_budget = max_ctx - prompt_tokens - (use_spec ? verify_reserve : 0);
-        const bool hit_ctx_cap = budget > ctx_budget;
-        if (hit_ctx_cap) budget = std::max(0, ctx_budget);
+        const DecodePlan plan =
+            plan_decode(prompt_tokens, max_ctx, max_new_tokens, sampling.forced.size(),
+                        drafter_ != nullptr);
+        const int budget = plan.budget;
+        const bool hit_ctx_cap = plan.hit_ctx_cap;
+        const bool use_spec = plan.use_spec;
 
         GenerateStats stats{};
         stats.prompt_tokens = prompt_tokens;
@@ -401,9 +397,11 @@ class LiveEngine final : public Engine {
                                ? FinishReason::ctx_limit
                                : dec.finish;
 
-            const std::size_t materialized = generated.empty() ? 0 : generated.size() - 1;
-            const bool drafter_synced =
-                drafter_ == nullptr || use_spec || materialized == 0;
+            SEPPIA_CHECK(dec.materialized_tokens >= 0 &&
+                             static_cast<std::size_t>(dec.materialized_tokens) <= generated.size(),
+                         "LiveEngine::generate: materialized_tokens out of range");
+            const auto materialized = static_cast<std::size_t>(dec.materialized_tokens);
+            const bool drafter_synced = (drafter_ == nullptr) || dec.drafter_synced;
             session_->note_decoded(std::span<const int32_t>(generated.data(), materialized),
                                    drafter_synced);
             finalize_request_metrics(stats);

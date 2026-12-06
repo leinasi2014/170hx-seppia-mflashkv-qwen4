@@ -265,11 +265,13 @@ SpecStats Inkling2Runtime::run_spec_decode(
     for (;;) {
         if (cancel.is_requested()) {
             stats.finish = FinishReason::cancelled;
+            if (pos > start_pos) stats.drafter_synced = false;
             break;
         }
         const int rem_ctx = cfg_.max_ctx_tokens - pos;
         if (rem_ctx <= 0) {
             stats.finish = FinishReason::ctx_limit;
+            if (pos > start_pos) stats.drafter_synced = false;
             break;
         }
 
@@ -534,7 +536,8 @@ SpecStats Inkling2Runtime::run_spec_decode(
                                              static_cast<std::size_t>(keep_acc)),
                     keep_acc > 0 ? dev_blk->verified_tokens : nullptr, taps_m, pos + 1, s);
             }
-            state_->length = pos + keep_acc + 1;
+            pos = pos + keep_acc + 1;
+            state_->length = pos;
             stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
             break;
         }
@@ -565,6 +568,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
         anchor = bonus;
     }
 
+    stats.materialized_tokens = pos - start_pos;
     return stats;
 }
 

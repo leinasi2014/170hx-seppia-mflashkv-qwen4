@@ -94,8 +94,10 @@ struct PrefillResult {
 
 struct SpecStats {
     int generated_tokens = 0;
+    int materialized_tokens = 0;
     int rounds = 0;
     int accepted_tokens = 0;
+    bool drafter_synced = true;
     FinishReason finish = FinishReason::stop;
 };
 

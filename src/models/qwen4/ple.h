@@ -36,7 +36,7 @@ struct PleParams {
 uint64_t splitmix64(uint64_t value) noexcept;
 
 void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,
-                 std::span<const int32_t> prev_tokens, std::span<int32_t> out_rows) noexcept;
+                 std::span<const int32_t> prev_tokens, std::span<int32_t> out_rows);
 
 std::size_t storage_row_bytes(weights::Storage storage, int cols);
 

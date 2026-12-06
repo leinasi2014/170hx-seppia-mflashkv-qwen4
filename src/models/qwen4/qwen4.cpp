@@ -415,6 +415,13 @@ void Qwen4Runtime::bind_drafter(draft::Drafter* drafter) {
 
 void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
     const cuda::ScopedDevice guard(st.spec.device);
+    for (std::size_t i = 0; i < st.input_h2d_done.size(); ++i) {
+        if (st.input_h2d_in_flight[i] && st.input_h2d_done[i]) {
+            st.input_h2d_done[i].sync();
+        }
+        st.input_h2d_done[i] = cuda::Event::create();
+        st.input_h2d_in_flight[i] = false;
+    }
     if (!st.aux_stream) st.aux_stream = cuda::OwnedStream::create(true);
     if (!st.aux_fork_event) st.aux_fork_event = cuda::Event::create();
     if (!st.aux_join_event) st.aux_join_event = cuda::Event::create();
@@ -917,18 +924,26 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
     {
         const cuda::ScopedDevice guard(state_->head().spec.device);
         constexpr std::size_t k_io_pinned_bytes = 8192;
+        constexpr std::size_t k_input_ring_off = 1024;
+        constexpr std::size_t k_penalty_off = 4096;
+        static_assert(k_input_ring_off +
+                          static_cast<std::size_t>(k_input_stage_slots) * sizeof(InputStageSlot) <=
+                      k_penalty_off);
+        static_assert(k_penalty_off +
+                          static_cast<std::size_t>(State::k_penalty_chunk) * sizeof(int32_t) <=
+                      k_io_pinned_bytes);
         auto pinned = cuda::try_pin(k_io_pinned_bytes);
         state_->io_pinned =
             pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(k_io_pinned_bytes);
         std::byte* p = state_->io_pinned.data();
-        state_->host_tokens_pinned = reinterpret_cast<int32_t*>(p);
-        state_->host_pos_pinned = reinterpret_cast<int64_t*>(p + 64);
         state_->host_out_token_pinned = reinterpret_cast<int32_t*>(p + 128);
         state_->host_accept_pinned = reinterpret_cast<kernels::head::AcceptResult*>(p + 192);
         state_->host_draft_count_pinned = reinterpret_cast<int32_t*>(p + 256);
         state_->host_draft_tokens_pinned = reinterpret_cast<int32_t*>(p + 320);
         state_->host_ckpt_meta_pinned = reinterpret_cast<CheckpointMeta*>(p + 512);
-        state_->host_penalty_tokens_pinned = reinterpret_cast<int32_t*>(p + 4096);
+        state_->host_input_ring_pinned = reinterpret_cast<InputStageSlot*>(p + k_input_ring_off);
+        state_->input_ring_slot = 0;
+        state_->host_penalty_tokens_pinned = reinterpret_cast<int32_t*>(p + k_penalty_off);
         state_->ckpt_meta_h2d_done = cuda::Event::create();
         state_->ckpt_meta_h2d_pending = false;
     }
