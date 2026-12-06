@@ -199,7 +199,7 @@ ChatService::ChatService(Engine& engine, const text::ChatFormat& fmt, ServerOpti
                          ? std::min(options.max_model_len, engine.max_ctx_tokens())
                          : engine.max_ctx_tokens()),
       request_timeout_s_(options.request_timeout_s > 0.0 ? options.request_timeout_s : 0.0),
-      sampling_defaults_(options.sampling),
+      sampling_defaults_{options.sampling, options.non_thinking_sampling},
       image_options_([&] {
           ImageOptions img = options.images;
           img.enabled = img.enabled && engine.has_vision();

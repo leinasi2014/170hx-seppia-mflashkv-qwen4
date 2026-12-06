@@ -1348,6 +1348,379 @@ void test_stats_last_request_finish_reasons() {
     }
 }
 
+void write_test_sampling_gguf(const std::filesystem::path& path, std::string_view arch,
+                              float temp, float top_p, uint32_t top_k) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write("GGUF", 4);
+    write_le32(out, 3);
+    write_le64(out, 0);
+    write_le64(out, arch.empty() ? 7 : 8);
+    auto kv_str = [&](std::string_view k, std::string_view v) {
+        write_gguf_str(out, k);
+        write_le32(out, 8);
+        write_gguf_str(out, v);
+    };
+    auto kv_f32 = [&](std::string_view k, float v) {
+        write_gguf_str(out, k);
+        write_le32(out, 6);
+        write_f32(out, v);
+    };
+    auto kv_u32 = [&](std::string_view k, uint32_t v) {
+        write_gguf_str(out, k);
+        write_le32(out, 4);
+        write_le32(out, v);
+    };
+    if (!arch.empty()) kv_str("general.architecture", arch);
+    kv_f32("general.sampling.temp", temp);
+    kv_f32("general.sampling.top_p", top_p);
+    kv_u32("general.sampling.top_k", top_k);
+    kv_f32("general.sampling.min_p", 0.0f);
+    kv_f32("general.sampling.penalty_repeat", 1.0f);
+    kv_f32("general.sampling.penalty_present", 0.0f);
+    kv_f32("general.sampling.penalty_freq", 0.0f);
+    const std::streamoff pos = out.tellp();
+    const std::streamoff pad = (32 - (pos % 32)) % 32;
+    for (std::streamoff i = 0; i < pad; ++i) out.put('\0');
+}
+
+void check_sampling_eq(const Sampling& s, float temp, float top_p, std::optional<int> top_k,
+                       float min_p, float presence, float frequency, float repeat) {
+    SEPPIA_TEST_CHECK(std::fabs(s.temperature - temp) < 1e-6f);
+    SEPPIA_TEST_CHECK(std::fabs(s.top_p - top_p) < 1e-6f);
+    SEPPIA_TEST_CHECK(s.top_k == top_k);
+    SEPPIA_TEST_CHECK(std::fabs(s.min_p - min_p) < 1e-6f);
+    SEPPIA_TEST_CHECK(std::fabs(s.presence_penalty - presence) < 1e-6f);
+    SEPPIA_TEST_CHECK(std::fabs(s.frequency_penalty - frequency) < 1e-6f);
+    SEPPIA_TEST_CHECK(std::fabs(s.repetition_penalty - repeat) < 1e-6f);
+}
+
+void test_qwen4_dual_mode_sampling_defaults() {
+    const text::ChatFormat qwen_fmt = make_qwen4_http_format();
+    const text::ChatFormat ink_fmt = make_test_chat_format();
+    const auto tmp = std::filesystem::temp_directory_path();
+    std::error_code ec;
+
+    serve::SamplingDefaults qwen_defaults;
+    {
+        const auto qwen_gguf = tmp / "seppia_test_qwen4_dual_defaults.gguf";
+        write_test_sampling_gguf(qwen_gguf, "qwen4exp", 1.0f, 0.95f, 20u);
+        qwen_defaults = serve::sampling_defaults_for_model(qwen_gguf);
+        std::filesystem::remove(qwen_gguf, ec);
+        check_sampling_eq(qwen_defaults.thinking, 1.0f, 0.95f, 20, 0.0f, 0.0f, 0.0f, 1.0f);
+        SEPPIA_TEST_CHECK(qwen_defaults.non_thinking.has_value());
+        check_sampling_eq(*qwen_defaults.non_thinking, 0.7f, 0.80f, 20, 0.0f, 1.5f, 0.0f, 1.0f);
+    }
+
+    {
+        const auto qwen_dir = tmp / "seppia_test_qwen4_hf_dir";
+        std::filesystem::remove_all(qwen_dir, ec);
+        std::filesystem::create_directories(qwen_dir);
+        {
+            std::ofstream cfg_out(qwen_dir / "config.json");
+            cfg_out << R"({"model_type":"qwen4_moe"})";
+            std::ofstream gen_out(qwen_dir / "generation_config.json");
+            gen_out << R"({"temperature":1.0,"top_p":0.95,"top_k":20,"min_p":0.0,"presence_penalty":0.0,"frequency_penalty":0.0,"repetition_penalty":1.0})";
+        }
+        const serve::SamplingDefaults dir_defaults = serve::sampling_defaults_for_model(qwen_dir);
+        std::filesystem::remove_all(qwen_dir, ec);
+        check_sampling_eq(dir_defaults.thinking, 1.0f, 0.95f, 20, 0.0f, 0.0f, 0.0f, 1.0f);
+        SEPPIA_TEST_CHECK(dir_defaults.non_thinking.has_value());
+        check_sampling_eq(*dir_defaults.non_thinking, 0.7f, 0.80f, 20, 0.0f, 1.5f, 0.0f, 1.0f);
+    }
+
+    {
+        const auto ink_gguf = tmp / "seppia_test_inkling_defaults.gguf";
+        write_test_sampling_gguf(ink_gguf, "inkling2", 0.9f, 0.92f, 40u);
+        const serve::SamplingDefaults ink_defaults = serve::sampling_defaults_for_model(ink_gguf);
+        std::filesystem::remove(ink_gguf, ec);
+        check_sampling_eq(ink_defaults.thinking, 0.9f, 0.92f, 40, 0.0f, 0.0f, 0.0f, 1.0f);
+        SEPPIA_TEST_CHECK(!ink_defaults.non_thinking.has_value());
+
+        const auto generic_gguf = tmp / "seppia_test_generic_defaults.gguf";
+        write_test_sampling_gguf(generic_gguf, "", 0.8f, 0.90f, 30u);
+        const serve::SamplingDefaults generic_defaults = serve::sampling_defaults_for_model(generic_gguf);
+        std::filesystem::remove(generic_gguf, ec);
+        check_sampling_eq(generic_defaults.thinking, 0.8f, 0.90f, 30, 0.0f, 0.0f, 0.0f, 1.0f);
+        SEPPIA_TEST_CHECK(!generic_defaults.non_thinking.has_value());
+
+        const auto ink_dir = tmp / "seppia_test_inkling_hf_dir";
+        std::filesystem::remove_all(ink_dir, ec);
+        std::filesystem::create_directories(ink_dir);
+        {
+            std::ofstream cfg_out(ink_dir / "config.json");
+            cfg_out << R"({"model_type":"inkling2"})";
+            std::ofstream gen_out(ink_dir / "generation_config.json");
+            gen_out << R"({"temperature":0.9,"top_p":0.92,"top_k":40})";
+        }
+        const serve::SamplingDefaults ink_dir_defaults = serve::sampling_defaults_for_model(ink_dir);
+        std::filesystem::remove_all(ink_dir, ec);
+        check_sampling_eq(ink_dir_defaults.thinking, 0.9f, 0.92f, 40, 0.0f, 0.0f, 0.0f, 1.0f);
+        SEPPIA_TEST_CHECK(!ink_dir_defaults.non_thinking.has_value());
+    }
+
+    const serve::Json base_msgs = serve::Json::array({{{"role", "user"}, {"content", "hello"}}});
+
+    {
+        const serve::Json thinking_cases[] = {
+            {{"messages", base_msgs}},
+            {{"messages", base_msgs}, {"enable_thinking", true}},
+            {{"messages", base_msgs}, {"thinking", {{"type", "enabled"}}}},
+            {{"messages", base_msgs}, {"reasoning_effort", "low"}},
+            {{"messages", base_msgs}, {"reasoning_effort", "high"}},
+            {{"messages", base_msgs}, {"reasoning_effort", "max"}},
+            {{"messages", base_msgs},
+             {"temperature", nullptr},
+             {"top_p", nullptr},
+             {"top_k", nullptr},
+             {"min_p", nullptr},
+             {"presence_penalty", nullptr},
+             {"frequency_penalty", nullptr},
+             {"repetition_penalty", nullptr}},
+        };
+        for (const serve::Json& body : thinking_cases) {
+            const serve::ChatRequest req = serve::parse_request(body, qwen_fmt, 4096, qwen_defaults);
+            check_sampling_eq(req.sampling, 1.0f, 0.95f, 20, 0.0f, 0.0f, 0.0f, 1.0f);
+        }
+
+        const serve::Json non_thinking_cases[] = {
+            {{"messages", base_msgs}, {"enable_thinking", false}},
+            {{"messages", base_msgs}, {"chat_template_kwargs", {{"enable_thinking", false}}}},
+            {{"messages", base_msgs}, {"thinking", {{"type", "disabled"}}}},
+            {{"messages", base_msgs}, {"reasoning_effort", "none"}},
+            {{"messages", base_msgs}, {"reasoning_effort", "off"}},
+            {{"messages", base_msgs}, {"reasoning_effort", 0}},
+            {{"messages", base_msgs}, {"chat_template_kwargs", {{"reasoning_effort", "none"}}}},
+            {{"messages", base_msgs},
+             {"enable_thinking", false},
+             {"temperature", nullptr},
+             {"top_p", nullptr},
+             {"top_k", nullptr},
+             {"min_p", nullptr},
+             {"presence_penalty", nullptr},
+             {"frequency_penalty", nullptr},
+             {"repetition_penalty", nullptr}},
+        };
+        for (const serve::Json& body : non_thinking_cases) {
+            const serve::ChatRequest req = serve::parse_request(body, qwen_fmt, 4096, qwen_defaults);
+            check_sampling_eq(req.sampling, 0.7f, 0.80f, 20, 0.0f, 1.5f, 0.0f, 1.0f);
+        }
+
+        const serve::Json partial_override = {
+            {"messages", base_msgs},
+            {"enable_thinking", false},
+            {"temperature", 0.2},
+            {"presence_penalty", 0.0},
+        };
+        check_sampling_eq(serve::parse_request(partial_override, qwen_fmt, 4096, qwen_defaults).sampling,
+                          0.2f, 0.80f, 20, 0.0f, 0.0f, 0.0f, 1.0f);
+
+        const serve::Json clear_top_k = {
+            {"messages", base_msgs},
+            {"reasoning_effort", "none"},
+            {"top_k", 0},
+            {"min_p", 0.05},
+            {"frequency_penalty", 0.4},
+            {"repetition_penalty", 1.15},
+        };
+        check_sampling_eq(serve::parse_request(clear_top_k, qwen_fmt, 4096, qwen_defaults).sampling,
+                          0.7f, 0.80f, std::nullopt, 0.05f, 1.5f, 0.4f, 1.15f);
+
+        bool threw_conflict = false;
+        try {
+            const serve::Json conflict = {
+                {"messages", base_msgs},
+                {"enable_thinking", true},
+                {"reasoning_effort", "none"},
+            };
+            (void)serve::parse_request(conflict, qwen_fmt, 4096, qwen_defaults);
+        } catch (const text::ChatError&) {
+            threw_conflict = true;
+        }
+        SEPPIA_TEST_CHECK(threw_conflict);
+    }
+
+    {
+        serve::SamplingDefaults overridden = qwen_defaults;
+        serve::SamplingOverrides cli_ov;
+        cli_ov.temperature = 0.35f;
+        cli_ov.top_p = 0.90f;
+        cli_ov.has_top_k = true;
+        cli_ov.top_k = 40;
+        serve::apply_sampling_overrides(overridden, cli_ov);
+        check_sampling_eq(overridden.thinking, 0.35f, 0.90f, 40, 0.0f, 0.0f, 0.0f, 1.0f);
+        SEPPIA_TEST_CHECK(overridden.non_thinking.has_value());
+        check_sampling_eq(*overridden.non_thinking, 0.35f, 0.90f, 40, 0.0f, 1.5f, 0.0f, 1.0f);
+
+        serve::SamplingOverrides disable_k;
+        disable_k.has_top_k = true;
+        disable_k.top_k = std::nullopt;
+        serve::apply_sampling_overrides(overridden, disable_k);
+        check_sampling_eq(overridden.thinking, 0.35f, 0.90f, std::nullopt, 0.0f, 0.0f, 0.0f, 1.0f);
+        check_sampling_eq(*overridden.non_thinking, 0.35f, 0.90f, std::nullopt, 0.0f, 1.5f, 0.0f, 1.0f);
+
+        serve::SamplingDefaults single_mode{qwen_defaults.thinking, std::nullopt};
+        serve::apply_sampling_overrides(single_mode, cli_ov);
+        check_sampling_eq(single_mode.thinking, 0.35f, 0.90f, 40, 0.0f, 0.0f, 0.0f, 1.0f);
+        SEPPIA_TEST_CHECK(!single_mode.non_thinking.has_value());
+    }
+
+    {
+        FakeConfig cfg;
+        cfg.model_id = "qwen4-35b-a3b";
+        cfg.max_ctx_tokens = 32768;
+        cfg.has_vision = false;
+        cfg.responder = [&](const Prompt&) {
+            return qwen_fmt.tokenizer().encode("done<|im_end|>", true);
+        };
+        FakeEngine engine(std::move(cfg));
+        serve::ServerOptions opts;
+        opts.model_id = "qwen4-35b-a3b";
+        opts.sampling = qwen_defaults.thinking;
+        opts.non_thinking_sampling = qwen_defaults.non_thinking;
+        serve::Server server(engine, qwen_fmt, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_read_timeout(5, 0);
+
+        auto post_and_last_sampling = [&](const Json& body) -> Sampling {
+            const auto res = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+            SEPPIA_TEST_CHECK(res != nullptr);
+            SEPPIA_TEST_EQ(res->status, 200);
+            const auto calls = engine.calls();
+            SEPPIA_TEST_CHECK(!calls.empty());
+            return calls.back().sampling;
+        };
+
+        const Json msgs = Json::array({{{"role", "user"}, {"content", "ping"}}});
+        check_sampling_eq(post_and_last_sampling({{"model", "qwen4-35b-a3b"}, {"messages", msgs}}),
+                          1.0f, 0.95f, 20, 0.0f, 0.0f, 0.0f, 1.0f);
+        check_sampling_eq(
+            post_and_last_sampling({{"model", "qwen4-35b-a3b"}, {"messages", msgs}, {"enable_thinking", false}}),
+            0.7f, 0.80f, 20, 0.0f, 1.5f, 0.0f, 1.0f);
+        check_sampling_eq(
+            post_and_last_sampling({{"model", "qwen4-35b-a3b"},
+                                    {"messages", msgs},
+                                    {"chat_template_kwargs", {{"enable_thinking", false}}}}),
+            0.7f, 0.80f, 20, 0.0f, 1.5f, 0.0f, 1.0f);
+        check_sampling_eq(
+            post_and_last_sampling(
+                {{"model", "qwen4-35b-a3b"}, {"messages", msgs}, {"thinking", {{"type", "disabled"}}}}),
+            0.7f, 0.80f, 20, 0.0f, 1.5f, 0.0f, 1.0f);
+        check_sampling_eq(
+            post_and_last_sampling({{"model", "qwen4-35b-a3b"}, {"messages", msgs}, {"reasoning_effort", "none"}}),
+            0.7f, 0.80f, 20, 0.0f, 1.5f, 0.0f, 1.0f);
+        check_sampling_eq(
+            post_and_last_sampling({{"model", "qwen4-35b-a3b"},
+                                    {"messages", msgs},
+                                    {"enable_thinking", false},
+                                    {"temperature", 0.2},
+                                    {"presence_penalty", 0.0}}),
+            0.2f, 0.80f, 20, 0.0f, 0.0f, 0.0f, 1.0f);
+        check_sampling_eq(
+            post_and_last_sampling({{"model", "qwen4-35b-a3b"},
+                                    {"messages", msgs},
+                                    {"enable_thinking", false},
+                                    {"temperature", nullptr},
+                                    {"presence_penalty", nullptr}}),
+            0.7f, 0.80f, 20, 0.0f, 1.5f, 0.0f, 1.0f);
+
+        server.stop();
+    }
+
+    {
+        serve::SamplingDefaults cli_defaults = qwen_defaults;
+        serve::SamplingOverrides cli_ov;
+        cli_ov.temperature = 0.4f;
+        cli_ov.top_p = 0.88f;
+        cli_ov.has_top_k = true;
+        cli_ov.top_k = 12;
+        serve::apply_sampling_overrides(cli_defaults, cli_ov);
+
+        FakeConfig cfg;
+        cfg.model_id = "qwen4-cli-ov";
+        cfg.max_ctx_tokens = 32768;
+        cfg.has_vision = false;
+        cfg.responder = [&](const Prompt&) {
+            return qwen_fmt.tokenizer().encode("ok<|im_end|>", true);
+        };
+        FakeEngine engine(std::move(cfg));
+        serve::ServerOptions opts;
+        opts.model_id = "qwen4-cli-ov";
+        opts.sampling = cli_defaults.thinking;
+        opts.non_thinking_sampling = cli_defaults.non_thinking;
+        serve::Server server(engine, qwen_fmt, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_read_timeout(5, 0);
+
+        const Json msgs = Json::array({{{"role", "user"}, {"content", "cli"}}});
+        {
+            const auto r = cli.Post("/v1/chat/completions",
+                                    Json({{"model", "qwen4-cli-ov"}, {"messages", msgs}}).dump(),
+                                    "application/json");
+            SEPPIA_TEST_CHECK(r != nullptr && r->status == 200);
+            check_sampling_eq(engine.calls().back().sampling, 0.4f, 0.88f, 12, 0.0f, 0.0f, 0.0f, 1.0f);
+        }
+        {
+            const auto r = cli.Post(
+                "/v1/chat/completions",
+                Json({{"model", "qwen4-cli-ov"}, {"messages", msgs}, {"enable_thinking", false}}).dump(),
+                "application/json");
+            SEPPIA_TEST_CHECK(r != nullptr && r->status == 200);
+            check_sampling_eq(engine.calls().back().sampling, 0.4f, 0.88f, 12, 0.0f, 1.5f, 0.0f, 1.0f);
+        }
+        {
+            const auto r = cli.Post("/v1/chat/completions",
+                                    Json({{"model", "qwen4-cli-ov"},
+                                          {"messages", msgs},
+                                          {"enable_thinking", false},
+                                          {"temperature", 0.25},
+                                          {"top_k", 5}})
+                                        .dump(),
+                                    "application/json");
+            SEPPIA_TEST_CHECK(r != nullptr && r->status == 200);
+            check_sampling_eq(engine.calls().back().sampling, 0.25f, 0.88f, 5, 0.0f, 1.5f, 0.0f, 1.0f);
+        }
+        server.stop();
+    }
+
+    {
+        FakeConfig cfg;
+        cfg.model_id = "inkling-2-mini";
+        cfg.max_ctx_tokens = 32768;
+        cfg.has_vision = false;
+        cfg.responder = [&](const Prompt&) {
+            std::string reply;
+            reply.append(text::k_message_model).append(text::k_content_text);
+            reply.append("ok").append(text::k_end_message).append(text::k_end_sampling);
+            return ink_fmt.tokenizer().encode(reply, true);
+        };
+        FakeEngine engine(std::move(cfg));
+        serve::ServerOptions opts;
+        opts.model_id = "inkling-2-mini";
+        opts.sampling.temperature = 0.9f;
+        opts.sampling.top_p = 0.95f;
+        opts.sampling.top_k = 32;
+        serve::Server server(engine, ink_fmt, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_read_timeout(5, 0);
+
+        const Json req = {
+            {"model", "inkling-2-mini"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+            {"enable_thinking", false},
+        };
+        const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+        check_sampling_eq(engine.calls().back().sampling, 0.9f, 0.95f, 32, 0.0f, 0.0f, 0.0f, 1.0f);
+        server.stop();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1360,5 +1733,6 @@ int main() {
         test_usage_cache_hit_json();
         test_http_prompt_cache_hit_usage();
         test_stats_last_request_finish_reasons();
+        test_qwen4_dual_mode_sampling_defaults();
     });
 }

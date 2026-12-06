@@ -67,6 +67,7 @@ struct RenderedPrompt {
   std::vector<int32_t> ids;
   std::string text;
   std::vector<int32_t> prefill_ids;
+  bool thinking_enabled = true;
 };
 
 struct ToolCallDelta {

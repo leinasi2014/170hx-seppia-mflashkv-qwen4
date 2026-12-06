@@ -6,6 +6,7 @@
 #include "text/chat.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace httplib {
@@ -21,6 +22,7 @@ struct ServerOptions {
     double request_timeout_s = 0.0;
     std::string model_id;
     Sampling sampling{};
+    std::optional<Sampling> non_thinking_sampling;
     ImageOptions images{};
 };
 
@@ -51,7 +53,7 @@ class ChatService {
     const std::string model_id_;
     const int max_model_len_;
     const double request_timeout_s_;
-    const Sampling sampling_defaults_;
+    const SamplingDefaults sampling_defaults_;
     const ImageOptions image_options_;
     const int64_t created_;
     Scheduler scheduler_;

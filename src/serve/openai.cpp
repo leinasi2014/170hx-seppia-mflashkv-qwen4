@@ -3,6 +3,7 @@
 
 #include "core/host/gguf.h"
 #include "core/host/log.h"
+#include "models/common/registry.h"
 #include "seppia/draft.h"
 #include "seppia/edit.h"
 #include "seppia/kv.h"
@@ -241,76 +242,48 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
     ids = std::move(expanded);
 }
 
-Json tier_usage_json(const std::optional<tier::Usage>& u) {
-    if (!u.has_value()) return nullptr;
-    return Json{
-        {"slots_used", u->slots_used},
-        {"used_bytes", u->used_bytes},
-        {"budget_bytes", u->budget_bytes},
-    };
-}
-
-}  // namespace
-
-bool truthy(const Json& value) {
-    switch (value.type()) {
-        case Json::value_t::null:            return false;
-        case Json::value_t::boolean:         return value.get<bool>();
-        case Json::value_t::number_integer:  return value.get<int64_t>() != 0;
-        case Json::value_t::number_unsigned: return value.get<uint64_t>() != 0;
-        case Json::value_t::number_float:    return value.get<double>() != 0.0;
-        case Json::value_t::string:          return !value.get_ref<const std::string&>().empty();
-        case Json::value_t::array:
-        case Json::value_t::object:          return !value.empty();
-        default:                             return true;
-    }
-}
-
-Sampling sampling_defaults_from_model(const std::filesystem::path& model_path) {
+Sampling sampling_from_gguf(const gguf::File& file) {
     Sampling s;
-    if (std::filesystem::is_regular_file(model_path)) {
-        try {
-            const gguf::File file(model_path);
-            if (const auto t = file.kv_f64("general.sampling.temp");
-                t && std::isfinite(*t) && *t >= 0.0 && *t <= 2.0) {
-                s.temperature = static_cast<float>(*t);
-            }
-            if (const auto tp = file.kv_f64("general.sampling.top_p");
-                tp && std::isfinite(*tp) && *tp > 0.0 && *tp <= 1.0) {
-                s.top_p = static_cast<float>(*tp);
-            }
-            if (const auto tk = file.kv_i64("general.sampling.top_k")) {
-                if (*tk > 0) s.top_k = clamp_int(*tk);
-                else s.top_k = std::nullopt;
-            } else if (const auto tku = file.kv_u64("general.sampling.top_k")) {
-                if (*tku > 0) s.top_k = clamp_int(static_cast<int64_t>(std::min<uint64_t>(*tku, INT_MAX)));
-                else s.top_k = std::nullopt;
-            }
-            if (const auto mp = file.kv_f64("general.sampling.min_p");
-                mp && std::isfinite(*mp) && *mp >= 0.0 && *mp <= 1.0) {
-                s.min_p = static_cast<float>(*mp);
-            }
-            if (const auto rp = file.kv_f64("general.sampling.penalty_repeat");
-                rp && std::isfinite(*rp) && *rp > 0.0 && *rp <= 100.0) {
-                const float rpf = static_cast<float>(*rp);
-                if (std::isfinite(rpf) && rpf > 0.0f && std::isfinite(1.0f / rpf)) {
-                    s.repetition_penalty = rpf;
-                }
-            }
-            if (const auto pp = file.kv_f64("general.sampling.penalty_present");
-                pp && std::isfinite(*pp) && *pp >= -2.0 && *pp <= 2.0) {
-                s.presence_penalty = static_cast<float>(*pp);
-            }
-            if (const auto fp = file.kv_f64("general.sampling.penalty_freq");
-                fp && std::isfinite(*fp) && *fp >= -2.0 && *fp <= 2.0) {
-                s.frequency_penalty = static_cast<float>(*fp);
-            }
-        } catch (const std::exception&) {
-        }
-        return s;
+    if (const auto t = file.kv_f64("general.sampling.temp");
+        t && std::isfinite(*t) && *t >= 0.0 && *t <= 2.0) {
+        s.temperature = static_cast<float>(*t);
     }
-    if (!std::filesystem::is_directory(model_path)) return s;
-    std::ifstream in(model_path / "generation_config.json");
+    if (const auto tp = file.kv_f64("general.sampling.top_p");
+        tp && std::isfinite(*tp) && *tp > 0.0 && *tp <= 1.0) {
+        s.top_p = static_cast<float>(*tp);
+    }
+    if (const auto tk = file.kv_i64("general.sampling.top_k")) {
+        if (*tk > 0) s.top_k = clamp_int(*tk);
+        else s.top_k = std::nullopt;
+    } else if (const auto tku = file.kv_u64("general.sampling.top_k")) {
+        if (*tku > 0) s.top_k = clamp_int(static_cast<int64_t>(std::min<uint64_t>(*tku, INT_MAX)));
+        else s.top_k = std::nullopt;
+    }
+    if (const auto mp = file.kv_f64("general.sampling.min_p");
+        mp && std::isfinite(*mp) && *mp >= 0.0 && *mp <= 1.0) {
+        s.min_p = static_cast<float>(*mp);
+    }
+    if (const auto rp = file.kv_f64("general.sampling.penalty_repeat");
+        rp && std::isfinite(*rp) && *rp > 0.0 && *rp <= 100.0) {
+        const float rpf = static_cast<float>(*rp);
+        if (std::isfinite(rpf) && rpf > 0.0f && std::isfinite(1.0f / rpf)) {
+            s.repetition_penalty = rpf;
+        }
+    }
+    if (const auto pp = file.kv_f64("general.sampling.penalty_present");
+        pp && std::isfinite(*pp) && *pp >= -2.0 && *pp <= 2.0) {
+        s.presence_penalty = static_cast<float>(*pp);
+    }
+    if (const auto fp = file.kv_f64("general.sampling.penalty_freq");
+        fp && std::isfinite(*fp) && *fp >= -2.0 && *fp <= 2.0) {
+        s.frequency_penalty = static_cast<float>(*fp);
+    }
+    return s;
+}
+
+Sampling sampling_from_generation_config(const std::filesystem::path& model_dir) {
+    Sampling s;
+    std::ifstream in(model_dir / "generation_config.json");
     if (!in) return s;
     try {
         const auto cfg = nlohmann::json::parse(in);
@@ -353,8 +326,96 @@ Sampling sampling_defaults_from_model(const std::filesystem::path& model_path) {
     return s;
 }
 
+Sampling qwen4_non_thinking_defaults() noexcept {
+    Sampling s;
+    s.temperature = 0.7f;
+    s.top_p = 0.80f;
+    s.top_k = 20;
+    s.min_p = 0.0f;
+    s.presence_penalty = 1.5f;
+    s.frequency_penalty = 0.0f;
+    s.repetition_penalty = 1.0f;
+    return s;
+}
+
+void apply_overrides_to(Sampling& target, const SamplingOverrides& overrides) noexcept {
+    if (overrides.temperature.has_value()) target.temperature = *overrides.temperature;
+    if (overrides.top_p.has_value()) target.top_p = *overrides.top_p;
+    if (overrides.has_top_k) target.top_k = overrides.top_k;
+}
+
+Json tier_usage_json(const std::optional<tier::Usage>& u) {
+    if (!u.has_value()) return nullptr;
+    return Json{
+        {"slots_used", u->slots_used},
+        {"used_bytes", u->used_bytes},
+        {"budget_bytes", u->budget_bytes},
+    };
+}
+
+}  // namespace
+
+bool truthy(const Json& value) {
+    switch (value.type()) {
+        case Json::value_t::null:            return false;
+        case Json::value_t::boolean:         return value.get<bool>();
+        case Json::value_t::number_integer:  return value.get<int64_t>() != 0;
+        case Json::value_t::number_unsigned: return value.get<uint64_t>() != 0;
+        case Json::value_t::number_float:    return value.get<double>() != 0.0;
+        case Json::value_t::string:          return !value.get_ref<const std::string&>().empty();
+        case Json::value_t::array:
+        case Json::value_t::object:          return !value.empty();
+        default:                             return true;
+    }
+}
+
+Sampling sampling_defaults_from_model(const std::filesystem::path& model_path) {
+    if (std::filesystem::is_regular_file(model_path)) {
+        try {
+            const gguf::File file(model_path);
+            return sampling_from_gguf(file);
+        } catch (const std::exception&) {
+        }
+        return Sampling{};
+    }
+    if (!std::filesystem::is_directory(model_path)) return Sampling{};
+    return sampling_from_generation_config(model_path);
+}
+
+SamplingDefaults sampling_defaults_for_model(const std::filesystem::path& model_path) {
+    SamplingDefaults out;
+    if (std::filesystem::is_regular_file(model_path)) {
+        try {
+            const gguf::File file(model_path);
+            out.thinking = sampling_from_gguf(file);
+            const std::string_view arch = file.kv_string("general.architecture").value_or("");
+            if (models::classify_arch(arch) == models::ArchFamily::qwen4) {
+                out.non_thinking = qwen4_non_thinking_defaults();
+            }
+        } catch (const std::exception&) {
+        }
+        return out;
+    }
+    if (!std::filesystem::is_directory(model_path)) return out;
+    out.thinking = sampling_from_generation_config(model_path);
+    try {
+        if (models::detect_model(model_path).family == models::ArchFamily::qwen4) {
+            out.non_thinking = qwen4_non_thinking_defaults();
+        }
+    } catch (const std::exception&) {
+    }
+    return out;
+}
+
+void apply_sampling_overrides(SamplingDefaults& defaults, const SamplingOverrides& overrides) noexcept {
+    apply_overrides_to(defaults.thinking, overrides);
+    if (defaults.non_thinking.has_value()) {
+        apply_overrides_to(*defaults.non_thinking, overrides);
+    }
+}
+
 ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
-                          const Sampling& defaults, const ImageOptions& image_options) {
+                          const SamplingDefaults& defaults, const ImageOptions& image_options) {
     if (parse_int_field(body, "n", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
         throw BadRequest("only n=1 is supported", "n");
     }
@@ -450,29 +511,34 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     std::optional<int64_t> max_tokens = parse_int_field(body, "max_completion_tokens", Bound{1, "1"});
     if (!max_tokens) max_tokens = parse_int_field(body, "max_tokens", Bound{1, "1"});
 
+    const Sampling& active_defaults =
+        (!rendered.thinking_enabled && defaults.non_thinking.has_value())
+            ? *defaults.non_thinking
+            : defaults.thinking;
+
     req.sampling.temperature = static_cast<float>(
         parse_float_field(body, "temperature", Bound{0.0, "0.0"}, Bound{2.0, "2.0"})
-            .value_or(defaults.temperature));
+            .value_or(active_defaults.temperature));
     req.sampling.top_p = static_cast<float>(
         parse_float_field(body, "top_p", Bound{0.0, "0.0"}, Bound{1.0, "1.0"})
-            .value_or(defaults.top_p));
+            .value_or(active_defaults.top_p));
     if (req.sampling.top_p <= 0.0f) throw BadRequest("'top_p' must be in (0, 1]", "top_p");
 
     if (const auto k = parse_int_field(body, "top_k", Bound{-1, "-1"})) {
         if (*k > 0) req.sampling.top_k = clamp_int(*k);
         else req.sampling.top_k = std::nullopt;
     } else {
-        req.sampling.top_k = defaults.top_k;
+        req.sampling.top_k = active_defaults.top_k;
     }
     req.sampling.min_p = static_cast<float>(
         parse_float_field(body, "min_p", Bound{0.0, "0.0"}, Bound{1.0, "1.0"})
-            .value_or(defaults.min_p));
+            .value_or(active_defaults.min_p));
     req.sampling.presence_penalty = static_cast<float>(
         parse_float_field(body, "presence_penalty", Bound{-2.0, "-2.0"}, Bound{2.0, "2.0"})
-            .value_or(defaults.presence_penalty));
+            .value_or(active_defaults.presence_penalty));
     req.sampling.frequency_penalty = static_cast<float>(
         parse_float_field(body, "frequency_penalty", Bound{-2.0, "-2.0"}, Bound{2.0, "2.0"})
-            .value_or(defaults.frequency_penalty));
+            .value_or(active_defaults.frequency_penalty));
     if (const auto rp =
             parse_float_field(body, "repetition_penalty", std::nullopt, Bound{100.0, "100.0"})) {
         const float rpf = static_cast<float>(*rp);
@@ -481,7 +547,7 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
         }
         req.sampling.repetition_penalty = rpf;
     } else {
-        req.sampling.repetition_penalty = defaults.repetition_penalty;
+        req.sampling.repetition_penalty = active_defaults.repetition_penalty;
     }
     if (const auto seed = parse_int_field(body, "seed")) {
         req.sampling.seed = static_cast<uint64_t>(*seed);
@@ -512,6 +578,12 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     req.prefill_ids = std::move(rendered.prefill_ids);
     req.tool_param_types = text::extract_tool_param_types(tools_ref);
     return req;
+}
+
+ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
+                          const Sampling& defaults, const ImageOptions& image_options) {
+    return parse_request(body, fmt, max_model_len, SamplingDefaults{defaults, std::nullopt},
+                         image_options);
 }
 
 Json error_body(int status, std::string_view message, const std::optional<std::string>& param) {

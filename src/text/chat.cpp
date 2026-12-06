@@ -622,6 +622,15 @@ void normalize_chatml_content_parts(Json& msgs) {
   }
 }
 
+bool effort_disables_thinking(const Json& effort) noexcept {
+  if (effort.is_string()) {
+    const std::string& s = effort.get_ref<const std::string&>();
+    return s == "none" || s == "off";
+  }
+  if (effort.is_number()) return effort.get<double>() <= 0.0;
+  return false;
+}
+
 Json map_qwen4_effort(const Json& effort) {
   if (effort.is_null()) return nullptr;
   if (effort.is_string()) {
@@ -763,9 +772,7 @@ std::string render_chatml_fallback(const detail::FormatData& data, const Json& m
     text += "<|im_end|>\n";
   }
   text += "<|im_start|>assistant\n";
-  const bool want_think = py::truthy(options.enable_thinking) &&
-                          (!effort.is_string() || (effort.get<std::string>() != "none" && effort.get<std::string>() != "off")) &&
-                          (!effort.is_number() || effort.get<double>() > 0.0);
+  const bool want_think = py::truthy(options.enable_thinking) && !effort_disables_thinking(effort);
   if (data.think_start >= 0 && data.think_end >= 0) {
     text += "<think>";
     if (!want_think) {
@@ -1055,16 +1062,13 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
   context["tools"] = std::move(tool_schemas);
   context["documents"] = nullptr;
   context["add_generation_prompt"] = data_->is_chatml;
+  const bool want_think = py::truthy(options.enable_thinking) && !effort_disables_thinking(effort);
   if (data_->is_chatml && data_->has_template) {
     if (data_->is_qwen4_effort) {
       const bool pass_et = options.enable_thinking_explicit || !py::truthy(options.enable_thinking);
       context["enable_thinking"] = pass_et ? Json(py::truthy(options.enable_thinking)) : Json(nullptr);
       context["reasoning_effort"] = map_qwen4_effort(effort);
     } else {
-      const bool want_think =
-          py::truthy(options.enable_thinking) &&
-          (!effort.is_string() || effort.get<std::string>() != "none") &&
-          (!effort.is_number() || effort.get<double>() > 0.0);
       context["enable_thinking"] = want_think;
       context["reasoning_effort"] = effort;
     }
@@ -1073,6 +1077,7 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
   }
 
   RenderedPrompt prompt;
+  prompt.thinking_enabled = want_think;
   if (data_->is_chatml) {
     if (data_->has_template) {
       try {
@@ -1089,8 +1094,10 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
       }
       if (data_->think_start >= 0 && data_->think_end >= 0 && gen_tail.ends_with(k_think_close)) {
         prompt.prefill_ids = {data_->think_start, data_->think_end};
+        prompt.thinking_enabled = false;
       } else if (data_->think_start >= 0 && gen_tail.ends_with(k_think_open)) {
         prompt.prefill_ids = {data_->think_start};
+        prompt.thinking_enabled = true;
       }
     } else {
       prompt.text = render_chatml_fallback(*data_, context["messages"], context["tools"], effort,

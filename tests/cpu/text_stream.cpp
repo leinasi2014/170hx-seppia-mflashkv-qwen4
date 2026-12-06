@@ -677,6 +677,7 @@ void test_qwen4_jinja_and_tool_choice() {
     SEPPIA_TEST_CHECK(r.text.find("\"calc\"") != std::string::npos);
     SEPPIA_TEST_CHECK(r.text.find("<tool_call>\n<function={function-name}>") != std::string::npos);
     SEPPIA_TEST_CHECK(r.text.ends_with("<|im_start|>assistant\n<think>"));
+    SEPPIA_TEST_CHECK(r.thinking_enabled);
     SEPPIA_TEST_EQ(r.prefill_ids.size(), std::size_t{1});
     SEPPIA_TEST_EQ(r.prefill_ids[0], think_start);
   }
@@ -688,16 +689,27 @@ void test_qwen4_jinja_and_tool_choice() {
     const RenderedPrompt r = fmt.render(msgs, nullptr, opts);
     SEPPIA_TEST_CHECK(r.text.find("Reasoning effort is set to off.") != std::string::npos);
     SEPPIA_TEST_CHECK(r.text.ends_with("<|im_start|>assistant\n<think></think>"));
+    SEPPIA_TEST_CHECK(!r.thinking_enabled);
     SEPPIA_TEST_EQ(r.prefill_ids.size(), std::size_t{2});
     SEPPIA_TEST_EQ(r.prefill_ids[0], think_start);
     SEPPIA_TEST_EQ(r.prefill_ids[1], think_end);
 
+    opts.reasoning_effort = "none";
+    const RenderedPrompt r_none_eff = fmt.render(msgs, nullptr, opts);
+    SEPPIA_TEST_CHECK(!r_none_eff.thinking_enabled);
+    SEPPIA_TEST_CHECK(r_none_eff.text.ends_with("<|im_start|>assistant\n<think></think>"));
+
+    opts.reasoning_effort = 0;
+    SEPPIA_TEST_CHECK(!fmt.render(msgs, nullptr, opts).thinking_enabled);
+
     opts.reasoning_effort = "low";
-    SEPPIA_TEST_CHECK(fmt.render(msgs, nullptr, opts).text.find("Reasoning effort is set to low.") !=
-                      std::string::npos);
+    const RenderedPrompt r_low = fmt.render(msgs, nullptr, opts);
+    SEPPIA_TEST_CHECK(r_low.text.find("Reasoning effort is set to low.") != std::string::npos);
+    SEPPIA_TEST_CHECK(r_low.thinking_enabled);
     opts.reasoning_effort = "max";
-    SEPPIA_TEST_CHECK(fmt.render(msgs, nullptr, opts).text.find("Reasoning effort is set to xhigh.") !=
-                      std::string::npos);
+    const RenderedPrompt r_max = fmt.render(msgs, nullptr, opts);
+    SEPPIA_TEST_CHECK(r_max.text.find("Reasoning effort is set to xhigh.") != std::string::npos);
+    SEPPIA_TEST_CHECK(r_max.thinking_enabled);
 
     ChatOptions conflict;
     conflict.enable_thinking = true;

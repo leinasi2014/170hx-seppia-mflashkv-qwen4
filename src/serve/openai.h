@@ -47,8 +47,24 @@ struct ChatRequest {
     bool include_usage = false;
 };
 
-Sampling sampling_defaults_from_model(const std::filesystem::path& model_path);
+struct SamplingDefaults {
+    Sampling thinking{};
+    std::optional<Sampling> non_thinking;
+};
 
+struct SamplingOverrides {
+    std::optional<float> temperature;
+    std::optional<float> top_p;
+    bool has_top_k = false;
+    std::optional<int> top_k;
+};
+
+Sampling sampling_defaults_from_model(const std::filesystem::path& model_path);
+SamplingDefaults sampling_defaults_for_model(const std::filesystem::path& model_path);
+void apply_sampling_overrides(SamplingDefaults& defaults, const SamplingOverrides& overrides) noexcept;
+
+ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
+                          const SamplingDefaults& defaults, const ImageOptions& image_options = {});
 ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
                           const Sampling& defaults = {}, const ImageOptions& image_options = {});
 

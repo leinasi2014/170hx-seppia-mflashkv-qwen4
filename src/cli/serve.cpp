@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <cstdio>
 #include <exception>
 #include <filesystem>
 #include <iostream>
@@ -72,6 +73,19 @@ std::optional<log::Level> parse_log_level(std::string_view raw) {
         if (lower == name) return level;
     }
     return std::nullopt;
+}
+
+std::string format_sampling(const Sampling& s) {
+    const std::string top_k_str = s.top_k.has_value() ? std::to_string(*s.top_k) : "off";
+    char buf[160];
+    std::snprintf(buf, sizeof(buf),
+                  "temp=%.2f top_p=%.2f top_k=%s min_p=%.2f presence=%.2f freq=%.2f repeat=%.2f",
+                  static_cast<double>(s.temperature), static_cast<double>(s.top_p),
+                  top_k_str.c_str(), static_cast<double>(s.min_p),
+                  static_cast<double>(s.presence_penalty),
+                  static_cast<double>(s.frequency_penalty),
+                  static_cast<double>(s.repetition_penalty));
+    return buf;
 }
 
 }
@@ -160,11 +174,24 @@ int serve(int argc, char** argv) {
         srv_opts.max_model_len = max_model_len;
         srv_opts.request_timeout_s = request_timeout_s;
         srv_opts.model_id = model_id;
-        srv_opts.sampling = serve::sampling_defaults_from_model(options.model_path);
-        if (ap.given("--temperature")) srv_opts.sampling.temperature = static_cast<float>(temperature);
-        if (ap.given("--top-p")) srv_opts.sampling.top_p = static_cast<float>(top_p);
+        serve::SamplingDefaults sampling_defaults =
+            serve::sampling_defaults_for_model(options.model_path);
+        serve::SamplingOverrides sampling_overrides;
+        if (ap.given("--temperature")) sampling_overrides.temperature = static_cast<float>(temperature);
+        if (ap.given("--top-p")) sampling_overrides.top_p = static_cast<float>(top_p);
         if (ap.given("--top-k")) {
-            srv_opts.sampling.top_k = top_k > 0 ? std::optional<int>(top_k) : std::nullopt;
+            sampling_overrides.has_top_k = true;
+            sampling_overrides.top_k = top_k > 0 ? std::optional<int>(top_k) : std::nullopt;
+        }
+        serve::apply_sampling_overrides(sampling_defaults, sampling_overrides);
+        srv_opts.sampling = sampling_defaults.thinking;
+        srv_opts.non_thinking_sampling = sampling_defaults.non_thinking;
+        if (sampling_defaults.non_thinking.has_value()) {
+            log::info("serve: sampling defaults thinking=(" +
+                      format_sampling(sampling_defaults.thinking) + ") non_thinking=(" +
+                      format_sampling(*sampling_defaults.non_thinking) + ")");
+        } else {
+            log::info("serve: sampling defaults=(" + format_sampling(sampling_defaults.thinking) + ")");
         }
         srv_opts.images.enabled = engine->has_vision();
         srv_opts.images.limits.max_tokens = image_max_tokens;
