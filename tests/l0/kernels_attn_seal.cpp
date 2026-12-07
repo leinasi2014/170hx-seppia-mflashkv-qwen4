@@ -652,6 +652,317 @@ bool test_gqa_viterbi_bit_exact(const GpuContext& ctx, Rng& rng) {
     return true;
 }
 
+bool test_gqa_seal_blocks_bit_exact(const GpuContext& ctx, Rng& rng) {
+    const attn::GqaShape shape{16, 2, attn::k_gqa_head_dim};
+    constexpr int k_layers = 18;
+    constexpr int k_b_start = 22;
+    constexpr int k_n_blocks = 4;
+    constexpr int k_pos0 = k_b_start * k_blk + kv::k_seal_distance_tokens;
+    constexpr int k_tokens = k_n_blocks * k_blk;
+    constexpr int k_cap = k_pos0 + k_tokens + k_blk;
+    const std::size_t win_elems =
+        static_cast<std::size_t>(shape.kv_heads) * k_w_ring * static_cast<std::size_t>(shape.head_dim);
+
+    std::vector<std::vector<uint16_t>> h_kwin(k_layers, std::vector<uint16_t>(win_elems, 0u));
+    std::vector<std::vector<uint16_t>> h_vwin(k_layers, std::vector<uint16_t>(win_elems, 0u));
+    for (int li = 0; li < k_layers; ++li) {
+        for (int g = 0; g < shape.kv_heads; ++g) {
+            for (int bi_l = 0; bi_l < k_n_blocks; ++bi_l) {
+                const int bi = k_b_start + bi_l;
+                const int rbase = (bi * k_blk - k_p) & (k_w_ring - 1);
+                for (int slot = 0; slot < k_blk; ++slot) {
+                    const std::size_t row_off =
+                        (static_cast<std::size_t>(g) * k_w_ring +
+                         static_cast<std::size_t>(rbase + slot)) *
+                        static_cast<std::size_t>(shape.head_dim);
+                    for (int d = 0; d < shape.head_dim; ++d) {
+                        float kv_val = 0.0f;
+                        float vv_val = 0.0f;
+                        if (bi_l == 1 && (li & 1) == 0) {
+                            kv_val = 0.0f;
+                            vv_val = 0.0f;
+                        } else if (bi_l == 2 && slot == 0) {
+                            kv_val = (d & 1) ? -1.0f : 1.0f;
+                            vv_val = (d & 2) ? 0.5f : -0.5f;
+                        } else {
+                            const double mu_k = 0.8 * std::sin(0.11 * d + g + 0.37 * li);
+                            const double mu_v = 0.5 * std::cos(0.09 * d + g + 0.29 * li);
+                            kv_val = static_cast<float>(mu_k + 0.45 * rng.normal());
+                            vv_val = static_cast<float>(mu_v + 0.65 * rng.normal());
+                        }
+                        h_kwin[static_cast<std::size_t>(li)][row_off + static_cast<std::size_t>(d)] =
+                            f32_to_bf16(kv_val);
+                        h_vwin[static_cast<std::size_t>(li)][row_off + static_cast<std::size_t>(d)] =
+                            f32_to_bf16(vv_val);
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<DeviceArray<uint16_t>> d_kwin;
+    std::vector<DeviceArray<uint16_t>> d_vwin;
+    d_kwin.reserve(k_layers);
+    d_vwin.reserve(k_layers);
+    for (int li = 0; li < k_layers; ++li) {
+        d_kwin.emplace_back(h_kwin[static_cast<std::size_t>(li)]);
+        d_vwin.emplace_back(h_vwin[static_cast<std::size_t>(li)]);
+    }
+
+    DeviceArray<uint16_t> d_ksrc(
+        static_cast<std::size_t>(k_tokens) * shape.kv_heads * static_cast<std::size_t>(shape.head_dim));
+    DeviceArray<uint16_t> d_vsrc(d_ksrc.count());
+    DeviceArray<uint16_t> d_ksink(
+        static_cast<std::size_t>(shape.kv_heads) * k_p * static_cast<std::size_t>(shape.head_dim));
+    DeviceArray<uint16_t> d_vsink(d_ksink.count());
+    DeviceArray<int64_t> d_pos(1);
+
+    constexpr uint8_t k_sentinel = 0xA5u;
+    for (kv::Format fmt : {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
+        const std::size_t nblks = kv::blocks(fmt, k_cap);
+        const std::size_t kb = attn::gqa_seal_k_block_bytes(fmt, shape.head_dim);
+        const std::size_t vb = attn::gqa_seal_v_block_bytes(fmt, shape.head_dim);
+        const std::size_t ab = attn::gqa_seal_aux_block_bytes(shape.head_dim);
+        const std::size_t k_total = nblks * static_cast<std::size_t>(shape.kv_heads) * kb;
+        const std::size_t v_total = nblks * static_cast<std::size_t>(shape.kv_heads) * vb;
+        const std::size_t a_total = nblks * static_cast<std::size_t>(shape.kv_heads) * ab;
+        const std::vector<uint8_t> k_init(k_total, k_sentinel);
+        const std::vector<uint8_t> v_init(v_total, k_sentinel);
+        const std::vector<uint8_t> a_init(a_total, k_sentinel);
+
+        std::vector<DeviceArray<uint8_t>> dk_blk, dv_blk, da_blk;
+        std::vector<DeviceArray<uint8_t>> dk_step, dv_step, da_step;
+        dk_blk.reserve(k_layers);
+        dv_blk.reserve(k_layers);
+        da_blk.reserve(k_layers);
+        dk_step.reserve(k_layers);
+        dv_step.reserve(k_layers);
+        da_step.reserve(k_layers);
+        for (int li = 0; li < k_layers; ++li) {
+            dk_blk.emplace_back(k_init);
+            dv_blk.emplace_back(v_init);
+            da_blk.emplace_back(a_init);
+            dk_step.emplace_back(k_init);
+            dv_step.emplace_back(v_init);
+            da_step.emplace_back(a_init);
+        }
+
+        attn::GqaSealBlocks sb{};
+        sb.format = fmt;
+        sb.b_start = k_b_start;
+        sb.n_blocks = k_n_blocks;
+        sb.layers = k_layers;
+        sb.shape = shape;
+        for (int li = 0; li < k_layers; ++li) {
+            const auto u = static_cast<std::size_t>(li);
+            sb.k_cache[li] = dk_blk[u].get();
+            sb.v_cache[li] = dv_blk[u].get();
+            sb.aux_cache[li] = da_blk[u].get();
+            sb.k_win[li] = d_kwin[u].get();
+            sb.v_win[li] = d_vwin[u].get();
+        }
+        attn::gqa_seal_blocks(sb, ctx.stream.get());
+        ctx.sync();
+
+        for (int s = 0; s < k_tokens; s += 8) {
+            d_pos.upload(std::vector<int64_t>{static_cast<int64_t>(k_pos0 + s)});
+            attn::GqaSealStep ss{};
+            ss.format = fmt;
+            ss.pos = d_pos.get();
+            ss.m = 8;
+            ss.layers = k_layers;
+            ss.shape = shape;
+            for (int li = 0; li < k_layers; ++li) {
+                const auto u = static_cast<std::size_t>(li);
+                ss.k_cache[li] = dk_step[u].get();
+                ss.v_cache[li] = dv_step[u].get();
+                ss.aux_cache[li] = da_step[u].get();
+                ss.k_win[li] = d_kwin[u].get();
+                ss.v_win[li] = d_vwin[u].get();
+            }
+            attn::gqa_seal_step(ss, ctx.stream.get());
+            ctx.sync();
+        }
+
+        DeviceArray<uint16_t> d_kwin_pack(h_kwin[0]);
+        DeviceArray<uint16_t> d_vwin_pack(h_vwin[0]);
+        DeviceArray<uint8_t> dk_pack(k_init);
+        DeviceArray<uint8_t> dv_pack(v_init);
+        DeviceArray<uint8_t> da_pack(a_init);
+        attn::GqaPackKv pk{};
+        pk.format = fmt;
+        pk.k = d_ksrc.get();
+        pk.v = d_vsrc.get();
+        pk.tokens = k_tokens;
+        pk.pos0 = k_pos0;
+        pk.k_cache = dk_pack.get();
+        pk.v_cache = dv_pack.get();
+        pk.aux_cache = da_pack.get();
+        pk.k_sink = d_ksink.get();
+        pk.v_sink = d_vsink.get();
+        pk.k_win = d_kwin_pack.get();
+        pk.v_win = d_vwin_pack.get();
+        pk.shape = shape;
+        attn::gqa_pack_kv(pk, ctx.stream.get());
+        ctx.sync();
+
+        const auto hk_pack = dk_pack.download();
+        const auto hv_pack = dv_pack.download();
+        const auto ha_pack = da_pack.download();
+
+        const std::size_t k_blk_stride = static_cast<std::size_t>(shape.kv_heads) * kb;
+        const std::size_t v_blk_stride = static_cast<std::size_t>(shape.kv_heads) * vb;
+        const std::size_t a_blk_stride = static_cast<std::size_t>(shape.kv_heads) * ab;
+        const std::size_t k_lo = static_cast<std::size_t>(k_b_start) * k_blk_stride;
+        const std::size_t v_lo = static_cast<std::size_t>(k_b_start) * v_blk_stride;
+        const std::size_t a_lo = static_cast<std::size_t>(k_b_start) * a_blk_stride;
+        const std::size_t k_span = static_cast<std::size_t>(k_n_blocks) * k_blk_stride;
+        const std::size_t v_span = static_cast<std::size_t>(k_n_blocks) * v_blk_stride;
+        const std::size_t a_span = static_cast<std::size_t>(k_n_blocks) * a_blk_stride;
+
+        const int bk = attn::gqa_seal_k_bits(fmt);
+        const int bv = attn::gqa_seal_v_bits(fmt);
+        const std::size_t k_hbytes = static_cast<std::size_t>(bk * 256 + 32);
+        const std::size_t v_hbytes = static_cast<std::size_t>(bv * 256 + 32);
+        std::vector<uint8_t> ref_k(k_hbytes);
+        std::vector<uint8_t> ref_v(v_hbytes);
+        std::vector<uint8_t> ref_a(144);
+
+        for (int li = 0; li < k_layers; ++li) {
+            const auto u = static_cast<std::size_t>(li);
+            const auto hk_b = dk_blk[u].download();
+            const auto hv_b = dv_blk[u].download();
+            const auto ha_b = da_blk[u].download();
+            const auto hk_s = dk_step[u].download();
+            const auto hv_s = dv_step[u].download();
+            const auto ha_s = da_step[u].download();
+
+            SEPPIA_TEST_CHECK(std::memcmp(hk_b.data(), hk_s.data(), k_total) == 0);
+            SEPPIA_TEST_CHECK(std::memcmp(hv_b.data(), hv_s.data(), v_total) == 0);
+            SEPPIA_TEST_CHECK(std::memcmp(ha_b.data(), ha_s.data(), a_total) == 0);
+
+            SEPPIA_TEST_CHECK(std::memcmp(hk_b.data(), k_init.data(), k_lo) == 0);
+            SEPPIA_TEST_CHECK(std::memcmp(hv_b.data(), v_init.data(), v_lo) == 0);
+            SEPPIA_TEST_CHECK(std::memcmp(ha_b.data(), a_init.data(), a_lo) == 0);
+            SEPPIA_TEST_CHECK(
+                std::memcmp(hk_b.data() + k_lo + k_span, k_init.data(), k_total - k_lo - k_span) == 0);
+            SEPPIA_TEST_CHECK(
+                std::memcmp(hv_b.data() + v_lo + v_span, v_init.data(), v_total - v_lo - v_span) == 0);
+            SEPPIA_TEST_CHECK(
+                std::memcmp(ha_b.data() + a_lo + a_span, a_init.data(), a_total - a_lo - a_span) == 0);
+
+            if (li == 0) {
+                SEPPIA_TEST_CHECK(std::memcmp(hk_b.data() + k_lo, hk_pack.data() + k_lo, k_span) == 0);
+                SEPPIA_TEST_CHECK(std::memcmp(hv_b.data() + v_lo, hv_pack.data() + v_lo, v_span) == 0);
+                SEPPIA_TEST_CHECK(std::memcmp(ha_b.data() + a_lo, ha_pack.data() + a_lo, a_span) == 0);
+            }
+            if (li == 0 || li == k_layers - 1) {
+                for (int bi_l = 0; bi_l < k_n_blocks; ++bi_l) {
+                    const int bi = k_b_start + bi_l;
+                    const int rbase = (bi * k_blk - k_p) & (k_w_ring - 1);
+                    for (int g = 0; g < shape.kv_heads; ++g) {
+                        for (int h = 0; h < attn::k_gqa_seal_halves; ++h) {
+                            const std::size_t hb =
+                                (static_cast<std::size_t>(bi) * shape.kv_heads +
+                                 static_cast<std::size_t>(g)) *
+                                    attn::k_gqa_seal_halves +
+                                static_cast<std::size_t>(h);
+                            const std::size_t win_off =
+                                (static_cast<std::size_t>(g) * k_w_ring +
+                                 static_cast<std::size_t>(rbase)) *
+                                    static_cast<std::size_t>(shape.head_dim) +
+                                static_cast<std::size_t>(h * 128);
+                            std::fill(ref_a.begin(), ref_a.end(), uint8_t{0});
+                            cpu_seal_half_block_ref(h_kwin[u].data() + win_off, shape.head_dim, bk,
+                                                    0, ref_k.data(), ref_a.data());
+                            cpu_seal_half_block_ref(h_vwin[u].data() + win_off, shape.head_dim, bv,
+                                                    1, ref_v.data(), ref_a.data());
+                            SEPPIA_TEST_CHECK(std::memcmp(hk_b.data() + hb * k_hbytes, ref_k.data(),
+                                                          k_hbytes) == 0);
+                            SEPPIA_TEST_CHECK(std::memcmp(hv_b.data() + hb * v_hbytes, ref_v.data(),
+                                                          v_hbytes) == 0);
+                            SEPPIA_TEST_CHECK(std::memcmp(ha_b.data() + hb * 144, ref_a.data(),
+                                                          144) == 0);
+                        }
+                    }
+                }
+            }
+        }
+        std::printf("PASS gqa_seal_blocks_bit_exact %s (18L x 4blk ring-wrap == step == pack == cpu)\n",
+                    std::string(kv::name_of(fmt)).c_str());
+    }
+
+    constexpr int k_qsa_layers = 10;
+    constexpr int k_b1 = 24;
+    const std::size_t nblks1 = kv::blocks(kv::Format::seal42, k_cap);
+    const std::size_t kb42 = attn::gqa_seal_k_block_bytes(kv::Format::seal42, shape.head_dim);
+    const std::size_t vb42 = attn::gqa_seal_v_block_bytes(kv::Format::seal42, shape.head_dim);
+    const std::size_t ab42 = attn::gqa_seal_aux_block_bytes(shape.head_dim);
+    const std::size_t k1_tot = nblks1 * static_cast<std::size_t>(shape.kv_heads) * kb42;
+    const std::size_t v1_tot = nblks1 * static_cast<std::size_t>(shape.kv_heads) * vb42;
+    const std::size_t a1_tot = nblks1 * static_cast<std::size_t>(shape.kv_heads) * ab42;
+    std::vector<DeviceArray<uint8_t>> dk1_b, dv1_b, da1_b, dk1_s, dv1_s, da1_s;
+    for (int li = 0; li < k_qsa_layers; ++li) {
+        dk1_b.emplace_back(k1_tot);
+        dv1_b.emplace_back(v1_tot);
+        da1_b.emplace_back(a1_tot);
+        dk1_s.emplace_back(k1_tot);
+        dv1_s.emplace_back(v1_tot);
+        da1_s.emplace_back(a1_tot);
+    }
+    attn::GqaSealBlocks sb1{};
+    sb1.format = kv::Format::seal42;
+    sb1.b_start = k_b1;
+    sb1.n_blocks = 1;
+    sb1.layers = k_qsa_layers;
+    sb1.shape = shape;
+    for (int li = 0; li < k_qsa_layers; ++li) {
+        const auto u = static_cast<std::size_t>(li);
+        sb1.k_cache[li] = dk1_b[u].get();
+        sb1.v_cache[li] = dv1_b[u].get();
+        sb1.aux_cache[li] = da1_b[u].get();
+        sb1.k_win[li] = d_kwin[u].get();
+        sb1.v_win[li] = d_vwin[u].get();
+    }
+    attn::gqa_seal_blocks(sb1, ctx.stream.get());
+    ctx.sync();
+
+    const int64_t p1 = static_cast<int64_t>(k_b1 * k_blk + kv::k_seal_distance_tokens);
+    for (int s = 0; s < k_blk; s += 8) {
+        d_pos.upload(std::vector<int64_t>{p1 + s});
+        attn::GqaSealStep ss1{};
+        ss1.format = kv::Format::seal42;
+        ss1.pos = d_pos.get();
+        ss1.m = 8;
+        ss1.layers = k_qsa_layers;
+        ss1.shape = shape;
+        for (int li = 0; li < k_qsa_layers; ++li) {
+            const auto u = static_cast<std::size_t>(li);
+            ss1.k_cache[li] = dk1_s[u].get();
+            ss1.v_cache[li] = dv1_s[u].get();
+            ss1.aux_cache[li] = da1_s[u].get();
+            ss1.k_win[li] = d_kwin[u].get();
+            ss1.v_win[li] = d_vwin[u].get();
+        }
+        attn::gqa_seal_step(ss1, ctx.stream.get());
+        ctx.sync();
+    }
+    for (int li = 0; li < k_qsa_layers; ++li) {
+        const auto u = static_cast<std::size_t>(li);
+        const auto hk_b = dk1_b[u].download();
+        const auto hv_b = dv1_b[u].download();
+        const auto ha_b = da1_b[u].download();
+        const auto hk_s = dk1_s[u].download();
+        const auto hv_s = dv1_s[u].download();
+        const auto ha_s = da1_s[u].download();
+        SEPPIA_TEST_CHECK(std::memcmp(hk_b.data(), hk_s.data(), k1_tot) == 0);
+        SEPPIA_TEST_CHECK(std::memcmp(hv_b.data(), hv_s.data(), v1_tot) == 0);
+        SEPPIA_TEST_CHECK(std::memcmp(ha_b.data(), ha_s.data(), a1_tot) == 0);
+    }
+    std::printf("PASS gqa_seal_blocks_bit_exact seal42 (10L x 1blk = 640 warps == step)\n");
+    return true;
+}
+
 bool test_compact_seal(const GpuContext& ctx) {
     DeviceArray<uint16_t> dks(static_cast<std::size_t>(k_hkv) * k_p * k_d);
     DeviceArray<uint16_t> dvs(static_cast<std::size_t>(k_hkv) * k_p * k_d);
@@ -1084,6 +1395,7 @@ int main() {
         bool ok = true;
         ok &= test_pack_and_seal_step(ctx, rng);
         ok &= test_gqa_viterbi_bit_exact(ctx, rng);
+        ok &= test_gqa_seal_blocks_bit_exact(ctx, rng);
         ok &= test_compact_seal(ctx);
 
         for (kv::Format fmt : {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {

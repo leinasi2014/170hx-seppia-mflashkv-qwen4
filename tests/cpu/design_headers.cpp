@@ -86,6 +86,37 @@ int main() {
         ps.decode_graph.hit(true);
         SEPPIA_TEST_CHECK(ps.decode_graph.seen && !ps.decode_graph.off);
 
+        ps.reset();
+        ps.decode_graph.hit(true);
+        ps.note("seal_unpack_fallback", "context exceeded 512K");
+        ps.note("seal_unpack_fallback", "context exceeded 512K");
+        ps.note("alpha_fallback", "first reason");
+        const perf::Summary sum{};
+        const perf::EmitLines r1 = ps.take_emit(sum);
+        SEPPIA_TEST_CHECK(r1.summary.find("[seppia:perf]") == 0);
+        SEPPIA_TEST_EQ(r1.warning,
+                       std::string("[seppia:perf:warn] alpha_fallback(x1: first reason); "
+                                   "seal_unpack_fallback(x2: context exceeded 512K)"));
+
+        const perf::EmitLines r2 = ps.take_emit(sum);
+        SEPPIA_TEST_CHECK(r2.warning.empty());
+
+        ps.note("seal_unpack_fallback", "context exceeded 512K");
+        const perf::EmitLines r3 = ps.take_emit(sum);
+        SEPPIA_TEST_EQ(r3.warning,
+                       std::string("[seppia:perf:warn] seal_unpack_fallback(x1: context exceeded 512K)"));
+        {
+            std::lock_guard<std::mutex> lk(ps.notes_mu);
+            SEPPIA_TEST_EQ(ps.notes.at("seal_unpack_fallback").first, std::size_t{3});
+            SEPPIA_TEST_EQ(ps.notes.at("alpha_fallback").first, std::size_t{1});
+        }
+
+        ps.reset();
+        ps.note("seal_unpack_fallback", "after reset");
+        const perf::EmitLines r4 = ps.take_emit(sum);
+        SEPPIA_TEST_EQ(r4.warning,
+                       std::string("[seppia:perf:warn] seal_unpack_fallback(x1: after reset)"));
+
         Options opts{};
         SEPPIA_TEST_CHECK(opts.preset == gpu::Preset::auto_pick);
     });

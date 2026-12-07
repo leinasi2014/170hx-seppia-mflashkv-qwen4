@@ -1090,6 +1090,7 @@ void Qwen4Runtime::reset_state() {
     }
     state_->token_history.clear();
     state_->cur_pos = 0;
+    state_->sealed_blocks = kv::k_seal_sink_tokens / kv::k_seal_block_tokens;
     state_->rope_pos_delta = 0;
     state_->ckpt_meta_dirty = false;
 }
@@ -1234,6 +1235,7 @@ void Qwen4Runtime::restore_device_checkpoint() {
     }
     state_->token_history = state_->ckpt_token_history;
     state_->cur_pos = state_->ckpt_pos;
+    state_->sealed_blocks = sealed_blocks_at(state_->cur_pos);
     state_->rope_pos_delta = state_->ckpt_rope_pos_delta;
 }
 

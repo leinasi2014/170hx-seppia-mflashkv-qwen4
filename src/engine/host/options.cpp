@@ -210,6 +210,9 @@ Options options_from_env(Options base) {
     if (const std::string v = env::str("SEPPIA_SUFFIX_CORPUS"); !v.empty()) {
         base.drafter.suffix_corpus_path = v;
     }
+    if (const std::string v = env::str("SEPPIA_DRAFT_TOKENS"); !v.empty()) {
+        base.drafter.max_tokens = parse::number<int>("SEPPIA_DRAFT_TOKENS", v, v);
+    }
     if (const std::string v = env::str("SEPPIA_MIN_CONFIDENCE"); !v.empty()) {
         base.drafter.min_confidence = parse::number<float>("SEPPIA_MIN_CONFIDENCE", v, v);
         base.drafter.min_confidence_explicit = true;

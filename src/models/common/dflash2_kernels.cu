@@ -1822,6 +1822,9 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
     __shared__ float sm_scores[k_max_top_k];
     __shared__ int32_t sm_pred_tok;
 
+    int32_t draft_count = 0;
+    bool prefix_open = true;
+
     if (tid == 0) {
         sm_pred_tok = anchor_dev != nullptr ? *anchor_dev : anchor_scalar;
     }
@@ -1873,7 +1876,7 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
             const int32_t chosen = cand_ids[c_base + static_cast<std::size_t>(best_idx)];
             draft_tokens_out[slot] = chosen;
             sm_pred_tok = chosen;
-            if (draft_confidences_out != nullptr) {
+            if (conf_threshold > 0.0f || draft_confidences_out != nullptr) {
                 const float temperature = temp_dev != nullptr ? *temp_dev : temp_scalar;
                 const float inv_t =
                     (temperature > 0.0f) ? (1.0f / fmaxf(temperature, 1e-6f)) : 1.0f;
@@ -1882,13 +1885,29 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                     sum_p += expf((sm_scores[c] - best_val) * inv_t);
                 }
                 const float max_prob = (sum_p > 0.0f && sum_p == sum_p) ? (1.0f / sum_p) : 0.0f;
-                draft_confidences_out[slot] =
-                    (conf_threshold > 0.0f) ? ((max_prob > conf_threshold) ? 1.0f : 0.0f) : max_prob;
+                if (conf_threshold > 0.0f) {
+                    const bool pass = (max_prob >= conf_threshold);
+                    if (draft_confidences_out != nullptr) {
+                        draft_confidences_out[slot] = pass ? 1.0f : 0.0f;
+                    }
+                    if (prefix_open) {
+                        if (pass) {
+                            draft_count = slot + 1;
+                        } else {
+                            prefix_open = false;
+                        }
+                    }
+                } else {
+                    draft_confidences_out[slot] = max_prob;
+                    draft_count = slot + 1;
+                }
+            } else {
+                draft_count = slot + 1;
             }
         }
     }
 
-    if (tid == 0 && draft_count_out != nullptr) *draft_count_out = slots;
+    if (tid == 0 && draft_count_out != nullptr) *draft_count_out = draft_count;
 }
 
 }

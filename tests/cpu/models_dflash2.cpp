@@ -196,6 +196,32 @@ void test_enum_and_config() {
     }
 }
 
+void test_settings_resolution() {
+    const draft::Settings def{};
+    SEPPIA_TEST_NEAR(resolve_min_confidence(def), 0.0f, 1e-6);
+    SEPPIA_TEST_EQ(def.max_tokens, 7);
+
+    draft::Settings exp_default{};
+    exp_default.min_confidence = 0.8f;
+    exp_default.min_confidence_explicit = true;
+    SEPPIA_TEST_NEAR(resolve_min_confidence(exp_default), 0.8f, 1e-6);
+
+    draft::Settings exp_zero{};
+    exp_zero.min_confidence = 0.0f;
+    exp_zero.min_confidence_explicit = true;
+    SEPPIA_TEST_NEAR(resolve_min_confidence(exp_zero), 0.0f, 1e-6);
+
+    draft::Settings exp_mid{};
+    exp_mid.min_confidence = 0.35f;
+    exp_mid.min_confidence_explicit = true;
+    SEPPIA_TEST_NEAR(resolve_min_confidence(exp_mid), 0.35f, 1e-6);
+
+    draft::Settings prog{};
+    prog.min_confidence = 0.45f;
+    prog.min_confidence_explicit = false;
+    SEPPIA_TEST_NEAR(resolve_min_confidence(prog), 0.45f, 1e-6);
+}
+
 void test_checkpoint_detection() {
     test::TempDir tmp("dflash2_detect");
     const std::filesystem::path df_dir = tmp.path() / "df";
@@ -301,6 +327,7 @@ void test_nn_ctx_measure_sizing() {
 int main() {
     return seppia::test::run("models_dflash2", [] {
         test_enum_and_config();
+        test_settings_resolution();
         test_checkpoint_detection();
 #ifdef SEPPIA_HAS_CUDA
         test_nn_ctx_measure_sizing();

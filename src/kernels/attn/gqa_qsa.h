@@ -113,6 +113,23 @@ static_assert(!std::is_polymorphic_v<GqaSealStep>);
 
 void gqa_seal_step(const GqaSealStep& args, Stream stream);
 
+struct GqaSealBlocks {
+    kv::Format format = kv::Format::seal2;
+    int64_t b_start = 0;
+    int n_blocks = 0;
+    int layers = 1;
+    void* k_cache[kv::k_max_full_visits]{};
+    void* v_cache[kv::k_max_full_visits]{};
+    void* aux_cache[kv::k_max_full_visits]{};
+    const void* k_win[kv::k_max_full_visits]{};
+    const void* v_win[kv::k_max_full_visits]{};
+    GqaShape shape{};
+};
+static_assert(std::is_trivially_copyable_v<GqaSealBlocks>);
+static_assert(!std::is_polymorphic_v<GqaSealBlocks>);
+
+void gqa_seal_blocks(const GqaSealBlocks& args, Stream stream);
+
 struct QsaIndexAppend {
     const void* k_raw = nullptr;
     const float* k_norm_weight = nullptr;

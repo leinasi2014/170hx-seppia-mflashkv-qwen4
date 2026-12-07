@@ -1613,29 +1613,43 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, const StageState& st, int layer_idx,
     }
 }
 
-void Qwen4Runtime::seal_step_stage(const StageState& st, int m) const {
-    if (!kv::is_sealed(state_->kv_fmt) || st.num_full() <= 0) return;
+void Qwen4Runtime::seal_committed_blocks(int committed_pos) {
+    if (!kv::is_sealed(state_->kv_fmt)) return;
+    const int target = sealed_blocks_at(committed_pos);
+    if (target <= state_->sealed_blocks) return;
+    const int b_start = state_->sealed_blocks;
+    const int n_blocks = target - b_start;
     const int iv = model_.full_attn_interval > 0 ? model_.full_attn_interval : k_full_interval;
-    kernels::attn::GqaSealStep seal{};
-    seal.format = state_->kv_fmt;
-    seal.pos = st.dev_pos;
-    seal.m = m;
-    seal.layers = st.num_full();
-    for (int i = 0; i < st.num_full(); ++i) {
-        const auto f = static_cast<std::size_t>(
-            full_attn_index(st.full_layers[static_cast<std::size_t>(i)], iv));
-        seal.k_cache[i] = st.kv_k[f];
-        seal.v_cache[i] = st.kv_v[f];
-        seal.aux_cache[i] = st.kv_aux[f];
-        seal.k_win[i] = st.kv_k_win[f];
-        seal.v_win[i] = st.kv_v_win[f];
-    }
-    seal.shape = kernels::attn::GqaShape{
+    const kernels::attn::GqaShape shape{
         .q_heads = local_model_.q_heads,
         .kv_heads = local_model_.kv_heads,
         .head_dim = local_model_.head_dim,
     };
-    kernels::attn::gqa_seal_step(seal, st.stream.get());
+    for (const StageState& st : state_->stages) {
+        const int nf = st.num_full();
+        if (nf <= 0) continue;
+        const cuda::ScopedDevice guard(st.spec.device);
+        for (int base = 0; base < nf; base += kv::k_max_full_visits) {
+            const int count = std::min(kv::k_max_full_visits, nf - base);
+            kernels::attn::GqaSealBlocks seal{};
+            seal.format = state_->kv_fmt;
+            seal.b_start = b_start;
+            seal.n_blocks = n_blocks;
+            seal.layers = count;
+            for (int i = 0; i < count; ++i) {
+                const auto f = static_cast<std::size_t>(
+                    full_attn_index(st.full_layers[static_cast<std::size_t>(base + i)], iv));
+                seal.k_cache[i] = st.kv_k[f];
+                seal.v_cache[i] = st.kv_v[f];
+                seal.aux_cache[i] = st.kv_aux[f];
+                seal.k_win[i] = st.kv_k_win[f];
+                seal.v_win[i] = st.kv_v_win[f];
+            }
+            seal.shape = shape;
+            kernels::attn::gqa_seal_blocks(seal, st.stream.get());
+        }
+    }
+    state_->sealed_blocks = target;
 }
 
 void Qwen4Runtime::emit_decode_segment(nn::Ctx& c, const StageState& st, const DecodeSegment& seg,
@@ -1674,7 +1688,6 @@ void Qwen4Runtime::emit_decode_segment(nn::Ctx& c, const StageState& st, const D
                   next_layer_wants_hc_q8(st, il, seg.end, fuse_head, m), 0, st.dev_pos, nullptr,
                   false, sparse_qsa, record_snapshots, taps, qsa_block_bucket);
     }
-    if (seg.end == st.spec.layer_end && !c.is_measuring()) seal_step_stage(st, m);
     if (!fuse_head) return;
 
     const int last_slot = tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)];
@@ -1798,6 +1811,10 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
         }
     }
 
+    if (!record_snapshots) {
+        seal_committed_blocks(state_->cur_pos + m);
+    }
+
     if (use_graph) {
         if (record_snapshots) {
             perf::state().spec_graph.hit(graph_ok, graph_err);
@@ -1834,6 +1851,9 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
 
     if (req.start_pos < static_cast<int>(state_->token_history.size())) {
         state_->token_history.resize(static_cast<std::size_t>(req.start_pos));
+    }
+    if (req.start_pos < state_->cur_pos) {
+        state_->sealed_blocks = std::min(state_->sealed_blocks, sealed_blocks_at(req.start_pos));
     }
 
     const bool has_images = !req.images.empty();
@@ -2263,6 +2283,13 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                                      chunk_toks.end());
         done += n;
         state_->cur_pos = pos0 + n;
+        if (kv::is_sealed(state_->kv_fmt)) {
+            const int chunk_sealed =
+                std::max(kv::k_seal_sink_tokens,
+                         pos0 + n - kv::k_seal_distance_tokens + kv::k_seal_block_tokens - 1) /
+                kv::k_seal_block_tokens;
+            state_->sealed_blocks = std::max(state_->sealed_blocks, chunk_sealed);
+        }
         ple_staged_for_cur = false;
         if (state_->has_ple && done < total && !req.cancel.is_requested()) {
             stage_ple_for(done);

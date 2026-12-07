@@ -1,7 +1,9 @@
 #include "core/host/perf.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace seppia::perf {
 namespace {
@@ -29,6 +31,7 @@ void State::reset() {
     decode_graph = spec_graph = l2_hints = prefill_gemm_pin = sliding_l2_split = moe_mma = {};
     std::lock_guard<std::mutex> lk(notes_mu);
     notes.clear();
+    emitted_notes.clear();
 }
 
 void State::note(const char* tag, const char* reason) {
@@ -38,7 +41,7 @@ void State::note(const char* tag, const char* reason) {
     if (entry.second.empty() && reason && *reason) entry.second = reason;
 }
 
-void State::emit(const Summary& s) const {
+EmitLines State::take_emit(const Summary& s) const {
     const double accept = s.spec_rounds > 0
                               ? static_cast<double>(s.spec_accepted_tokens) / static_cast<double>(s.spec_rounds)
                               : 0.0;
@@ -58,7 +61,9 @@ void State::emit(const Summary& s) const {
         static_cast<int>(s.reuse_mode.size()), reuse_ptr,
         s.reused_tokens, s.prompt_tokens - s.reused_tokens,
         s.generated_tokens, accept, s.prefill_s, s.decode_s, s.ttft_s, total_s);
-    write_stderr(buf);
+
+    EmitLines out{};
+    out.summary = buf;
 
     std::string warns;
     auto add_warn = [&](std::string_view item) {
@@ -78,14 +83,37 @@ void State::emit(const Summary& s) const {
             add_warn(std::string(name) + "=OFF(" + (g->reason ? g->reason : "unknown") + ")");
         }
     }
+    struct NoteDelta {
+        std::string tag;
+        std::size_t count;
+        std::string reason;
+    };
+    std::vector<NoteDelta> deltas;
     {
         std::lock_guard<std::mutex> lk(notes_mu);
         for (const auto& [tag, info] : notes) {
-            add_warn(tag + "(x" + std::to_string(info.first) + ": " +
-                     (info.second.empty() ? std::string("fallback") : info.second) + ")");
+            const auto it = emitted_notes.find(tag);
+            const std::size_t prev = it != emitted_notes.end() ? it->second : 0;
+            if (info.first > prev) {
+                deltas.push_back(NoteDelta{tag, info.first - prev, info.second});
+                emitted_notes[tag] = info.first;
+            }
         }
     }
-    if (!warns.empty()) write_stderr("[seppia:perf:warn] " + warns);
+    std::sort(deltas.begin(), deltas.end(),
+              [](const NoteDelta& a, const NoteDelta& b) { return a.tag < b.tag; });
+    for (const NoteDelta& d : deltas) {
+        add_warn(d.tag + "(x" + std::to_string(d.count) + ": " +
+                 (d.reason.empty() ? std::string("fallback") : d.reason) + ")");
+    }
+    if (!warns.empty()) out.warning = "[seppia:perf:warn] " + warns;
+    return out;
+}
+
+void State::emit(const Summary& s) const {
+    const EmitLines lines = take_emit(s);
+    write_stderr(lines.summary);
+    if (!lines.warning.empty()) write_stderr(lines.warning);
 }
 
 }  // namespace seppia::perf

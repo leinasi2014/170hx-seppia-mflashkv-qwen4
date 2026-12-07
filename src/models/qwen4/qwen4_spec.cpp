@@ -107,6 +107,9 @@ void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
     }
     slot.pos[0] = static_cast<int64_t>(position);
     slot.pos[1] = static_cast<int64_t>(position) + state_->rope_pos_delta;
+    if (position < state_->cur_pos) {
+        state_->sealed_blocks = std::min(state_->sealed_blocks, sealed_blocks_at(position));
+    }
     state_->last_set_m = m;
     state_->cur_pos = position;
 
@@ -393,17 +396,23 @@ SpecStats Qwen4Runtime::run_spec_decode(
             const int32_t next_tok = sample_first(logits);
             ++stats.generated_tokens;
             ++stats.rounds;
+            const bool pre_cancelled = cancel.is_requested();
             bool stopped_by_cb = false;
             if (on_tokens) {
                 const std::array<int32_t, 1> emitted{next_tok};
                 stopped_by_cb = !on_tokens(emitted);
             }
-            const bool cancelled = cancel.is_requested();
+            const bool cancelled = pre_cancelled || cancel.is_requested();
             const bool hit_stop = is_stop_token(next_tok, stop_ids);
             const bool hit_len = stats.generated_tokens >= max_new_tokens;
             const bool hit_ctx = pos >= state_->max_ctx;
             if (cancelled || hit_stop || hit_len || stopped_by_cb || hit_ctx) {
-                drafter.finish_round({}, nullptr, taps_dev, round_pos + 1, state_->head().stream.get());
+                drafter.finish_round({}, nullptr, taps_dev, round_pos + 1, hs);
+                for (const StageState& st : state_->stages) {
+                    if (st.stage_idx == state_->head_stage_idx) continue;
+                    const cuda::ScopedDevice guard(st.spec.device);
+                    cuda::sync_download(st.stream.get());
+                }
                 stats.finish = finish_reason_of(cancelled, hit_stop, hit_len, stopped_by_cb);
                 break;
             }
@@ -473,6 +482,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         }
         pos = round_pos + keep_acc + 1;
         state_->cur_pos = pos;
+        seal_committed_blocks(pos);
 
         const std::span<const int32_t> emit_span(committed.data(), static_cast<std::size_t>(emit_n));
         const bool pre_cancelled = cancel.is_requested();

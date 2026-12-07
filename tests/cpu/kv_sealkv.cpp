@@ -340,6 +340,143 @@ void test_seal42_checkpoint_park_ring_wrap() {
                       free_tight - margin);
 }
 
+void test_post_commit_block_frontier() {
+    static constexpr int P = kv::k_seal_sink_tokens;
+    static constexpr int W = kv::k_seal_ring_tokens;
+    static constexpr int D = kv::k_seal_distance_tokens;
+    static constexpr int B = kv::k_seal_block_tokens;
+    auto frontier = [](int pos) noexcept { return std::max(P, pos - D) / B; };
+    auto prefill_b_start = [](int pos0) noexcept { return std::max(P, pos0 - D) / B; };
+    auto prefill_b_end = [](int end_pos) noexcept {
+        return std::max(P, end_pos - D + B - 1) / B;
+    };
+
+    for (int p = 0; p <= 2048; ++p) {
+        const int sb = frontier(p);
+        SEPPIA_TEST_EQ(sb, prefill_b_start(p));
+        const int sealed_hi = sb * B;
+        for (int m = 1; m <= 8; ++m) {
+            SEPPIA_TEST_CHECK(kv::seal_boundary(p + m) <= sealed_hi);
+        }
+    }
+
+    constexpr int k_cap = 1600;
+    uint64_t rng = 0x5EED42A2ULL;
+    for (int prompt_len : {127, 128, 336, 337, 351, 352, 500, 777}) {
+        std::vector<int> sink(static_cast<std::size_t>(P), -1);
+        std::vector<int> win(static_cast<std::size_t>(W), -1);
+        std::vector<int> sealed(static_cast<std::size_t>(k_cap), -1);
+        int sealed_blocks = P / B;
+        int cur_pos = 0;
+
+        auto do_prefill = [&](int start_pos, int len, int tag) {
+            if (start_pos < cur_pos) {
+                sealed_blocks = std::min(sealed_blocks, frontier(start_pos));
+            }
+            const int end_pos = start_pos + len;
+            const int b0 = prefill_b_start(start_pos);
+            const int b1 = prefill_b_end(end_pos);
+            SEPPIA_TEST_CHECK(b0 <= sealed_blocks);
+            for (int bi = b0; bi < b1; ++bi) {
+                for (int slot = 0; slot < B; ++slot) {
+                    const int t = bi * B + slot;
+                    const int val = (t < start_pos)
+                                        ? win[static_cast<std::size_t>((t - P) & (W - 1))]
+                                        : (tag * 100000 + t);
+                    sealed[static_cast<std::size_t>(t)] = val;
+                }
+            }
+            for (int t = start_pos; t < end_pos; ++t) {
+                const int val = tag * 100000 + t;
+                if (t < P) sink[static_cast<std::size_t>(t)] = val;
+                else win[static_cast<std::size_t>((t - P) & (W - 1))] = val;
+            }
+            cur_pos = end_pos;
+            sealed_blocks = std::max(sealed_blocks, b1);
+        };
+
+        auto do_seal_committed = [&](int pos) {
+            const int target = frontier(pos);
+            if (target <= sealed_blocks) return;
+            for (int bi = sealed_blocks; bi < target; ++bi) {
+                for (int slot = 0; slot < B; ++slot) {
+                    const int t = bi * B + slot;
+                    sealed[static_cast<std::size_t>(t)] =
+                        win[static_cast<std::size_t>((t - P) & (W - 1))];
+                }
+            }
+            sealed_blocks = target;
+        };
+
+        auto verify_visible = [&](int len, const std::vector<int>& expected) {
+            const int m_cut = kv::seal_boundary(len);
+            for (int t = 0; t < len; ++t) {
+                const int got = t < P     ? sink[static_cast<std::size_t>(t)]
+                                : t < m_cut ? sealed[static_cast<std::size_t>(t)]
+                                            : win[static_cast<std::size_t>((t - P) & (W - 1))];
+                SEPPIA_TEST_EQ(got, expected[static_cast<std::size_t>(t)]);
+            }
+        };
+
+        do_prefill(0, prompt_len, 1);
+        std::vector<int> truth1(static_cast<std::size_t>(prompt_len));
+        for (int t = 0; t < prompt_len; ++t) truth1[static_cast<std::size_t>(t)] = 100000 + t;
+        verify_visible(prompt_len, truth1);
+
+        const auto ckpt_sink = sink;
+        const auto ckpt_win = win;
+        const int ckpt_pos = cur_pos;
+
+        while (cur_pos < prompt_len + 320) {
+            rng = math::splitmix64(rng);
+            const int m = static_cast<int>(rng % 8u) + 1;
+            const int keep = static_cast<int>((rng >> 8) % static_cast<uint64_t>(m)) + 1;
+            for (int i = 0; i < m; ++i) {
+                const int t = cur_pos + i;
+                const int val = (i < keep) ? (100000 + t) : (-999999 - t);
+                if (t < P) sink[static_cast<std::size_t>(t)] = val;
+                else win[static_cast<std::size_t>((t - P) & (W - 1))] = val;
+            }
+            for (int i = 0; i < keep; ++i) truth1.push_back(100000 + cur_pos + i);
+            verify_visible(cur_pos + keep, truth1);
+            cur_pos += keep;
+            do_seal_committed(cur_pos);
+            verify_visible(cur_pos, truth1);
+        }
+
+        const int ext_len = 97;
+        do_prefill(cur_pos, ext_len, 1);
+        for (int t = static_cast<int>(truth1.size()); t < cur_pos; ++t) {
+            truth1.push_back(100000 + t);
+        }
+        verify_visible(cur_pos, truth1);
+
+        sink = ckpt_sink;
+        win = ckpt_win;
+        cur_pos = ckpt_pos;
+        sealed_blocks = frontier(cur_pos);
+        std::vector<int> truth2(truth1.begin(), truth1.begin() + ckpt_pos);
+        verify_visible(cur_pos, truth2);
+
+        while (cur_pos < prompt_len + 320) {
+            rng = math::splitmix64(rng);
+            const int m = static_cast<int>(rng % 8u) + 1;
+            const int keep = static_cast<int>((rng >> 8) % static_cast<uint64_t>(m)) + 1;
+            for (int i = 0; i < m; ++i) {
+                const int t = cur_pos + i;
+                const int val = (i < keep) ? (200000 + t) : (-888888 - t);
+                if (t < P) sink[static_cast<std::size_t>(t)] = val;
+                else win[static_cast<std::size_t>((t - P) & (W - 1))] = val;
+            }
+            for (int i = 0; i < keep; ++i) truth2.push_back(200000 + cur_pos + i);
+            verify_visible(cur_pos + keep, truth2);
+            cur_pos += keep;
+            do_seal_committed(cur_pos);
+            verify_visible(cur_pos, truth2);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -350,5 +487,6 @@ int main() {
         test_specs_and_fit_ctx();
         test_frame_and_rollback_geometry();
         test_seal42_checkpoint_park_ring_wrap();
+        test_post_commit_block_frontier();
     });
 }

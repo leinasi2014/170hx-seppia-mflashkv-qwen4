@@ -45,6 +45,11 @@ struct Summary {
     double ttft_s = 0.0;
 };
 
+struct EmitLines {
+    std::string summary;
+    std::string warning;
+};
+
 struct State {
     Gate decode_graph;
     Gate spec_graph;
@@ -54,9 +59,11 @@ struct State {
     Gate moe_mma;
     mutable std::mutex notes_mu;
     std::unordered_map<std::string, std::pair<std::size_t, std::string>> notes;
+    mutable std::unordered_map<std::string, std::size_t> emitted_notes;
 
     void reset();
     void note(const char* tag, const char* reason);
+    EmitLines take_emit(const Summary& summary) const;
     void emit(const Summary& summary) const;
 };
 

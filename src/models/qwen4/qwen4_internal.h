@@ -29,6 +29,7 @@
 
 #include <cuda_bf16.h>
 
+#include <algorithm>
 #include <array>
 #include <condition_variable>
 #include <cstddef>
@@ -186,6 +187,11 @@ struct GraphKey {
 inline constexpr std::size_t gdn_ver_ba_a_offset(int v_heads) noexcept {
     return (static_cast<std::size_t>(k_max_decode_m) * static_cast<std::size_t>(v_heads) + 7u) &
            ~std::size_t{7u};
+}
+
+inline constexpr int sealed_blocks_at(int pos) noexcept {
+    return std::max(kv::k_seal_sink_tokens, pos - kv::k_seal_distance_tokens) /
+           kv::k_seal_block_tokens;
 }
 
 struct StageState {
@@ -360,6 +366,7 @@ struct State {
     std::vector<int32_t> token_history;
     std::vector<int32_t> ckpt_token_history;
     int cur_pos = 0;
+    int sealed_blocks = kv::k_seal_sink_tokens / kv::k_seal_block_tokens;
     int ckpt_pos = 0;
     int64_t rope_pos_delta = 0;
     int64_t ckpt_rope_pos_delta = 0;
@@ -592,7 +599,7 @@ class Qwen4Runtime final : public ModelRuntime {
     void transfer_hc(int from_stage, int rows);
     const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots);
     void commit_verify_to(int accepted_idx);
-    void seal_step_stage(const StageState& st, int m) const;
+    void seal_committed_blocks(int committed_pos);
 
     RuntimeConfig cfg_{};
     ModelConfig model_{};

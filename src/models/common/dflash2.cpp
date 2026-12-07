@@ -377,7 +377,8 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                v.succ_codebook, &v.params->block_ids[0], 0, &v.params->temperature,
                                0.0f, &v.params->seed, 0, num_pred, top_k, rank, post_cap,
                                v.params->draft_tokens, &v.params->draft_count,
-                               v.params->draft_confidences, v.min_confidence, c.stream);
+                               (v.min_confidence > 0.0f) ? v.params->draft_confidences : nullptr,
+                               v.min_confidence, c.stream);
     }
 }
 
@@ -762,10 +763,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                          : (settings.weight_format == weights::DenseFormat::int8
                                 ? weights::DenseFormat::int8
                                 : weights::DenseFormat::bf16)),
-      min_confidence_((settings.min_confidence_explicit ||
-                       std::fabs(settings.min_confidence - 0.8f) > 1e-6f)
-                          ? settings.min_confidence
-                          : 0.0f),
+      min_confidence_(resolve_min_confidence(settings)),
       last_stream_(stream) {
     const std::filesystem::path dir = resolve_dflash2_path(settings, model_path);
     cfg_ = load_config(dir);
@@ -989,10 +987,12 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
 
     if (use_cuda_graphs_) ensure_graph(stream);
 
-    char msg[160];
+    char msg[200];
     std::snprintf(msg, sizeof(msg),
-                  "dflash2: loaded %d layers, block=%d, ring=%d, format=%.*s, heap=%.1f MiB",
-                  cfg_.num_layers, cfg_.block_size, ring_slots_,
+                  "dflash2: loaded %d layers, block=%d, max_tokens=%d, min_conf=%.2f, ring=%d, "
+                  "format=%.*s, heap=%.1f MiB",
+                  cfg_.num_layers, cfg_.block_size, max_tokens_,
+                  static_cast<double>(min_confidence_), ring_slots_,
                   static_cast<int>(weights::name_of(weight_format_).size()),
                   weights::name_of(weight_format_).data(),
                   static_cast<double>(heap_.used_bytes()) / (1024.0 * 1024.0));

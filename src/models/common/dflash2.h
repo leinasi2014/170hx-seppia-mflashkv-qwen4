@@ -91,6 +91,17 @@ Config load_config(const std::filesystem::path& checkpoint_dir);
 std::optional<std::filesystem::path> resolve_checkpoint_dir(const std::filesystem::path& path);
 bool is_dflash2_checkpoint(const std::filesystem::path& path);
 
+inline constexpr float resolve_min_confidence(const draft::Settings& settings) noexcept {
+    float v = 0.0f;
+    if (settings.min_confidence_explicit) {
+        v = settings.min_confidence;
+    } else {
+        const float diff = settings.min_confidence - 0.8f;
+        if (diff > 1e-6f || diff < -1e-6f) v = settings.min_confidence;
+    }
+    return v > 0.0f ? v : 0.0f;
+}
+
 #ifdef SEPPIA_HAS_CUDA
 
 struct LayerWeights {

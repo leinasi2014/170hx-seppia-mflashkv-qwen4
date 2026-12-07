@@ -105,6 +105,7 @@ void test_env_parsing() {
     test::ScopedEnv e_ctx("SEPPIA_CTX", "auto:262144");
     test::ScopedEnv e_chunk("SEPPIA_PREFILL_CHUNK", "1024");
     test::ScopedEnv e_drafter("SEPPIA_DRAFTER", "dspark");
+    test::ScopedEnv e_dtok("SEPPIA_DRAFT_TOKENS", "5");
     test::ScopedEnv e_conf("SEPPIA_MIN_CONFIDENCE", "0.75");
     test::ScopedEnv e_embed("SEPPIA_EMBED_HOST", "true");
     test::ScopedEnv e_vis("SEPPIA_VISION", "false");
@@ -128,7 +129,9 @@ void test_env_parsing() {
     SEPPIA_TEST_EQ(opt.overrides.ctx->tokens, 262144);
     SEPPIA_TEST_EQ(opt.overrides.prefill_chunk_tokens.value_or(0), 1024);
     SEPPIA_TEST_CHECK(opt.overrides.drafter == draft::Kind::dspark);
+    SEPPIA_TEST_EQ(opt.drafter.max_tokens, 5);
     SEPPIA_TEST_NEAR(opt.drafter.min_confidence, 0.75, 1e-6);
+    SEPPIA_TEST_CHECK(opt.drafter.min_confidence_explicit);
     SEPPIA_TEST_CHECK(opt.overrides.is_embed_host == true);
     SEPPIA_TEST_CHECK(opt.overrides.has_vision == false);
     SEPPIA_TEST_NEAR(opt.edit.steer_scale, 1.5, 1e-6);
@@ -158,6 +161,8 @@ void test_validation_and_resolve() {
     {
         Options bad;
         bad.drafter.max_tokens = 0;
+        SEPPIA_TEST_THROWS(validate_options(bad), std::invalid_argument);
+        bad.drafter.max_tokens = 17;
         SEPPIA_TEST_THROWS(validate_options(bad), std::invalid_argument);
     }
     {
@@ -264,12 +269,40 @@ void test_cli_quant_flags() {
         SEPPIA_TEST_CHECK(opt_df.overrides.drafter == draft::Kind::dflash2);
         SEPPIA_TEST_CHECK(opt_df.drafter.weights_path == std::filesystem::path("/tmp/dflash2"));
         SEPPIA_TEST_CHECK(!opt_df.drafter.min_confidence_explicit);
+        SEPPIA_TEST_EQ(opt_df.drafter.max_tokens, 7);
         const Options opt_d4 = parse_args(
-            {"seppia", "model", "--quant", "draft=int4", "--min-confidence", "0.35"});
+            {"seppia", "model", "--quant", "draft=int4", "--draft-tokens", "4",
+             "--min-confidence", "0.35"});
         SEPPIA_TEST_CHECK(opt_d4.overrides.draft == weights::DenseFormat::int4);
+        SEPPIA_TEST_EQ(opt_d4.drafter.max_tokens, 4);
         SEPPIA_TEST_CHECK(opt_d4.drafter.min_confidence_explicit);
         SEPPIA_TEST_NEAR(opt_d4.drafter.min_confidence, 0.35f, 1e-6);
         validate_options(opt_d4);
+        {
+            test::ScopedEnv e_dtok("SEPPIA_DRAFT_TOKENS", "3");
+            test::ScopedEnv e_mc("SEPPIA_MIN_CONFIDENCE", "0.8");
+            const Options from_env = parse_args({"seppia", "model"});
+            SEPPIA_TEST_EQ(from_env.drafter.max_tokens, 3);
+            SEPPIA_TEST_CHECK(from_env.drafter.min_confidence_explicit);
+            SEPPIA_TEST_NEAR(from_env.drafter.min_confidence, 0.8f, 1e-6);
+            const Options cli_override =
+                parse_args({"seppia", "model", "--draft-tokens", "16", "--min-confidence", "0"});
+            SEPPIA_TEST_EQ(cli_override.drafter.max_tokens, 16);
+            SEPPIA_TEST_CHECK(cli_override.drafter.min_confidence_explicit);
+            SEPPIA_TEST_NEAR(cli_override.drafter.min_confidence, 0.0f, 1e-6);
+        }
+        SEPPIA_TEST_THROWS((void)parse_args({"seppia", "model", "--draft-tokens", "0"}),
+                           std::invalid_argument);
+        SEPPIA_TEST_THROWS((void)parse_args({"seppia", "model", "--draft-tokens", "17"}),
+                           std::invalid_argument);
+        SEPPIA_TEST_THROWS((void)parse_args({"seppia", "model", "--draft-tokens", "-2"}),
+                           std::invalid_argument);
+        SEPPIA_TEST_THROWS((void)parse_args({"seppia", "model", "--draft-tokens", "abc"}),
+                           std::exception);
+        SEPPIA_TEST_THROWS((void)parse_args({"seppia", "model", "--min-confidence", "-0.1"}),
+                           std::invalid_argument);
+        SEPPIA_TEST_THROWS((void)parse_args({"seppia", "model", "--min-confidence", "1.1"}),
+                           std::invalid_argument);
         SEPPIA_TEST_THROWS((void)parse_args({"seppia", "model", "--quant", "draft=fp8"}),
                            std::invalid_argument);
 
