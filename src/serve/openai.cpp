@@ -7,6 +7,7 @@
 #include "seppia/draft.h"
 #include "seppia/edit.h"
 #include "seppia/kv.h"
+#include "text/unicode.h"
 
 #include <algorithm>
 #include <climits>
@@ -17,11 +18,14 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <system_error>
 
 namespace seppia::serve {
 namespace {
 
 constexpr int32_t k_fallback_image_placeholder_id = 200054;
+constexpr std::size_t k_max_append_system_bytes = std::size_t{1} << 20;
+constexpr std::string_view k_utf8_bom = "\xEF\xBB\xBF";
 
 struct Bound {
     double value;
@@ -359,8 +363,59 @@ struct RenderedChatPrompt {
     text::ToolParamTypes tool_param_types;
 };
 
+std::string_view trim_system_patch_ws(std::string_view text) noexcept {
+    const auto is_ws = [](char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (!text.empty() && is_ws(text.front())) text.remove_prefix(1);
+    while (!text.empty() && is_ws(text.back())) text.remove_suffix(1);
+    return text;
+}
+
+bool array_has_non_empty_text(const Json& arr) {
+    for (const Json& part : arr) {
+        if (part.is_string() && !part.get_ref<const std::string&>().empty()) return true;
+        if (part.is_object()) {
+            const std::string* t = string_at(part, "text");
+            if (t && !t->empty()) return true;
+        }
+    }
+    return false;
+}
+
+Json apply_system_patch(const Json& messages, std::string_view append_system) {
+    Json msgs = messages;
+    if (!msgs.is_array() || msgs.empty() || !msgs[0].is_object()) return msgs;
+    const std::string* role = string_at(msgs[0], "role");
+    if (!role) return msgs;
+    if (*role == "system" || *role == "developer") {
+        const auto it = msgs[0].find("content");
+        if (it == msgs[0].end() || it->is_null()) {
+            msgs[0]["content"] = std::string(append_system);
+        } else if (it->is_string()) {
+            const std::string& existing = it->get_ref<const std::string&>();
+            std::string combined =
+                existing.empty() ? std::string(append_system)
+                                 : (existing + "\n\n" + std::string(append_system));
+            *it = std::move(combined);
+        } else if (it->is_array()) {
+            const bool has_text = array_has_non_empty_text(*it);
+            it->push_back(Json{
+                {"type", "text"},
+                {"text",
+                 has_text ? ("\n\n" + std::string(append_system)) : std::string(append_system)},
+            });
+        }
+        return msgs;
+    }
+    msgs.insert(msgs.begin(),
+                Json{{"role", "system"}, {"content", std::string(append_system)}});
+    return msgs;
+}
+
 RenderedChatPrompt render_chat_prompt(const Json& body, const text::ChatFormat& fmt,
-                                      const ImageOptions& image_options) {
+                                      const ImageOptions& image_options,
+                                      std::string_view append_system) {
     Json kwargs = Json::object();
     if (const auto it = body.find("chat_template_kwargs"); it != body.end() && truthy(*it)) {
         if (!it->is_object()) {
@@ -431,6 +486,12 @@ RenderedChatPrompt render_chat_prompt(const Json& body, const text::ChatFormat& 
         trimmed_messages = trim_excess_images(msg_ref, image_options.max_images, image_parts.size());
         image_parts.resize(static_cast<std::size_t>(image_options.max_images));
         render_messages = &trimmed_messages;
+    }
+
+    Json patched_messages;
+    if (!append_system.empty() && render_messages->is_array() && !render_messages->empty()) {
+        patched_messages = apply_system_patch(*render_messages, append_system);
+        render_messages = &patched_messages;
     }
 
     RenderedChatPrompt out;
@@ -506,13 +567,64 @@ void apply_sampling_overrides(SamplingDefaults& defaults, const SamplingOverride
     }
 }
 
+std::string load_append_system_file(const std::filesystem::path& path) {
+    if (path.empty()) {
+        throw std::runtime_error("append-system-file: path is empty");
+    }
+    std::error_code ec;
+    if (std::filesystem::is_directory(path, ec)) {
+        throw std::runtime_error("append-system-file '" + path.string() + "': path is a directory");
+    }
+    if (std::filesystem::is_regular_file(path, ec)) {
+        const uintmax_t fsz = std::filesystem::file_size(path, ec);
+        if (!ec && fsz > k_max_append_system_bytes) {
+            throw std::runtime_error("append-system-file '" + path.string() +
+                                     "': file exceeds 1048576 bytes");
+        }
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        throw std::runtime_error("append-system-file '" + path.string() + "': cannot open file");
+    }
+    std::string raw;
+    char buf[8192];
+    while (in) {
+        in.read(buf, static_cast<std::streamsize>(sizeof(buf)));
+        const std::streamsize got = in.gcount();
+        if (got > 0) {
+            const std::size_t chunk = static_cast<std::size_t>(got);
+            if (chunk > k_max_append_system_bytes - raw.size()) {
+                throw std::runtime_error("append-system-file '" + path.string() +
+                                         "': file exceeds 1048576 bytes");
+            }
+            raw.append(buf, chunk);
+        }
+    }
+    if (in.bad()) {
+        throw std::runtime_error("append-system-file '" + path.string() + "': read failed");
+    }
+    if (!text::unicode::is_valid_utf8(raw)) {
+        throw std::runtime_error("append-system-file '" + path.string() +
+                                 "': file is not valid UTF-8");
+    }
+    std::string_view view(raw);
+    if (view.starts_with(k_utf8_bom)) view.remove_prefix(k_utf8_bom.size());
+    const std::string_view trimmed = trim_system_patch_ws(view);
+    if (trimmed.empty()) {
+        throw std::runtime_error("append-system-file '" + path.string() +
+                                 "': file is empty after trimming");
+    }
+    return std::string(trimmed);
+}
+
 ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
-                          const SamplingDefaults& defaults, const ImageOptions& image_options) {
+                          const SamplingDefaults& defaults, const ImageOptions& image_options,
+                          std::string_view append_system) {
     if (parse_int_field(body, "n", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
         throw BadRequest("only n=1 is supported", "n");
     }
 
-    RenderedChatPrompt prompt = render_chat_prompt(body, fmt, image_options);
+    RenderedChatPrompt prompt = render_chat_prompt(body, fmt, image_options, append_system);
     ChatRequest req;
     req.images = std::move(prompt.images);
 
@@ -597,14 +709,15 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
 }
 
 ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
-                          const Sampling& defaults, const ImageOptions& image_options) {
+                          const Sampling& defaults, const ImageOptions& image_options,
+                          std::string_view append_system) {
     return parse_request(body, fmt, max_model_len, SamplingDefaults{defaults, std::nullopt},
-                         image_options);
+                         image_options, append_system);
 }
 
 int64_t count_prompt_tokens(const Json& body, const text::ChatFormat& fmt,
-                            const ImageOptions& image_options) {
-    const RenderedChatPrompt prompt = render_chat_prompt(body, fmt, image_options);
+                            const ImageOptions& image_options, std::string_view append_system) {
+    const RenderedChatPrompt prompt = render_chat_prompt(body, fmt, image_options, append_system);
     return static_cast<int64_t>(prompt.rendered.ids.size());
 }
 

@@ -1,6 +1,7 @@
 #include "serve/chat.h"
 
 #include "core/host/log.h"
+#include "core/host/parse.h"
 #include "serve/anthropic.h"
 #include "serve/responses.h"
 
@@ -222,10 +223,18 @@ void log_disconnect(const Exchange& x) {
 
 }  // namespace
 
+bool should_skip_system_patch(const httplib::Request& req) {
+    if (!req.has_header("X-Seppia-No-System-Patch")) return false;
+    const std::string val =
+        parse::ascii_lower(parse::trim_ascii(req.get_header_value("X-Seppia-No-System-Patch")));
+    return val == "1" || val == "true" || val == "yes";
+}
+
 ChatService::ChatService(Engine& engine, const text::ChatFormat& fmt, ServerOptions options)
     : engine_(engine),
       fmt_(fmt),
       model_id_(options.model_id.empty() ? std::string(engine.model_id()) : std::move(options.model_id)),
+      append_system_prompt_(std::move(options.append_system_prompt)),
       max_model_len_(options.max_model_len > 0
                          ? std::min(options.max_model_len, engine.max_ctx_tokens())
                          : engine.max_ctx_tokens()),
@@ -246,6 +255,11 @@ ChatService::ChatService(Engine& engine, const text::ChatFormat& fmt, ServerOpti
 ChatService::~ChatService() { close(); }
 
 void ChatService::close() { scheduler_.close(); }
+
+std::string_view ChatService::effective_system_patch(const httplib::Request& req) const {
+    if (append_system_prompt_.empty() || should_skip_system_patch(req)) return {};
+    return append_system_prompt_;
+}
 
 Json ChatService::model_card() const {
     return Json{
@@ -293,7 +307,8 @@ void ChatService::handle_completions(const httplib::Request& req, httplib::Respo
             return;
         }
         if (!body.is_object()) throw BadRequest("request body must be a JSON object");
-        parsed = parse_request(body, fmt_, max_model_len_, sampling_defaults_, image_options_);
+        parsed = parse_request(body, fmt_, max_model_len_, sampling_defaults_, image_options_,
+                               effective_system_patch(req));
     } catch (const BadRequest& e) {
         send_error(res, e.status, e.what(), e.param);
         return;
@@ -468,7 +483,8 @@ void ChatService::handle_anthropic_messages(const httplib::Request& req, httplib
             return;
         }
         const Json oai = convert_anthropic_to_oai(body, false);
-        parsed = parse_request(oai, fmt_, max_model_len_, sampling_defaults_, image_options_);
+        parsed = parse_request(oai, fmt_, max_model_len_, sampling_defaults_, image_options_,
+                               effective_system_patch(req));
     } catch (const BadRequest& e) {
         send_anthropic_error(res, e.status, e.what());
         return;
@@ -505,7 +521,8 @@ void ChatService::handle_anthropic_count_tokens(const httplib::Request& req,
             return;
         }
         const Json oai = convert_anthropic_to_oai(body, true);
-        const int64_t count = count_prompt_tokens(oai, fmt_, image_options_);
+        const int64_t count =
+            count_prompt_tokens(oai, fmt_, image_options_, effective_system_patch(req));
         send_json(res, 200, Json{{"input_tokens", count}});
     } catch (const BadRequest& e) {
         send_anthropic_error(res, e.status, e.what());
@@ -664,7 +681,7 @@ void ChatService::handle_responses_create(const httplib::Request& req, httplib::
         }
         translated = convert_responses_to_oai(body, responses_store_, false);
         parsed = parse_request(translated.oai_body, fmt_, max_model_len_, sampling_defaults_,
-                               image_options_);
+                               image_options_, effective_system_patch(req));
     } catch (const BadRequest& e) {
         send_error(res, e.status, e.what(), e.param);
         return;
@@ -702,7 +719,8 @@ void ChatService::handle_responses_input_tokens(const httplib::Request& req,
         }
         const TranslatedResponses translated =
             convert_responses_to_oai(body, responses_store_, true);
-        const int64_t count = count_prompt_tokens(translated.oai_body, fmt_, image_options_);
+        const int64_t count = count_prompt_tokens(translated.oai_body, fmt_, image_options_,
+                                                  effective_system_patch(req));
         send_json(res, 200, Json{{"object", "response.input_tokens"}, {"input_tokens", count}});
     } catch (const BadRequest& e) {
         send_error(res, e.status, e.what(), e.param);

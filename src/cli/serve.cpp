@@ -2,6 +2,7 @@
 #include "cli/banner.h"
 #include "cli/commands.h"
 #include "core/host/log.h"
+#include "core/host/math.h"
 #include "core/host/os.h"
 #include "core/host/parse.h"
 #include "image/image.h"
@@ -94,6 +95,7 @@ int serve(int argc, char** argv) {
     EngineFlags ef;
     std::string host = "127.0.0.1";
     std::string model_id;
+    std::string append_system_file;
     std::string log_level = "INFO";
     int port = 8003;
     int max_queue = 4;
@@ -116,6 +118,9 @@ int serve(int argc, char** argv) {
     ap.option("--request-timeout", "SEC", "max seconds per request including queue wait (0 = unlimited)", &request_timeout_s);
     ap.option("--max-model-len", "N", "override API context limit", &max_model_len);
     ap.option("--model-id", "NAME", "model name reported by API", &model_id);
+    ap.option("--append-system-file", "PATH",
+              "append UTF-8 system prompt file to requests (env: SEPPIA_APPEND_SYSTEM_FILE)",
+              &append_system_file);
     ap.option("--log-level", "LEVEL", "TRACE, DEBUG, INFO, WARN, ERROR, OFF (default: INFO)", &log_level);
     ap.flag("--no-banner", "suppress startup banner", &no_banner);
     ap.option("--temperature", "F", "default sampling temperature [0, 2]", &temperature);
@@ -125,6 +130,9 @@ int serve(int argc, char** argv) {
     ap.option("--max-images", "N", "max images per request; extras omitted with a note (default: 16)", &max_images);
     ap.option("--max-image-tokens", "N", "max total image tokens across all images in a request (default: 32768)", &max_image_tokens);
     ap.parse(argc, argv);
+    if (!ap.given("--append-system-file")) {
+        append_system_file = std::string(parse::trim_ascii(env::str("SEPPIA_APPEND_SYSTEM_FILE")));
+    }
 
     if (image_max_tokens < 1 || image_max_tokens > image::k_max_tokens || max_images < 0 || max_image_tokens < 0) {
         std::cerr << "seppia serve: error: invalid image limits\n";
@@ -165,6 +173,14 @@ int serve(int argc, char** argv) {
             return 2;
         }
 
+        std::string append_system_prompt;
+        if (!append_system_file.empty()) {
+            append_system_prompt = serve::load_append_system_file(append_system_file);
+            log::info("serve: append_system_file=" + append_system_file +
+                      " bytes=" + std::to_string(append_system_prompt.size()) +
+                      " fnv1a64=" + os::hex_u64(math::fnv1a64(append_system_prompt)));
+        }
+
         const auto t_start = std::chrono::steady_clock::now();
         const text::ChatFormat fmt = text::ChatFormat::load(options.model_path);
         std::unique_ptr<Engine> engine = open_engine(options);
@@ -174,6 +190,7 @@ int serve(int argc, char** argv) {
         srv_opts.max_model_len = max_model_len;
         srv_opts.request_timeout_s = request_timeout_s;
         srv_opts.model_id = model_id;
+        srv_opts.append_system_prompt = std::move(append_system_prompt);
         serve::SamplingDefaults sampling_defaults =
             serve::sampling_defaults_for_model(options.model_path);
         serve::SamplingOverrides sampling_overrides;

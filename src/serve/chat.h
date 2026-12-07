@@ -23,10 +23,13 @@ struct ServerOptions {
     int max_model_len = 0;
     double request_timeout_s = 0.0;
     std::string model_id;
+    std::string append_system_prompt;
     Sampling sampling{};
     std::optional<Sampling> non_thinking_sampling;
     ImageOptions images{};
 };
+
+bool should_skip_system_patch(const httplib::Request& req);
 
 class ChatService {
   public:
@@ -56,6 +59,7 @@ class ChatService {
     void close();
 
   private:
+    std::string_view effective_system_patch(const httplib::Request& req) const;
     void complete(const httplib::Request& req, httplib::Response& res, ChatRequest request);
     void complete_anthropic(const httplib::Request& req, httplib::Response& res,
                             ChatRequest request);
@@ -65,6 +69,7 @@ class ChatService {
     Engine& engine_;
     const text::ChatFormat& fmt_;
     const std::string model_id_;
+    const std::string append_system_prompt_;
     const int max_model_len_;
     const double request_timeout_s_;
     const SamplingDefaults sampling_defaults_;

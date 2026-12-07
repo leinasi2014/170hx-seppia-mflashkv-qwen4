@@ -1,3 +1,5 @@
+#include "core/host/os.h"
+#include "image/image.h"
 #include "serve/anthropic.h"
 #include "serve/http.h"
 #include "serve/openai.h"
@@ -12,6 +14,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -181,6 +185,7 @@ class TitoTestEngine final : public Engine {
         ReuseMode reuse = ReuseMode::none;
         int reused_tokens = 0;
         int image_count = 0;
+        std::vector<PromptImage> images;
     };
 
     using ResponderFn = std::function<std::vector<int32_t>(const Prompt&)>;
@@ -217,6 +222,7 @@ class TitoTestEngine final : public Engine {
                 reuse,
                 reused,
                 static_cast<int>(prompt.images.size()),
+                std::vector<PromptImage>(prompt.images.begin(), prompt.images.end()),
             });
         }
         if (reused_tokens_out != nullptr) {
@@ -991,6 +997,506 @@ void test_openai_responses_lifecycle_and_chaining() {
     server.stop();
 }
 
+std::size_t count_occurrences(std::string_view haystack, std::string_view needle) {
+    if (needle.empty()) return 0;
+    std::size_t count = 0;
+    std::size_t pos = 0;
+    while ((pos = haystack.find(needle, pos)) != std::string_view::npos) {
+        ++count;
+        pos += needle.size();
+    }
+    return count;
+}
+
+void test_append_system_prompt_and_bypass_header() {
+    constexpr std::string_view k_patch = "<cognitive_protocol>\nTestRule\n</cognitive_protocol>";
+    constexpr std::string_view k_tag = "<cognitive_protocol>";
+
+    {
+        struct Cleanup {
+            std::vector<std::filesystem::path> files;
+            ~Cleanup() {
+                std::error_code ec;
+                for (const auto& f : files) std::filesystem::remove(f, ec);
+            }
+        } cleanup;
+
+        auto make_tmp = [&](const char* tag, std::string_view bytes) {
+            const std::filesystem::path p =
+                os::unique_temp_path(std::filesystem::temp_directory_path() / tag);
+            cleanup.files.push_back(p);
+            std::ofstream out(p, std::ios::binary);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            return p;
+        };
+
+        const std::filesystem::path tmp_ok =
+            make_tmp("seppia_patch_ok.txt", "\r\n \t" + std::string(k_patch) + "\t \r\n");
+        SEPPIA_TEST_EQ(serve::load_append_system_file(tmp_ok), std::string(k_patch));
+
+        const std::filesystem::path tmp_bom_ok = make_tmp(
+            "seppia_patch_bom_ok.txt", "\xEF\xBB\xBF\r\n \t" + std::string(k_patch) + "\r\n");
+        SEPPIA_TEST_EQ(serve::load_append_system_file(tmp_bom_ok), std::string(k_patch));
+
+        const std::filesystem::path tmp_ws = make_tmp("seppia_patch_ws.txt", " \t\r\n\t ");
+        SEPPIA_TEST_THROWS((void)serve::load_append_system_file(tmp_ws), std::runtime_error);
+
+        const std::filesystem::path tmp_bom_ws =
+            make_tmp("seppia_patch_bom_ws.txt", "\xEF\xBB\xBF \t\r\n");
+        SEPPIA_TEST_THROWS((void)serve::load_append_system_file(tmp_bom_ws), std::runtime_error);
+
+        const std::filesystem::path tmp_bad_utf8 =
+            make_tmp("seppia_patch_utf16.txt", std::string_view("\xFF\xFErule", 6));
+        bool saw_utf8_err = false;
+        try {
+            (void)serve::load_append_system_file(tmp_bad_utf8);
+        } catch (const std::runtime_error& e) {
+            saw_utf8_err = std::string_view(e.what()).find("not valid UTF-8") !=
+                           std::string_view::npos;
+        }
+        SEPPIA_TEST_CHECK(saw_utf8_err);
+
+        const std::string exact_1m(std::size_t{1} << 20, 'a');
+        const std::filesystem::path tmp_1m = make_tmp("seppia_patch_1m.txt", exact_1m);
+        SEPPIA_TEST_EQ(serve::load_append_system_file(tmp_1m).size(), std::size_t{1} << 20);
+
+        const std::string over_1m((std::size_t{1} << 20) + 1, 'a');
+        const std::filesystem::path tmp_over = make_tmp("seppia_patch_over1m.txt", over_1m);
+        SEPPIA_TEST_THROWS((void)serve::load_append_system_file(tmp_over), std::runtime_error);
+
+        const std::filesystem::path tmp_missing =
+            os::unique_temp_path(std::filesystem::temp_directory_path() / "seppia_patch_none.txt");
+        SEPPIA_TEST_THROWS((void)serve::load_append_system_file(tmp_missing), std::runtime_error);
+        SEPPIA_TEST_THROWS(
+            (void)serve::load_append_system_file(std::filesystem::temp_directory_path()),
+            std::runtime_error);
+
+        httplib::Request req;
+        SEPPIA_TEST_CHECK(!serve::should_skip_system_patch(req));
+        req.set_header("X-Seppia-No-System-Patch", "1");
+        SEPPIA_TEST_CHECK(serve::should_skip_system_patch(req));
+        req.headers.clear();
+        req.set_header("x-seppia-no-system-patch", "TRUE");
+        SEPPIA_TEST_CHECK(serve::should_skip_system_patch(req));
+        req.headers.clear();
+        req.headers.emplace("x-seppia-no-system-patch", " TRUE ");
+        SEPPIA_TEST_CHECK(serve::should_skip_system_patch(req));
+        req.headers.clear();
+        req.set_header("X-SEPPIA-NO-SYSTEM-PATCH", "yes");
+        SEPPIA_TEST_CHECK(serve::should_skip_system_patch(req));
+        req.headers.clear();
+        req.set_header("X-Seppia-No-System-Patch", "0");
+        SEPPIA_TEST_CHECK(!serve::should_skip_system_patch(req));
+        req.headers.clear();
+        req.set_header("X-Seppia-No-System-Patch", "false");
+        SEPPIA_TEST_CHECK(!serve::should_skip_system_patch(req));
+    }
+
+    const text::ChatFormat fmt = make_protocol_qwen4_format();
+    const int32_t tok_un = 256;
+    const int32_t tok_wrap = 259;
+    const int32_t tok_think_end = *fmt.tokenizer().token_id("</think>");
+    const int32_t tok_im_end = *fmt.tokenizer().token_id("<|im_end|>");
+    const int32_t tok_vision_start = *fmt.tokenizer().token_id("<|vision_start|>");
+    const int32_t tok_vision_end = *fmt.tokenizer().token_id("<|vision_end|>");
+
+    TitoTestEngine engine([&](const Prompt&) {
+        return std::vector<int32_t>{tok_think_end, tok_un, tok_wrap, tok_im_end};
+    });
+
+    serve::ServerOptions opts{.model_id = "qwen4-35b-a3b",
+                              .append_system_prompt = std::string(k_patch)};
+    serve::Server server(engine, fmt, opts);
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+
+    httplib::Client cli("127.0.0.1", server.port());
+    cli.set_read_timeout(5, 0);
+
+    {
+        engine.reset_session();
+        const Json turn1 = {
+            {"model", "qwen4-35b-a3b"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "say unwrap"}}})},
+            {"stream", false},
+        };
+        const auto r1 = cli.Post("/v1/chat/completions", turn1.dump(), "application/json");
+        SEPPIA_TEST_CHECK(r1 != nullptr);
+        SEPPIA_TEST_EQ(r1->status, 200);
+        const auto rec1 = engine.records().back();
+        const std::string dec1 = fmt.tokenizer().decode(rec1.prompt_ids);
+        SEPPIA_TEST_EQ(count_occurrences(dec1, k_tag), std::size_t{1});
+        const std::string expected_injected =
+            "<|im_start|>system\n" + std::string(k_patch) + "<|im_end|>\n<|im_start|>user\nsay unwrap";
+        SEPPIA_TEST_CHECK(dec1.find(expected_injected) != std::string::npos);
+
+        const Json turn2 = {
+            {"model", "qwen4-35b-a3b"},
+            {"messages",
+             Json::array({
+                 {{"role", "user"}, {"content", "say unwrap"}},
+                 {{"role", "assistant"}, {"reasoning_content", ""}, {"content", "unwrap"}},
+                 {{"role", "user"}, {"content", "again"}},
+             })},
+            {"stream", false},
+        };
+        const auto r2 = cli.Post("/v1/chat/completions", turn2.dump(), "application/json");
+        SEPPIA_TEST_CHECK(r2 != nullptr);
+        SEPPIA_TEST_EQ(r2->status, 200);
+        const auto rec2 = engine.records().back();
+        SEPPIA_TEST_CHECK(rec2.reuse == ReuseMode::extend);
+        SEPPIA_TEST_EQ(rec2.reused_tokens, static_cast<int>(rec1.prompt_ids.size()) + 3);
+        const std::string dec2 = fmt.tokenizer().decode(rec2.prompt_ids);
+        SEPPIA_TEST_EQ(count_occurrences(dec2, k_tag), std::size_t{1});
+
+        const auto empty_msgs = cli.Post(
+            "/v1/chat/completions",
+            Json{{"model", "qwen4-35b-a3b"}, {"messages", Json::array()}}.dump(),
+            "application/json");
+        SEPPIA_TEST_CHECK(empty_msgs != nullptr);
+        SEPPIA_TEST_EQ(empty_msgs->status, 400);
+    }
+
+    {
+        const std::string data_uri = std::string("data:image/png;base64,") + k_png_1x1_b64;
+        const Json user_mm = {
+            {"role", "user"},
+            {"content",
+             Json::array({
+                 {{"type", "text"}, {"text", "Inspect pixel"}},
+                 {{"type", "image_url"}, {"image_url", {{"url", data_uri}}}},
+             })},
+        };
+
+        auto check_image_alignment = [&](const TitoTestEngine::Record& rec) {
+            SEPPIA_TEST_EQ(rec.image_count, 1);
+            SEPPIA_TEST_EQ(rec.images.size(), std::size_t{1});
+            const PromptImage& img = rec.images[0];
+            const int span = image::tokens(img.height_px, img.width_px);
+            SEPPIA_TEST_CHECK(span > 0);
+            SEPPIA_TEST_CHECK(img.token_pos > 0);
+            SEPPIA_TEST_CHECK(static_cast<std::size_t>(img.token_pos + span) < rec.prompt_ids.size());
+            SEPPIA_TEST_EQ(rec.prompt_ids[static_cast<std::size_t>(img.token_pos - 1)],
+                           tok_vision_start);
+            SEPPIA_TEST_EQ(rec.prompt_ids[static_cast<std::size_t>(img.token_pos + span)],
+                           tok_vision_end);
+            for (int k = 0; k < span; ++k) {
+                SEPPIA_TEST_CHECK(rec.prompt_ids[static_cast<std::size_t>(img.token_pos + k)] < 0);
+            }
+        };
+
+        engine.reset_session();
+        const Json req_str_sys = {
+            {"model", "qwen4-35b-a3b"},
+            {"messages",
+             Json::array({{{"role", "system"}, {"content", "Client system rule."}}, user_mm})},
+        };
+        const auto res_str = cli.Post("/v1/chat/completions", req_str_sys.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res_str != nullptr);
+        SEPPIA_TEST_EQ(res_str->status, 200);
+        const auto rec_str = engine.records().back();
+        check_image_alignment(rec_str);
+        const std::string dec_str = fmt.tokenizer().decode(rec_str.prompt_ids);
+        SEPPIA_TEST_CHECK(dec_str.find("<|im_start|>system\nClient system rule.\n\n" +
+                                       std::string(k_patch) + "<|im_end|>\n") != std::string::npos);
+        SEPPIA_TEST_EQ(count_occurrences(dec_str, k_tag), std::size_t{1});
+
+        engine.reset_session();
+        const Json req_arr_sys = {
+            {"model", "qwen4-35b-a3b"},
+            {"messages",
+             Json::array({
+                 {{"role", "system"},
+                  {"content", Json::array({{{"type", "text"}, {"text", "Client system rule."}}})}},
+                 user_mm,
+             })},
+        };
+        const auto res_arr = cli.Post("/v1/chat/completions", req_arr_sys.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res_arr != nullptr);
+        SEPPIA_TEST_EQ(res_arr->status, 200);
+        const auto rec_arr = engine.records().back();
+        check_image_alignment(rec_arr);
+        SEPPIA_TEST_CHECK(rec_arr.prompt_ids == rec_str.prompt_ids);
+        SEPPIA_TEST_EQ(rec_arr.images[0].token_pos, rec_str.images[0].token_pos);
+
+        engine.reset_session();
+        const Json req_no_sys_mm = {
+            {"model", "qwen4-35b-a3b"},
+            {"messages", Json::array({user_mm})},
+        };
+        const auto res_nosys =
+            cli.Post("/v1/chat/completions", req_no_sys_mm.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res_nosys != nullptr);
+        SEPPIA_TEST_EQ(res_nosys->status, 200);
+        const auto rec_nosys = engine.records().back();
+        check_image_alignment(rec_nosys);
+        const std::string dec_nosys = fmt.tokenizer().decode(rec_nosys.prompt_ids);
+        SEPPIA_TEST_CHECK(dec_nosys.find("<|im_start|>system\n" + std::string(k_patch) +
+                                         "<|im_end|>\n<|im_start|>user\nInspect pixel") !=
+                          std::string::npos);
+
+        engine.reset_session();
+        const Json req_dev = {
+            {"model", "qwen4-35b-a3b"},
+            {"messages",
+             Json::array({
+                 {{"role", "developer"}, {"content", "Developer policy."}},
+                 {{"role", "user"}, {"content", "ping"}},
+             })},
+        };
+        const auto res_dev = cli.Post("/v1/chat/completions", req_dev.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res_dev != nullptr);
+        SEPPIA_TEST_EQ(res_dev->status, 200);
+        const std::string dec_dev = fmt.tokenizer().decode(engine.records().back().prompt_ids);
+        SEPPIA_TEST_CHECK(dec_dev.find("<|im_start|>system\nDeveloper policy.\n\n" +
+                                       std::string(k_patch) + "<|im_end|>\n") != std::string::npos);
+        SEPPIA_TEST_EQ(count_occurrences(dec_dev, k_tag), std::size_t{1});
+    }
+
+    {
+        engine.reset_session();
+        const Json anth_turn1 = {
+            {"model", "claude-sonnet"},
+            {"max_tokens", 128},
+            {"system",
+             "x-anthropic-billing-header: cc_version=2.1.63; cch=12345;\nYou are Claude Code."},
+            {"messages", Json::array({{{"role", "user"}, {"content", "say unwrap"}}})},
+        };
+
+        const auto cnt_res =
+            cli.Post("/v1/messages/count_tokens", anth_turn1.dump(), "application/json");
+        SEPPIA_TEST_CHECK(cnt_res != nullptr);
+        SEPPIA_TEST_EQ(cnt_res->status, 200);
+        const int counted_t1 = Json::parse(cnt_res->body).at("input_tokens").get<int>();
+
+        const auto m1_res = cli.Post("/v1/messages", anth_turn1.dump(), "application/json");
+        SEPPIA_TEST_CHECK(m1_res != nullptr);
+        SEPPIA_TEST_EQ(m1_res->status, 200);
+        const Json m1_json = Json::parse(m1_res->body);
+        const auto rec_m1 = engine.records().back();
+        SEPPIA_TEST_EQ(static_cast<int>(rec_m1.prompt_ids.size()), counted_t1);
+        SEPPIA_TEST_EQ(m1_json.at("usage").at("input_tokens").get<int>(), counted_t1);
+
+        const std::string dec_m1 = fmt.tokenizer().decode(rec_m1.prompt_ids);
+        const std::string expected_sys =
+            "<|im_start|>system\n"
+            "x-anthropic-billing-header: cc_version=2.1.63; cch=fffff;\n"
+            "You are Claude Code.\n\n" +
+            std::string(k_patch) + "<|im_end|>\n";
+        SEPPIA_TEST_CHECK(dec_m1.find(expected_sys) != std::string::npos);
+        SEPPIA_TEST_CHECK(dec_m1.find("cch=12345;") == std::string::npos);
+        SEPPIA_TEST_EQ(count_occurrences(dec_m1, k_tag), std::size_t{1});
+
+        const Json anth_turn2 = {
+            {"model", "claude-sonnet"},
+            {"max_tokens", 128},
+            {"system",
+             "x-anthropic-billing-header: cc_version=2.1.63; cch=99999;\nYou are Claude Code."},
+            {"messages",
+             Json::array({
+                 {{"role", "user"}, {"content", "say unwrap"}},
+                 {{"role", "assistant"}, {"content", "unwrap"}},
+                 {{"role", "user"}, {"content", "next turn"}},
+             })},
+        };
+        const auto m2_res = cli.Post("/v1/messages", anth_turn2.dump(), "application/json");
+        SEPPIA_TEST_CHECK(m2_res != nullptr);
+        SEPPIA_TEST_EQ(m2_res->status, 200);
+        const Json m2_json = Json::parse(m2_res->body);
+        const auto rec_m2 = engine.records().back();
+        SEPPIA_TEST_CHECK(rec_m2.reuse == ReuseMode::extend);
+        SEPPIA_TEST_EQ(rec_m2.reused_tokens, static_cast<int>(rec_m1.prompt_ids.size()) + 3);
+        SEPPIA_TEST_EQ(m2_json.at("usage").at("cache_read_input_tokens").get<int>(),
+                       rec_m2.reused_tokens);
+        const std::string dec_m2 = fmt.tokenizer().decode(rec_m2.prompt_ids);
+        SEPPIA_TEST_CHECK(dec_m2.find("cch=99999;") == std::string::npos);
+        SEPPIA_TEST_CHECK(dec_m2.find("cch=fffff;") != std::string::npos);
+        SEPPIA_TEST_EQ(count_occurrences(dec_m2, k_tag), std::size_t{1});
+    }
+
+    {
+        engine.reset_session();
+        const Json resp_t1_inst = {
+            {"model", "qwen4-35b-a3b"},
+            {"store", true},
+            {"instructions", "Act concisely."},
+            {"input", "first question"},
+        };
+        const auto itok1 =
+            cli.Post("/v1/responses/input_tokens", resp_t1_inst.dump(), "application/json");
+        SEPPIA_TEST_CHECK(itok1 != nullptr);
+        SEPPIA_TEST_EQ(itok1->status, 200);
+        const int counted_r1 = Json::parse(itok1->body).at("input_tokens").get<int>();
+
+        const auto r1 = cli.Post("/v1/responses", resp_t1_inst.dump(), "application/json");
+        SEPPIA_TEST_CHECK(r1 != nullptr);
+        SEPPIA_TEST_EQ(r1->status, 200);
+        const Json j1 = Json::parse(r1->body);
+        const std::string resp1_id = j1.at("id").get<std::string>();
+        const auto rec1 = engine.records().back();
+        SEPPIA_TEST_EQ(static_cast<int>(rec1.prompt_ids.size()), counted_r1);
+        SEPPIA_TEST_EQ(j1.at("usage").at("input_tokens").get<int>(), counted_r1);
+        SEPPIA_TEST_EQ(j1.at("instructions").get<std::string>(), std::string("Act concisely."));
+        const std::string dec1 = fmt.tokenizer().decode(rec1.prompt_ids);
+        SEPPIA_TEST_CHECK(dec1.find("<|im_start|>system\nAct concisely.\n\n" + std::string(k_patch) +
+                                    "<|im_end|>\n") != std::string::npos);
+        SEPPIA_TEST_EQ(count_occurrences(dec1, k_tag), std::size_t{1});
+
+        const Json resp_t2_inst = {
+            {"model", "qwen4-35b-a3b"},
+            {"store", true},
+            {"instructions", "Act concisely."},
+            {"previous_response_id", resp1_id},
+            {"input", "second question"},
+        };
+        const auto r2 = cli.Post("/v1/responses", resp_t2_inst.dump(), "application/json");
+        SEPPIA_TEST_CHECK(r2 != nullptr);
+        SEPPIA_TEST_EQ(r2->status, 200);
+        const Json j2 = Json::parse(r2->body);
+        const auto rec2 = engine.records().back();
+        SEPPIA_TEST_CHECK(rec2.reuse == ReuseMode::extend);
+        SEPPIA_TEST_EQ(rec2.reused_tokens, static_cast<int>(rec1.prompt_ids.size()) + 3);
+        SEPPIA_TEST_EQ(j2.at("usage").at("input_tokens_details").at("cached_tokens").get<int>(),
+                       rec2.reused_tokens);
+        const std::string dec2 = fmt.tokenizer().decode(rec2.prompt_ids);
+        SEPPIA_TEST_EQ(count_occurrences(dec2, k_tag), std::size_t{1});
+    }
+
+    {
+        engine.reset_session();
+        const Json resp_t1_plain = {
+            {"model", "qwen4-35b-a3b"},
+            {"store", true},
+            {"input", "plain turn 1"},
+        };
+        const auto itok1 =
+            cli.Post("/v1/responses/input_tokens", resp_t1_plain.dump(), "application/json");
+        SEPPIA_TEST_CHECK(itok1 != nullptr);
+        SEPPIA_TEST_EQ(itok1->status, 200);
+        const int counted_r1 = Json::parse(itok1->body).at("input_tokens").get<int>();
+
+        const auto r1 = cli.Post("/v1/responses", resp_t1_plain.dump(), "application/json");
+        SEPPIA_TEST_CHECK(r1 != nullptr);
+        SEPPIA_TEST_EQ(r1->status, 200);
+        const Json j1 = Json::parse(r1->body);
+        const std::string resp1_id = j1.at("id").get<std::string>();
+        const auto rec1 = engine.records().back();
+        SEPPIA_TEST_EQ(static_cast<int>(rec1.prompt_ids.size()), counted_r1);
+        SEPPIA_TEST_EQ(j1.at("usage").at("input_tokens").get<int>(), counted_r1);
+        SEPPIA_TEST_CHECK(j1.at("instructions").is_null());
+        const std::string dec1 = fmt.tokenizer().decode(rec1.prompt_ids);
+        SEPPIA_TEST_CHECK(dec1.find("<|im_start|>system\n" + std::string(k_patch) +
+                                    "<|im_end|>\n<|im_start|>user\nplain turn 1") !=
+                          std::string::npos);
+        SEPPIA_TEST_EQ(count_occurrences(dec1, k_tag), std::size_t{1});
+
+        const Json resp_t2_plain = {
+            {"model", "qwen4-35b-a3b"},
+            {"store", true},
+            {"previous_response_id", resp1_id},
+            {"input", "plain turn 2"},
+        };
+        const auto r2 = cli.Post("/v1/responses", resp_t2_plain.dump(), "application/json");
+        SEPPIA_TEST_CHECK(r2 != nullptr);
+        SEPPIA_TEST_EQ(r2->status, 200);
+        const Json j2 = Json::parse(r2->body);
+        const auto rec2 = engine.records().back();
+        SEPPIA_TEST_CHECK(rec2.reuse == ReuseMode::extend);
+        SEPPIA_TEST_EQ(rec2.reused_tokens, static_cast<int>(rec1.prompt_ids.size()) + 3);
+        SEPPIA_TEST_EQ(j2.at("usage").at("input_tokens_details").at("cached_tokens").get<int>(),
+                       rec2.reused_tokens);
+        const std::string dec2 = fmt.tokenizer().decode(rec2.prompt_ids);
+        SEPPIA_TEST_EQ(count_occurrences(dec2, k_tag), std::size_t{1});
+    }
+
+    {
+        const httplib::Headers bypass = {{"X-Seppia-No-System-Patch", "1"}};
+        const httplib::Headers no_bypass = {{"X-Seppia-No-System-Patch", "0"}};
+
+        engine.reset_session();
+        const Json oai_req = {
+            {"model", "qwen4-35b-a3b"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "bypass check"}}})},
+        };
+        const auto oai_patched = cli.Post("/v1/chat/completions", no_bypass, oai_req.dump(),
+                                          "application/json");
+        SEPPIA_TEST_CHECK(oai_patched != nullptr && oai_patched->status == 200);
+        const int oai_patched_toks =
+            Json::parse(oai_patched->body).at("usage").at("prompt_tokens").get<int>();
+        SEPPIA_TEST_EQ(
+            count_occurrences(fmt.tokenizer().decode(engine.records().back().prompt_ids), k_tag),
+            std::size_t{1});
+
+        engine.reset_session();
+        const auto oai_raw =
+            cli.Post("/v1/chat/completions", bypass, oai_req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(oai_raw != nullptr && oai_raw->status == 200);
+        const int oai_raw_toks =
+            Json::parse(oai_raw->body).at("usage").at("prompt_tokens").get<int>();
+        SEPPIA_TEST_CHECK(oai_raw_toks < oai_patched_toks);
+        SEPPIA_TEST_EQ(
+            count_occurrences(fmt.tokenizer().decode(engine.records().back().prompt_ids), k_tag),
+            std::size_t{0});
+
+        engine.reset_session();
+        const Json anth_req = {
+            {"model", "claude-sonnet"},
+            {"max_tokens", 64},
+            {"system", "Base anthropic."},
+            {"messages", Json::array({{{"role", "user"}, {"content", "bypass anthropic"}}})},
+        };
+        const auto anth_cnt_patched =
+            cli.Post("/v1/messages/count_tokens", anth_req.dump(), "application/json");
+        const auto anth_cnt_raw =
+            cli.Post("/v1/messages/count_tokens", bypass, anth_req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(anth_cnt_patched != nullptr && anth_cnt_raw != nullptr);
+        SEPPIA_TEST_EQ(anth_cnt_patched->status, 200);
+        SEPPIA_TEST_EQ(anth_cnt_raw->status, 200);
+        const int anth_patched_toks = Json::parse(anth_cnt_patched->body).at("input_tokens").get<int>();
+        const int anth_raw_toks = Json::parse(anth_cnt_raw->body).at("input_tokens").get<int>();
+        SEPPIA_TEST_CHECK(anth_raw_toks < anth_patched_toks);
+
+        const auto anth_msg_raw =
+            cli.Post("/v1/messages", bypass, anth_req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(anth_msg_raw != nullptr && anth_msg_raw->status == 200);
+        SEPPIA_TEST_EQ(Json::parse(anth_msg_raw->body).at("usage").at("input_tokens").get<int>(),
+                       anth_raw_toks);
+        SEPPIA_TEST_EQ(
+            count_occurrences(fmt.tokenizer().decode(engine.records().back().prompt_ids), k_tag),
+            std::size_t{0});
+
+        engine.reset_session();
+        const Json resp_req = {
+            {"model", "qwen4-35b-a3b"},
+            {"store", false},
+            {"instructions", "Base instructions."},
+            {"input", "bypass responses"},
+        };
+        const auto resp_cnt_patched =
+            cli.Post("/v1/responses/input_tokens", resp_req.dump(), "application/json");
+        const auto resp_cnt_raw =
+            cli.Post("/v1/responses/input_tokens", bypass, resp_req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(resp_cnt_patched != nullptr && resp_cnt_raw != nullptr);
+        SEPPIA_TEST_EQ(resp_cnt_patched->status, 200);
+        SEPPIA_TEST_EQ(resp_cnt_raw->status, 200);
+        const int resp_patched_toks =
+            Json::parse(resp_cnt_patched->body).at("input_tokens").get<int>();
+        const int resp_raw_toks = Json::parse(resp_cnt_raw->body).at("input_tokens").get<int>();
+        SEPPIA_TEST_CHECK(resp_raw_toks < resp_patched_toks);
+
+        const auto resp_create_raw =
+            cli.Post("/v1/responses", bypass, resp_req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(resp_create_raw != nullptr && resp_create_raw->status == 200);
+        SEPPIA_TEST_EQ(Json::parse(resp_create_raw->body).at("usage").at("input_tokens").get<int>(),
+                       resp_raw_toks);
+        SEPPIA_TEST_EQ(
+            count_occurrences(fmt.tokenizer().decode(engine.records().back().prompt_ids), k_tag),
+            std::size_t{0});
+    }
+
+    server.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -998,5 +1504,6 @@ int main() {
         test_http_tito_drift_zero_race();
         test_anthropic_messages_and_count_tokens();
         test_openai_responses_lifecycle_and_chaining();
+        test_append_system_prompt_and_bypass_header();
     });
 }

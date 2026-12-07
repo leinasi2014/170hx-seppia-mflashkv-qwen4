@@ -64,12 +64,17 @@ Sampling sampling_defaults_from_model(const std::filesystem::path& model_path);
 SamplingDefaults sampling_defaults_for_model(const std::filesystem::path& model_path);
 void apply_sampling_overrides(SamplingDefaults& defaults, const SamplingOverrides& overrides) noexcept;
 
+std::string load_append_system_file(const std::filesystem::path& path);
+
 ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
-                          const SamplingDefaults& defaults, const ImageOptions& image_options = {});
+                          const SamplingDefaults& defaults, const ImageOptions& image_options = {},
+                          std::string_view append_system = {});
 ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
-                          const Sampling& defaults = {}, const ImageOptions& image_options = {});
+                          const Sampling& defaults = {}, const ImageOptions& image_options = {},
+                          std::string_view append_system = {});
 int64_t count_prompt_tokens(const Json& body, const text::ChatFormat& fmt,
-                            const ImageOptions& image_options = {});
+                            const ImageOptions& image_options = {},
+                            std::string_view append_system = {});
 
 Json error_body(int status, std::string_view message,
                 const std::optional<std::string>& param = std::nullopt);
