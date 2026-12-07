@@ -353,73 +353,14 @@ Json tier_usage_json(const std::optional<tier::Usage>& u) {
     };
 }
 
-}  // namespace
+struct RenderedChatPrompt {
+    text::RenderedPrompt rendered;
+    std::vector<PromptImage> images;
+    text::ToolParamTypes tool_param_types;
+};
 
-bool truthy(const Json& value) {
-    switch (value.type()) {
-        case Json::value_t::null:            return false;
-        case Json::value_t::boolean:         return value.get<bool>();
-        case Json::value_t::number_integer:  return value.get<int64_t>() != 0;
-        case Json::value_t::number_unsigned: return value.get<uint64_t>() != 0;
-        case Json::value_t::number_float:    return value.get<double>() != 0.0;
-        case Json::value_t::string:          return !value.get_ref<const std::string&>().empty();
-        case Json::value_t::array:
-        case Json::value_t::object:          return !value.empty();
-        default:                             return true;
-    }
-}
-
-Sampling sampling_defaults_from_model(const std::filesystem::path& model_path) {
-    if (std::filesystem::is_regular_file(model_path)) {
-        try {
-            const gguf::File file(model_path);
-            return sampling_from_gguf(file);
-        } catch (const std::exception&) {
-        }
-        return Sampling{};
-    }
-    if (!std::filesystem::is_directory(model_path)) return Sampling{};
-    return sampling_from_generation_config(model_path);
-}
-
-SamplingDefaults sampling_defaults_for_model(const std::filesystem::path& model_path) {
-    SamplingDefaults out;
-    if (std::filesystem::is_regular_file(model_path)) {
-        try {
-            const gguf::File file(model_path);
-            out.thinking = sampling_from_gguf(file);
-            const std::string_view arch = file.kv_string("general.architecture").value_or("");
-            if (models::classify_arch(arch) == models::ArchFamily::qwen4) {
-                out.non_thinking = qwen4_non_thinking_defaults();
-            }
-        } catch (const std::exception&) {
-        }
-        return out;
-    }
-    if (!std::filesystem::is_directory(model_path)) return out;
-    out.thinking = sampling_from_generation_config(model_path);
-    try {
-        if (models::detect_model(model_path).family == models::ArchFamily::qwen4) {
-            out.non_thinking = qwen4_non_thinking_defaults();
-        }
-    } catch (const std::exception&) {
-    }
-    return out;
-}
-
-void apply_sampling_overrides(SamplingDefaults& defaults, const SamplingOverrides& overrides) noexcept {
-    apply_overrides_to(defaults.thinking, overrides);
-    if (defaults.non_thinking.has_value()) {
-        apply_overrides_to(*defaults.non_thinking, overrides);
-    }
-}
-
-ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
-                          const SamplingDefaults& defaults, const ImageOptions& image_options) {
-    if (parse_int_field(body, "n", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
-        throw BadRequest("only n=1 is supported", "n");
-    }
-
+RenderedChatPrompt render_chat_prompt(const Json& body, const text::ChatFormat& fmt,
+                                      const ImageOptions& image_options) {
     Json kwargs = Json::object();
     if (const auto it = body.find("chat_template_kwargs"); it != body.end() && truthy(*it)) {
         if (!it->is_object()) {
@@ -492,18 +433,92 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
         render_messages = &trimmed_messages;
     }
 
-    text::RenderedPrompt rendered = fmt.render(*render_messages, tools_ref, chat_opts);
-    ChatRequest req;
+    RenderedChatPrompt out;
+    out.rendered = fmt.render(*render_messages, tools_ref, chat_opts);
     if (!image_parts.empty()) {
         std::optional<int32_t> ph = fmt.tokenizer().token_id(text::k_image_placeholder);
         if (!ph) ph = fmt.tokenizer().token_id("<|image_pad|>");
         const int32_t placeholder_id = ph.value_or(k_fallback_image_placeholder_id);
-        expand_images(image_parts, image_options, placeholder_id, rendered.ids, req.images);
+        expand_images(image_parts, image_options, placeholder_id, out.rendered.ids, out.images);
+    }
+    out.tool_param_types = text::extract_tool_param_types(tools_ref);
+    return out;
+}
+
+}  // namespace
+
+bool truthy(const Json& value) {
+    switch (value.type()) {
+        case Json::value_t::null:            return false;
+        case Json::value_t::boolean:         return value.get<bool>();
+        case Json::value_t::number_integer:  return value.get<int64_t>() != 0;
+        case Json::value_t::number_unsigned: return value.get<uint64_t>() != 0;
+        case Json::value_t::number_float:    return value.get<double>() != 0.0;
+        case Json::value_t::string:          return !value.get_ref<const std::string&>().empty();
+        case Json::value_t::array:
+        case Json::value_t::object:          return !value.empty();
+        default:                             return true;
+    }
+}
+
+Sampling sampling_defaults_from_model(const std::filesystem::path& model_path) {
+    if (std::filesystem::is_regular_file(model_path)) {
+        try {
+            const gguf::File file(model_path);
+            return sampling_from_gguf(file);
+        } catch (const std::exception&) {
+        }
+        return Sampling{};
+    }
+    if (!std::filesystem::is_directory(model_path)) return Sampling{};
+    return sampling_from_generation_config(model_path);
+}
+
+SamplingDefaults sampling_defaults_for_model(const std::filesystem::path& model_path) {
+    SamplingDefaults out;
+    if (std::filesystem::is_regular_file(model_path)) {
+        try {
+            const gguf::File file(model_path);
+            out.thinking = sampling_from_gguf(file);
+            const std::string_view arch = file.kv_string("general.architecture").value_or("");
+            if (models::classify_arch(arch) == models::ArchFamily::qwen4) {
+                out.non_thinking = qwen4_non_thinking_defaults();
+            }
+        } catch (const std::exception&) {
+        }
+        return out;
+    }
+    if (!std::filesystem::is_directory(model_path)) return out;
+    out.thinking = sampling_from_generation_config(model_path);
+    try {
+        if (models::detect_model(model_path).family == models::ArchFamily::qwen4) {
+            out.non_thinking = qwen4_non_thinking_defaults();
+        }
+    } catch (const std::exception&) {
+    }
+    return out;
+}
+
+void apply_sampling_overrides(SamplingDefaults& defaults, const SamplingOverrides& overrides) noexcept {
+    apply_overrides_to(defaults.thinking, overrides);
+    if (defaults.non_thinking.has_value()) {
+        apply_overrides_to(*defaults.non_thinking, overrides);
+    }
+}
+
+ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
+                          const SamplingDefaults& defaults, const ImageOptions& image_options) {
+    if (parse_int_field(body, "n", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
+        throw BadRequest("only n=1 is supported", "n");
     }
 
-    const int64_t room = static_cast<int64_t>(max_model_len) - static_cast<int64_t>(rendered.ids.size());
+    RenderedChatPrompt prompt = render_chat_prompt(body, fmt, image_options);
+    ChatRequest req;
+    req.images = std::move(prompt.images);
+
+    const int64_t room = static_cast<int64_t>(max_model_len) - static_cast<int64_t>(prompt.rendered.ids.size());
     if (room <= 0) {
-        throw BadRequest("prompt has " + std::to_string(rendered.ids.size()) +
+        throw BadRequest("prompt has " + std::to_string(prompt.rendered.ids.size()) +
                              " tokens; the model context is " + std::to_string(max_model_len),
                          "messages");
     }
@@ -512,7 +527,7 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     if (!max_tokens) max_tokens = parse_int_field(body, "max_tokens", Bound{1, "1"});
 
     const Sampling& active_defaults =
-        (!rendered.thinking_enabled && defaults.non_thinking.has_value())
+        (!prompt.rendered.thinking_enabled && defaults.non_thinking.has_value())
             ? *defaults.non_thinking
             : defaults.thinking;
 
@@ -574,9 +589,10 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     }
 
     req.max_new_tokens = static_cast<int>(std::min(max_tokens.value_or(room), room));
-    req.prompt_ids = std::move(rendered.ids);
-    req.prefill_ids = std::move(rendered.prefill_ids);
-    req.tool_param_types = text::extract_tool_param_types(tools_ref);
+    req.prompt_ids = std::move(prompt.rendered.ids);
+    req.prefill_ids = std::move(prompt.rendered.prefill_ids);
+    req.prompt_text = std::move(prompt.rendered.text);
+    req.tool_param_types = std::move(prompt.tool_param_types);
     return req;
 }
 
@@ -584,6 +600,12 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
                           const Sampling& defaults, const ImageOptions& image_options) {
     return parse_request(body, fmt, max_model_len, SamplingDefaults{defaults, std::nullopt},
                          image_options);
+}
+
+int64_t count_prompt_tokens(const Json& body, const text::ChatFormat& fmt,
+                            const ImageOptions& image_options) {
+    const RenderedChatPrompt prompt = render_chat_prompt(body, fmt, image_options);
+    return static_cast<int64_t>(prompt.rendered.ids.size());
 }
 
 Json error_body(int status, std::string_view message, const std::optional<std::string>& param) {

@@ -1,12 +1,14 @@
 #include "text/chat.h"
 
 #include "core/host/gguf.h"
+#include "core/host/math.h"
 #include "core/host/os.h"
 #include "text/jinja.h"
 #include "text/pyjson.h"
 #include "text/unicode.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -14,6 +16,7 @@
 #include <random>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace seppia::text {
 
@@ -27,10 +30,26 @@ struct RenderCache {
     std::string text;
     std::vector<int32_t> ids;
     std::vector<TokenBoundary> boundaries;
+    std::vector<std::pair<std::size_t, std::size_t>> drift_spans;
   };
   static constexpr std::size_t k_entries = 4;
   std::mutex mu;
   std::deque<std::shared_ptr<const Entry>> entries;
+};
+
+struct DriftMap {
+  struct Entry {
+    std::size_t prefix_byte_len = 0;
+    uint64_t prefix_hash = 0;
+    std::string gen_bytes;
+    std::vector<int32_t> materialized_ids;
+    std::size_t approx_bytes = 0;
+  };
+  static constexpr std::size_t k_max_entries = 512;
+  static constexpr std::size_t k_max_bytes = std::size_t{20} << 20;
+  std::mutex mu;
+  std::deque<std::shared_ptr<const Entry>> entries;
+  std::size_t total_bytes = 0;
 };
 
 struct FormatData {
@@ -56,6 +75,8 @@ struct FormatData {
   std::unordered_set<int32_t> stop_ids;
   std::unordered_map<int32_t, int> content_kind;
   std::unique_ptr<RenderCache> cache = std::make_unique<RenderCache>();
+  std::unique_ptr<DriftMap> drift = std::make_unique<DriftMap>();
+  std::array<std::vector<std::size_t>, 256> added_candidates{};
 };
 
 }  // namespace detail
@@ -785,7 +806,114 @@ std::string render_chatml_fallback(const detail::FormatData& data, const Json& m
   return text;
 }
 
+std::size_t added_token_match_len(const detail::FormatData& fmt, std::string_view text,
+                                  std::size_t pos) noexcept {
+  if (pos >= text.size()) return 0;
+  const auto& added = fmt.tokenizer.added_tokens();
+  for (const std::size_t idx : fmt.added_candidates[static_cast<unsigned char>(text[pos])]) {
+    const std::string& content = added[idx].content;
+    if (text.compare(pos, content.size(), content) == 0) return content.size();
+  }
+  return 0;
+}
+
+bool added_token_straddles(const detail::FormatData& fmt, std::string_view text,
+                           std::size_t boundary) noexcept {
+  const std::size_t max_len = fmt.tokenizer.max_added_token_bytes();
+  if (max_len <= 1 || boundary == 0 || boundary >= text.size()) return false;
+  const std::size_t from = boundary > max_len - 1 ? (boundary - (max_len - 1)) : 0;
+  for (std::size_t p = from; p < boundary; ++p) {
+    const std::size_t len = added_token_match_len(fmt, text, p);
+    if (len > 0 && p + len > boundary) return true;
+  }
+  return false;
+}
+
+bool drift_boundaries_ok(const detail::FormatData& fmt, std::string_view text, std::size_t start,
+                         std::size_t end, const detail::DriftMap::Entry& e) noexcept {
+  if (e.materialized_ids.empty()) return false;
+  if (added_token_straddles(fmt, text, start)) return false;
+  if (added_token_straddles(fmt, text, end)) return false;
+  if (end == text.size()) return true;
+  if (added_token_match_len(fmt, text, end) > 0) return true;
+  return fmt.tokenizer.is_added(e.materialized_ids.back());
+}
+
+struct MatchedDrift {
+  std::size_t start = 0;
+  std::size_t end = 0;
+  std::shared_ptr<const detail::DriftMap::Entry> entry;
+};
+
+bool has_span(const std::vector<MatchedDrift>& spans, std::size_t s, std::size_t e) noexcept {
+  for (const MatchedDrift& m : spans) {
+    if (m.start == s && m.end == e) return true;
+  }
+  return false;
+}
+
+bool has_pair_span(const std::vector<std::pair<std::size_t, std::size_t>>& spans,
+                   std::size_t s, std::size_t e) noexcept {
+  for (const auto& [ds, de] : spans) {
+    if (ds == s && de == e) return true;
+  }
+  return false;
+}
+
+std::vector<MatchedDrift> find_drift_matches(const detail::FormatData& fmt, std::string_view text) {
+  std::vector<std::shared_ptr<const detail::DriftMap::Entry>> candidates;
+  {
+    std::lock_guard lock(fmt.drift->mu);
+    if (fmt.drift->entries.empty()) return {};
+    for (const auto& e : fmt.drift->entries) {
+      if (e->prefix_byte_len > text.size() || e->gen_bytes.size() > text.size() - e->prefix_byte_len) {
+        continue;
+      }
+      if (text.compare(e->prefix_byte_len, e->gen_bytes.size(), e->gen_bytes) != 0) continue;
+      if (!drift_boundaries_ok(fmt, text, e->prefix_byte_len,
+                               e->prefix_byte_len + e->gen_bytes.size(), *e)) {
+        continue;
+      }
+      candidates.push_back(e);
+    }
+  }
+  if (candidates.empty()) return {};
+
+  std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+    if (a->prefix_byte_len != b->prefix_byte_len) return a->prefix_byte_len < b->prefix_byte_len;
+    return a->gen_bytes.size() > b->gen_bytes.size();
+  });
+
+  std::vector<MatchedDrift> verified;
+  uint64_t h = math::k_fnv1a64_offset;
+  std::size_t hashed_to = 0;
+  for (const auto& e : candidates) {
+    if (e->prefix_byte_len > hashed_to) {
+      h = math::fnv1a64(text.substr(hashed_to, e->prefix_byte_len - hashed_to), h);
+      hashed_to = e->prefix_byte_len;
+    }
+    if (h != e->prefix_hash) continue;
+    const std::size_t start = e->prefix_byte_len;
+    const std::size_t end = start + e->gen_bytes.size();
+    if (!verified.empty() && start < verified.back().end) continue;
+    verified.push_back(MatchedDrift{start, end, e});
+  }
+  if (!verified.empty()) {
+    std::lock_guard lock(fmt.drift->mu);
+    for (const MatchedDrift& m : verified) {
+      auto it = std::find(fmt.drift->entries.begin(), fmt.drift->entries.end(), m.entry);
+      if (it != fmt.drift->entries.end() && it != fmt.drift->entries.begin()) {
+        auto keep = *it;
+        fmt.drift->entries.erase(it);
+        fmt.drift->entries.push_front(std::move(keep));
+      }
+    }
+  }
+  return verified;
+}
+
 std::vector<int32_t> encode_prompt(const detail::FormatData& fmt, const std::string& text) {
+  const std::vector<MatchedDrift> matched = find_drift_matches(fmt, text);
   detail::RenderCache& cache = *fmt.cache;
   std::deque<std::shared_ptr<const detail::RenderCache::Entry>> entries;
   {
@@ -804,7 +932,21 @@ std::vector<int32_t> encode_prompt(const detail::FormatData& fmt, const std::str
 
   auto entry = std::make_shared<detail::RenderCache::Entry>();
   entry->text = text;
-  if (base && common == text.size() && base->text.size() == text.size()) {
+  entry->drift_spans.reserve(matched.size());
+  for (const MatchedDrift& m : matched) entry->drift_spans.emplace_back(m.start, m.end);
+
+  bool exact_drift_match = base != nullptr && base->drift_spans.size() == matched.size();
+  if (exact_drift_match) {
+    for (std::size_t i = 0; i < matched.size(); ++i) {
+      if (base->drift_spans[i].first != matched[i].start ||
+          base->drift_spans[i].second != matched[i].end) {
+        exact_drift_match = false;
+        break;
+      }
+    }
+  }
+
+  if (base && exact_drift_match && common == text.size() && base->text.size() == text.size()) {
     entry->ids = base->ids;
     entry->boundaries = base->boundaries;
   } else {
@@ -813,19 +955,57 @@ std::vector<int32_t> encode_prompt(const detail::FormatData& fmt, const std::str
     std::size_t kept = 0;
     if (base) {
       const std::size_t reach = fmt.tokenizer.max_added_token_bytes();
+      std::size_t safe_limit = common + 1;
+      for (const auto& [ds, de] : base->drift_spans) {
+        if (!has_span(matched, ds, de)) safe_limit = std::min(safe_limit, ds);
+      }
+      for (const MatchedDrift& m : matched) {
+        if (!has_pair_span(base->drift_spans, m.start, m.end)) {
+          safe_limit = std::min(safe_limit, m.start);
+        }
+      }
       for (const TokenBoundary& b : base->boundaries) {
-        if (b.byte + reach > common + 1) break;
+        if (b.byte > safe_limit || b.byte + reach > common + 1) break;
         byte = b.byte;
         tokens = b.tokens;
         ++kept;
       }
+      for (auto it = matched.rbegin(); it != matched.rend(); ++it) {
+        const MatchedDrift& m = *it;
+        if (m.start < byte && byte < m.end) {
+          while (kept > 0 && base->boundaries[kept - 1].byte > m.start) --kept;
+          byte = kept > 0 ? base->boundaries[kept - 1].byte : 0;
+          tokens = kept > 0 ? base->boundaries[kept - 1].tokens : 0;
+        }
+      }
     }
     entry->ids.reserve(tokens + (text.size() - byte) / 3 + 1);
-    if (base) {
+    if (base && tokens > 0) {
       entry->ids.assign(base->ids.begin(), base->ids.begin() + static_cast<std::ptrdiff_t>(tokens));
-      entry->boundaries.assign(base->boundaries.begin(), base->boundaries.begin() + static_cast<std::ptrdiff_t>(kept));
+      entry->boundaries.assign(base->boundaries.begin(),
+                               base->boundaries.begin() + static_cast<std::ptrdiff_t>(kept));
     }
-    fmt.tokenizer.encode_special(std::string_view(text).substr(byte), entry->ids, &entry->boundaries, byte);
+    std::size_t cursor = byte;
+    for (const MatchedDrift& m : matched) {
+      if (m.start < cursor) continue;
+      if (m.start > cursor) {
+        fmt.tokenizer.encode_special(std::string_view(text).substr(cursor, m.start - cursor),
+                                     entry->ids, &entry->boundaries, cursor);
+      }
+      std::size_t bpos = m.start;
+      for (const int32_t id : m.entry->materialized_ids) {
+        bpos += fmt.tokenizer.token_bytes_view(id).size();
+        entry->ids.push_back(id);
+        if (fmt.tokenizer.is_added(id)) {
+          entry->boundaries.push_back(TokenBoundary{bpos, entry->ids.size()});
+        }
+      }
+      cursor = m.end;
+    }
+    if (cursor < text.size()) {
+      fmt.tokenizer.encode_special(std::string_view(text).substr(cursor), entry->ids,
+                                   &entry->boundaries, cursor);
+    }
   }
   std::vector<int32_t> ids = entry->ids;
   {
@@ -940,6 +1120,19 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
   data->is_qwen4_effort =
       has_tmpl && chat_template.find("('xhigh', 'high', 'low', 'off')") != std::string::npos;
   const Tokenizer& tok = data->tokenizer;
+  {
+    const auto& added = tok.added_tokens();
+    for (std::size_t i = 0; i < added.size(); ++i) {
+      if (!added[i].content.empty()) {
+        data->added_candidates[static_cast<unsigned char>(added[i].content.front())].push_back(i);
+      }
+    }
+    for (auto& bucket : data->added_candidates) {
+      std::stable_sort(bucket.begin(), bucket.end(), [&](std::size_t a, std::size_t b) {
+        return added[a].content.size() > added[b].content.size();
+      });
+    }
+  }
   if (has_chatml) {
     data->is_chatml = true;
     data->im_start = require_id(tok, "<|im_start|>");
@@ -1001,6 +1194,179 @@ ChatFormat ChatFormat::load(const std::filesystem::path& model_path) {
 }
 
 const Tokenizer& ChatFormat::tokenizer() const { return data_->tokenizer; }
+
+void ChatFormat::note_generation(std::string_view prompt_text, std::span<const int32_t> prompt_ids,
+                                 std::span<const int32_t> materialized_ids) const {
+  if (prompt_text.empty() || materialized_ids.empty()) return;
+  const Tokenizer& tok = data_->tokenizer;
+  const std::size_t vocab = tok.vocab_size();
+  for (const int32_t id : materialized_ids) {
+    if (id < 0 || static_cast<std::size_t>(id) >= vocab) return;
+  }
+  std::string gen_bytes = tok.decode(materialized_ids);
+  if (gen_bytes.empty()) return;
+
+  bool drifted = false;
+  if (!prompt_ids.empty() && !tok.is_added(prompt_ids.back())) {
+    std::size_t tail_start = prompt_ids.size();
+    bool tail_valid = true;
+    while (tail_start > 0) {
+      const int32_t prev = prompt_ids[tail_start - 1];
+      if (prev < 0 || static_cast<std::size_t>(prev) >= vocab) {
+        tail_valid = false;
+        break;
+      }
+      if (tok.is_added(prev)) break;
+      --tail_start;
+    }
+    if (tail_valid && tail_start < prompt_ids.size()) {
+      const std::span<const int32_t> tail = prompt_ids.subspan(tail_start);
+      std::string combined = tok.decode(tail);
+      combined.append(gen_bytes);
+      std::vector<int32_t> canonical;
+      tok.encode_special(combined, canonical, nullptr, 0);
+      if (canonical.size() != tail.size() + materialized_ids.size() ||
+          !std::equal(tail.begin(), tail.end(), canonical.begin()) ||
+          !std::equal(materialized_ids.begin(), materialized_ids.end(),
+                      canonical.begin() + static_cast<std::ptrdiff_t>(tail.size()))) {
+        drifted = true;
+      }
+    }
+  }
+  if (!drifted) {
+    std::vector<int32_t> canonical;
+    tok.encode_special(gen_bytes, canonical, nullptr, 0);
+    drifted = canonical.size() != materialized_ids.size() ||
+              !std::equal(materialized_ids.begin(), materialized_ids.end(), canonical.begin());
+  }
+  const std::size_t prefix_len = prompt_text.size();
+  if (!drifted) {
+    bool erased_stale = false;
+    {
+      std::lock_guard lock(data_->drift->mu);
+      auto& entries = data_->drift->entries;
+      if (!entries.empty()) {
+        const uint64_t prefix_hash = math::fnv1a64(prompt_text);
+        for (auto it = entries.begin(); it != entries.end();) {
+          if ((*it)->prefix_byte_len == prefix_len && (*it)->prefix_hash == prefix_hash &&
+              (*it)->gen_bytes == gen_bytes) {
+            data_->drift->total_bytes -= (*it)->approx_bytes;
+            it = entries.erase(it);
+            erased_stale = true;
+          } else {
+            ++it;
+          }
+        }
+      }
+    }
+    if (erased_stale) {
+      std::lock_guard lock(data_->cache->mu);
+      auto& rcache = data_->cache->entries;
+      for (auto it = rcache.begin(); it != rcache.end();) {
+        const std::string& t = (*it)->text;
+        if (t.size() >= prefix_len + gen_bytes.size() &&
+            t.compare(prefix_len, gen_bytes.size(), gen_bytes) == 0 &&
+            t.compare(0, prefix_len, prompt_text) == 0) {
+          it = rcache.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    return;
+  }
+
+  const uint64_t prefix_hash = math::fnv1a64(prompt_text);
+  const std::size_t approx =
+      sizeof(detail::DriftMap::Entry) + gen_bytes.size() + materialized_ids.size() * sizeof(int32_t);
+  if (approx <= detail::DriftMap::k_max_bytes) {
+    auto d = std::make_shared<detail::DriftMap::Entry>();
+    d->prefix_byte_len = prefix_len;
+    d->prefix_hash = prefix_hash;
+    d->gen_bytes = gen_bytes;
+    d->materialized_ids.assign(materialized_ids.begin(), materialized_ids.end());
+    d->approx_bytes = approx;
+    std::lock_guard lock(data_->drift->mu);
+    auto& entries = data_->drift->entries;
+    for (auto it = entries.begin(); it != entries.end();) {
+      if ((*it)->prefix_byte_len == prefix_len && (*it)->prefix_hash == prefix_hash &&
+          (*it)->gen_bytes == gen_bytes) {
+        data_->drift->total_bytes -= (*it)->approx_bytes;
+        it = entries.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    data_->drift->total_bytes += d->approx_bytes;
+    entries.push_front(std::move(d));
+    while (!entries.empty() && (entries.size() > detail::DriftMap::k_max_entries ||
+                                data_->drift->total_bytes > detail::DriftMap::k_max_bytes)) {
+      data_->drift->total_bytes -= entries.back()->approx_bytes;
+      entries.pop_back();
+    }
+  }
+
+  std::shared_ptr<detail::RenderCache::Entry> updated;
+  if (!prompt_ids.empty() &&
+      std::all_of(prompt_ids.begin(), prompt_ids.end(),
+                  [vocab](int32_t id) { return id >= 0 && static_cast<std::size_t>(id) < vocab; })) {
+    std::vector<TokenBoundary> boundaries;
+    std::size_t byte_off = 0;
+    for (std::size_t i = 0; i < prompt_ids.size(); ++i) {
+      const int32_t id = prompt_ids[i];
+      byte_off += tok.token_bytes_view(id).size();
+      if (tok.is_added(id)) boundaries.push_back(TokenBoundary{byte_off, i + 1});
+    }
+    if (byte_off == prompt_text.size()) {
+      updated = std::make_shared<detail::RenderCache::Entry>();
+      updated->text.reserve(prompt_text.size() + gen_bytes.size());
+      updated->text.append(prompt_text);
+      updated->text.append(gen_bytes);
+      updated->ids.reserve(prompt_ids.size() + materialized_ids.size());
+      updated->ids.assign(prompt_ids.begin(), prompt_ids.end());
+      for (const int32_t id : materialized_ids) {
+        byte_off += tok.token_bytes_view(id).size();
+        updated->ids.push_back(id);
+        if (tok.is_added(id)) {
+          boundaries.push_back(TokenBoundary{byte_off, updated->ids.size()});
+        }
+      }
+      updated->boundaries = std::move(boundaries);
+      updated->drift_spans.emplace_back(prefix_len, prefix_len + gen_bytes.size());
+    }
+  }
+
+  std::lock_guard lock(data_->cache->mu);
+  auto& rcache = data_->cache->entries;
+  for (auto it = rcache.begin(); it != rcache.end();) {
+    const std::string& t = (*it)->text;
+    if (t.size() >= prefix_len + gen_bytes.size() &&
+        t.compare(prefix_len, gen_bytes.size(), gen_bytes) == 0 &&
+        t.compare(0, prefix_len, prompt_text) == 0) {
+      it = rcache.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (updated) {
+    bool found_parent = false;
+    for (const auto& e : rcache) {
+      if (e->text == prompt_text) {
+        found_parent = true;
+        for (const auto& sp : e->drift_spans) updated->drift_spans.push_back(sp);
+        std::sort(updated->drift_spans.begin(), updated->drift_spans.end());
+        updated->drift_spans.erase(
+            std::unique(updated->drift_spans.begin(), updated->drift_spans.end()),
+            updated->drift_spans.end());
+        break;
+      }
+    }
+    if (found_parent) {
+      rcache.push_front(std::move(updated));
+      while (rcache.size() > detail::RenderCache::k_entries) rcache.pop_back();
+    }
+  }
+}
 
 std::vector<int32_t> ChatFormat::stop_ids() const {
   std::vector<int32_t> ids(data_->stop_ids.begin(), data_->stop_ids.end());
@@ -1125,6 +1491,7 @@ StreamParser ChatFormat::parser(std::span<const int32_t> prefill_ids, StreamOpti
   std::vector<Delta> discard;
   for (const int32_t t : prefill_ids) p.feed(t, discard);
   p.num_tokens_ = 0;
+  p.reasoning_tokens_ = 0;
   return p;
 }
 
@@ -1181,7 +1548,9 @@ StreamParser::StreamParser(std::shared_ptr<const detail::FormatData> fmt, Stream
   }
 }
 
-Completion StreamParser::result() const { return Completion{reasoning_, content_, tool_calls_, finish_reason_}; }
+Completion StreamParser::result() const {
+  return Completion{reasoning_, content_, tool_calls_, finish_reason_, matched_stop_sequence_};
+}
 
 std::string StreamParser::decode_ids(std::span<const int32_t> ids) const { return fmt_->tokenizer.decode_lossy(ids); }
 
@@ -1230,6 +1599,7 @@ void StreamParser::feed(int32_t tok, std::vector<Delta>& out) {
     }
     if (tok == fmt.tool_call_start) {
       if (kind_ == Kind::Thinking || (kind_ == Kind::Text && parse_think_tags_ && in_think_tag_)) {
+        ++reasoning_tokens_;
         const std::string tail = detok_flush();
         if (!tail.empty()) emit_reasoning(tail, out);
         emit_reasoning(k_tool_call_open, out);
@@ -1240,6 +1610,7 @@ void StreamParser::feed(int32_t tok, std::vector<Delta>& out) {
     }
     if (tok == fmt.tool_call_end) {
       if (kind_ == Kind::Thinking || (kind_ == Kind::Text && parse_think_tags_ && in_think_tag_)) {
+        ++reasoning_tokens_;
         const std::string tail = detok_flush();
         if (!tail.empty()) emit_reasoning(tail, out);
         emit_reasoning(k_tool_call_close, out);
@@ -1273,6 +1644,9 @@ void StreamParser::feed(int32_t tok, std::vector<Delta>& out) {
   if (state_ == State::Header) {
     if (header_ids_.size() < k_max_header_tokens) header_ids_.push_back(tok);
   } else if (state_ == State::Body) {
+    const bool in_reasoning =
+        kind_ == Kind::Thinking || (kind_ == Kind::Text && parse_think_tags_ && in_think_tag_);
+    if (in_reasoning) ++reasoning_tokens_;
     const std::string text = detok_push(tok);
     if (!text.empty()) route(text, out);
   }
@@ -1525,11 +1899,15 @@ void StreamParser::push_xml_tool_text(std::string_view text, std::vector<Delta>&
 
   if (!stop_.empty()) {
     std::size_t stop_pos = std::string::npos;
+    const std::string* matched = nullptr;
     for (const std::string& s : stop_) {
       if (s.empty()) continue;
       const std::size_t scan = prev_len > s.size() ? (prev_len - s.size() + 1) : 0;
       const std::size_t hit = xml_tool_buf_.find(s, scan);
-      if (hit != std::string::npos) stop_pos = std::min(stop_pos, hit);
+      if (hit != std::string::npos && hit < stop_pos) {
+        stop_pos = hit;
+        matched = &s;
+      }
     }
     if (stop_pos != std::string::npos && (close_pos == std::string::npos || stop_pos < close_pos)) {
       xml_tool_buf_.resize(stop_pos);
@@ -1539,6 +1917,7 @@ void StreamParser::push_xml_tool_text(std::string_view text, std::vector<Delta>&
         hold_.clear();
       }
       stopped_by_string_ = true;
+      if (matched != nullptr) matched_stop_sequence_ = *matched;
       state_ = State::Body;
       kind_ = Kind::Text;
       return;
@@ -1623,11 +2002,19 @@ void StreamParser::push_text(std::string_view text, std::vector<Delta>& out) {
   }
   hold_.append(text);
   std::size_t first = std::string::npos;
-  for (const std::string& s : stop_) first = std::min(first, hold_.find(s));
+  const std::string* matched = nullptr;
+  for (const std::string& s : stop_) {
+    const std::size_t hit = hold_.find(s);
+    if (hit < first) {
+      first = hit;
+      matched = &s;
+    }
+  }
   if (first != std::string::npos) {
     emit_content(std::string_view(hold_).substr(0, first), out);
     hold_.clear();
     stopped_by_string_ = true;
+    if (matched != nullptr) matched_stop_sequence_ = *matched;
     return;
   }
   const std::size_t len = uni::utf8_length(hold_);

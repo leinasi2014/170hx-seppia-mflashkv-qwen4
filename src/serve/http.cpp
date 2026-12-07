@@ -11,7 +11,9 @@
 #endif
 
 #include <exception>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -53,6 +55,16 @@ void send_json(httplib::Response& res, int status, const Json& body) {
     res.set_content(dump(body), "application/json");
 }
 
+std::optional<std::string_view> extract_response_id(std::string_view path) noexcept {
+    for (const std::string_view prefix : {"/v1/responses/", "/responses/"}) {
+        if (path.starts_with(prefix) && path.size() > prefix.size()) {
+            const std::string_view id = path.substr(prefix.size());
+            if (id.find('/') == std::string_view::npos) return id;
+        }
+    }
+    return std::nullopt;
+}
+
 }  // namespace
 
 struct Server::Impl {
@@ -80,6 +92,7 @@ struct Server::Impl {
     void register_routes() {
         http.Get(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) { handle_get(req, res); });
         http.Post(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) { handle_post(req, res); });
+        http.Delete(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) { handle_delete(req, res); });
     }
 
     void handle_get(const httplib::Request& req, httplib::Response& res) {
@@ -107,6 +120,8 @@ struct Server::Impl {
                 });
             }
             send_json(res, 200, Json{{"logs", std::move(arr)}});
+        } else if (const auto id = extract_response_id(path)) {
+            chat.handle_responses_get(req, res, *id);
         } else {
             send_json(res, 404, error_body(404, "no route for GET " + path));
         }
@@ -114,11 +129,28 @@ struct Server::Impl {
 
     void handle_post(const httplib::Request& req, httplib::Response& res) {
         const std::string path = route_path(req);
-        if (path != "/v1/chat/completions") {
+        if (path == "/v1/chat/completions") {
+            chat.handle_completions(req, res);
+        } else if (path == "/v1/messages" || path == "/messages") {
+            chat.handle_anthropic_messages(req, res);
+        } else if (path == "/v1/messages/count_tokens" || path == "/messages/count_tokens") {
+            chat.handle_anthropic_count_tokens(req, res);
+        } else if (path == "/v1/responses" || path == "/responses") {
+            chat.handle_responses_create(req, res);
+        } else if (path == "/v1/responses/input_tokens" || path == "/responses/input_tokens") {
+            chat.handle_responses_input_tokens(req, res);
+        } else {
             send_json(res, 404, error_body(404, "no route for POST " + path));
-            return;
         }
-        chat.handle_completions(req, res);
+    }
+
+    void handle_delete(const httplib::Request& req, httplib::Response& res) {
+        const std::string path = route_path(req);
+        if (const auto id = extract_response_id(path)) {
+            chat.handle_responses_delete(req, res, *id);
+        } else {
+            send_json(res, 404, error_body(404, "no route for DELETE " + path));
+        }
     }
 
     void stop() {

@@ -402,6 +402,8 @@ class LiveEngine final : public Engine {
                          "LiveEngine::generate: materialized_tokens out of range");
             const auto materialized = static_cast<std::size_t>(dec.materialized_tokens);
             const bool drafter_synced = (drafter_ == nullptr) || dec.drafter_synced;
+            stats.materialized_tokens = dec.materialized_tokens;
+            stats.drafter_synced = drafter_synced;
             session_->note_decoded(std::span<const int32_t>(generated.data(), materialized),
                                    drafter_synced);
             finalize_request_metrics(stats);

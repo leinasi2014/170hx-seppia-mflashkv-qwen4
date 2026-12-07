@@ -39,6 +39,7 @@ struct ChatRequest {
     std::vector<int32_t> prompt_ids;
     std::vector<int32_t> prefill_ids;
     std::vector<PromptImage> images;
+    std::string prompt_text;
     int max_new_tokens = 0;
     Sampling sampling{};
     std::vector<std::string> stop;
@@ -67,6 +68,8 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
                           const SamplingDefaults& defaults, const ImageOptions& image_options = {});
 ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
                           const Sampling& defaults = {}, const ImageOptions& image_options = {});
+int64_t count_prompt_tokens(const Json& body, const text::ChatFormat& fmt,
+                            const ImageOptions& image_options = {});
 
 Json error_body(int status, std::string_view message,
                 const std::optional<std::string>& param = std::nullopt);

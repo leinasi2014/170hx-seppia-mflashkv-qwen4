@@ -293,13 +293,27 @@ void test_stop_strings(const ChatFormat& fmt) {
   append_ids(ids, raw_bytes_to_ids("hello 😀 world"));
   ids.push_back(id_of(k_end_message));
 
-  StreamParser p = fmt.parser({}, {"😀"});
+  StreamParser p = fmt.parser({}, {"world", "😀"});
   std::vector<Delta> deltas;
   for (const int32_t id : ids) p.feed(id, deltas);
   p.finish(deltas);
   SEPPIA_TEST_CHECK(p.finished());
   SEPPIA_TEST_EQ(p.result().content, "hello ");
   SEPPIA_TEST_EQ(*p.finish_reason(), "stop");
+  SEPPIA_TEST_CHECK(p.stop_sequence().has_value());
+  SEPPIA_TEST_EQ(*p.stop_sequence(), "😀");
+  SEPPIA_TEST_CHECK(p.result().stop_sequence.has_value());
+  SEPPIA_TEST_EQ(*p.result().stop_sequence, "😀");
+
+  StreamParser peos = fmt.parser({}, {"NOT_FOUND"});
+  std::vector<int32_t> eos_ids = {id_of(k_message_model), id_of(k_content_text)};
+  append_ids(eos_ids, raw_bytes_to_ids("clean"));
+  eos_ids.push_back(id_of(k_end_message));
+  eos_ids.push_back(id_of(k_end_sampling));
+  for (const int32_t id : eos_ids) (void)peos.feed(id);
+  (void)peos.finish();
+  SEPPIA_TEST_CHECK(!peos.stop_sequence().has_value());
+  SEPPIA_TEST_CHECK(!peos.result().stop_sequence.has_value());
 }
 
 void test_long_stream_stability(const ChatFormat& fmt) {
@@ -927,6 +941,8 @@ void test_qwen4_tool_call_parser() {
     const Completion r = fmt.parse(ids, std::array<int32_t, 2>{think_start, think_end}, opts);
     SEPPIA_TEST_CHECK(r.tool_calls.empty());
     SEPPIA_TEST_EQ(*r.finish_reason, "stop");
+    SEPPIA_TEST_CHECK(r.stop_sequence.has_value());
+    SEPPIA_TEST_EQ(*r.stop_sequence, "HALT");
     SEPPIA_TEST_EQ(r.content, "<tool_call>\n<function=broken\nhello ");
   }
 
@@ -982,6 +998,225 @@ void test_qwen4_tool_call_parser() {
   }
 }
 
+ChatFormat make_bpe_drift_format() {
+  Json vocab = Json::object();
+  std::int32_t next_cp = 256;
+  for (int b = 0; b < 256; ++b) {
+    const bool visible = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+    vocab[unicode::codepoint_to_utf8(visible ? b : next_cp++)] = b;
+  }
+  vocab["un"] = 256;
+  vocab["wr"] = 257;
+  vocab["ap"] = 258;
+  vocab["wrap"] = 259;
+  vocab["unwrap"] = 260;
+
+  Json merges = Json::array({
+      "u n",
+      "w r",
+      "a p",
+      "wr ap",
+      "un wrap",
+  });
+
+  Json added = Json::array();
+  std::int32_t next_id = 261;
+  const auto add = [&](std::string_view content) {
+    added.push_back({{"id", next_id++},
+                     {"content", std::string(content)},
+                     {"single_word", false},
+                     {"lstrip", false},
+                     {"rstrip", false},
+                     {"normalized", false},
+                     {"special", true}});
+  };
+  add("<|endoftext|>");
+  add("<|im_start|>");
+  add("<|im_end|>");
+  add("<think>");
+  add("</think>");
+
+  Json root = {
+      {"normalizer", nullptr},
+      {"pre_tokenizer",
+       {{"type", "Sequence"},
+        {"pretokenizers",
+         Json::array({{{"type", "Split"},
+                       {"pattern", {{"Regex", std::string(k_split_pattern)}}},
+                       {"behavior", "Isolated"},
+                       {"invert", false}},
+                      {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}}})}}},
+      {"decoder", {{"type", "ByteLevel"}}},
+      {"added_tokens", added},
+      {"model",
+       {{"type", "BPE"},
+        {"ignore_merges", true},
+        {"byte_fallback", false},
+        {"dropout", nullptr},
+        {"vocab", vocab},
+        {"merges", merges}}},
+  };
+  const std::string tmpl =
+      "{%- for m in messages -%}"
+      "{{- '<|im_start|>' + m.role + '\n' -}}"
+      "{%- if m.role == 'assistant' -%}"
+      "{{- '<think>' + (m.reasoning_content or '') + '</think>' + (m.content or '') -}}"
+      "{%- else -%}"
+      "{{- m.content or '' -}}"
+      "{%- endif -%}"
+      "{{- '<|im_end|>\n' -}}"
+      "{%- endfor -%}"
+      "{%- if add_generation_prompt -%}"
+      "{{- '<|im_start|>assistant\n<think>' -}}"
+      "{%- endif -%}";
+  return ChatFormat::from_parts(Tokenizer::from_json(root.dump()), tmpl);
+}
+
+void test_tito_drift_map() {
+  using OJson = nlohmann::ordered_json;
+  const ChatFormat fmt = make_bpe_drift_format();
+  const int32_t tok_un = 256;
+  const int32_t tok_wrap = 259;
+  const int32_t tok_unwrap = 260;
+  const int32_t tok_think_end = *fmt.tokenizer().token_id("</think>");
+
+  const auto canonical_unwrap = fmt.tokenizer().encode("unwrap", false);
+  SEPPIA_TEST_EQ(canonical_unwrap.size(), std::size_t{1});
+  SEPPIA_TEST_EQ(canonical_unwrap[0], tok_unwrap);
+
+  const OJson t1_msgs = OJson::array({{{"role", "user"}, {"content", "turn 1"}}});
+  const RenderedPrompt r1 = fmt.render(t1_msgs, nullptr, ChatOptions{});
+
+  const std::vector<int32_t> drifted_gen = {tok_think_end, tok_un, tok_wrap};
+  fmt.note_generation(r1.text, r1.ids, drifted_gen);
+
+  const OJson t2_msgs = OJson::array({
+      {{"role", "user"}, {"content", "turn 1"}},
+      {{"role", "assistant"}, {"reasoning_content", ""}, {"content", "unwrap"}},
+      {{"role", "user"}, {"content", "turn 2"}},
+  });
+  const RenderedPrompt r2 = fmt.render(t2_msgs, nullptr, ChatOptions{});
+
+  std::vector<int32_t> expected_prefix = r1.ids;
+  expected_prefix.insert(expected_prefix.end(), drifted_gen.begin(), drifted_gen.end());
+  SEPPIA_TEST_CHECK(r2.ids.size() > expected_prefix.size());
+  SEPPIA_TEST_CHECK(std::equal(expected_prefix.begin(), expected_prefix.end(), r2.ids.begin()));
+
+  for (int i = 0; i < 6; ++i) {
+    const OJson evict_msgs = OJson::array(
+        {{{"role", "user"}, {"content", "evict render cache entry " + std::to_string(i)}}});
+    (void)fmt.render(evict_msgs, nullptr, ChatOptions{});
+  }
+  const RenderedPrompt r2_after_evict = fmt.render(t2_msgs, nullptr, ChatOptions{});
+  SEPPIA_TEST_CHECK(r2_after_evict.ids.size() == r2.ids.size());
+  SEPPIA_TEST_CHECK(
+      std::equal(expected_prefix.begin(), expected_prefix.end(), r2_after_evict.ids.begin()));
+
+  const OJson edited_msgs = OJson::array({
+      {{"role", "user"}, {"content", "turn 1"}},
+      {{"role", "assistant"}, {"reasoning_content", ""}, {"content", "unwrap!"}},
+      {{"role", "user"}, {"content", "turn 2"}},
+  });
+  const RenderedPrompt r_edited = fmt.render(edited_msgs, nullptr, ChatOptions{});
+  SEPPIA_TEST_CHECK(!std::equal(expected_prefix.begin(), expected_prefix.end(), r_edited.ids.begin()));
+  SEPPIA_TEST_CHECK(r_edited.ids[r1.ids.size()] == tok_think_end);
+  SEPPIA_TEST_EQ(r_edited.ids[r1.ids.size() + 1], tok_unwrap);
+
+  const OJson edited_prefix_msgs = OJson::array({
+      {{"role", "user"}, {"content", "turn X"}},
+      {{"role", "assistant"}, {"reasoning_content", ""}, {"content", "unwrap"}},
+      {{"role", "user"}, {"content", "turn 2"}},
+  });
+  const RenderedPrompt r_edited_prefix = fmt.render(edited_prefix_msgs, nullptr, ChatOptions{});
+  SEPPIA_TEST_EQ(r_edited_prefix.ids[r1.ids.size() + 1], tok_unwrap);
+
+  const std::vector<int32_t> drifted_gen2 = {tok_think_end, tok_un, tok_wrap};
+  fmt.note_generation(r2.text, r2.ids, drifted_gen2);
+  const OJson t3_msgs = OJson::array({
+      {{"role", "user"}, {"content", "turn 1"}},
+      {{"role", "assistant"}, {"reasoning_content", ""}, {"content", "unwrap"}},
+      {{"role", "user"}, {"content", "turn 2"}},
+      {{"role", "assistant"}, {"reasoning_content", ""}, {"content", "unwrap"}},
+      {{"role", "user"}, {"content", "turn 3"}},
+  });
+  const RenderedPrompt r3 = fmt.render(t3_msgs, nullptr, ChatOptions{});
+  std::vector<int32_t> expected_prefix2 = r2.ids;
+  expected_prefix2.insert(expected_prefix2.end(), drifted_gen2.begin(), drifted_gen2.end());
+  SEPPIA_TEST_CHECK(r3.ids.size() > expected_prefix2.size());
+  SEPPIA_TEST_CHECK(std::equal(expected_prefix2.begin(), expected_prefix2.end(), r3.ids.begin()));
+
+  const std::vector<int32_t> canonical_gen = {tok_think_end, tok_unwrap};
+  fmt.note_generation(r1.text, r1.ids, canonical_gen);
+  const RenderedPrompt r2_after_canonical = fmt.render(t2_msgs, nullptr, ChatOptions{});
+  SEPPIA_TEST_EQ(r2_after_canonical.ids[r1.ids.size()], tok_think_end);
+  SEPPIA_TEST_EQ(r2_after_canonical.ids[r1.ids.size() + 1], tok_unwrap);
+
+  const ChatFormat fmt2 = make_bpe_drift_format();
+  const int32_t tok_im_end2 = *fmt2.tokenizer().token_id("<|im_end|>");
+  const int32_t tok_think_end2 = *fmt2.tokenizer().token_id("</think>");
+  const RenderedPrompt e1 = fmt2.render(t1_msgs, nullptr, ChatOptions{});
+  fmt2.note_generation(e1.text, e1.ids, drifted_gen);
+  const RenderedPrompt e2 = fmt2.render(t2_msgs, nullptr, ChatOptions{});
+  for (int i = 0; i < 6; ++i) {
+    (void)fmt2.render(
+        OJson::array({{{"role", "user"}, {"content", "evict parent " + std::to_string(i)}}}),
+        nullptr, ChatOptions{});
+  }
+  fmt2.note_generation(e2.text, e2.ids, drifted_gen2);
+  const RenderedPrompt e3 = fmt2.render(t3_msgs, nullptr, ChatOptions{});
+  std::vector<int32_t> e3_expected = e2.ids;
+  e3_expected.insert(e3_expected.end(), drifted_gen2.begin(), drifted_gen2.end());
+  SEPPIA_TEST_CHECK(e3.ids.size() > e3_expected.size());
+  SEPPIA_TEST_CHECK(std::equal(e3_expected.begin(), e3_expected.end(), e3.ids.begin()));
+  const RenderedPrompt e3_edited_t1 = fmt2.render(
+      OJson::array({
+          {{"role", "user"}, {"content", "turn 1"}},
+          {{"role", "assistant"}, {"reasoning_content", ""}, {"content", "unwrap!"}},
+          {{"role", "user"}, {"content", "turn 2"}},
+          {{"role", "assistant"}, {"reasoning_content", ""}, {"content", "unwrap"}},
+          {{"role", "user"}, {"content", "turn 3"}},
+      }),
+      nullptr, ChatOptions{});
+  SEPPIA_TEST_EQ(e3_edited_t1.ids[e1.ids.size() + 1], tok_unwrap);
+
+  const ChatFormat fmt3 = make_bpe_drift_format();
+  const RenderedPrompt adj1 = fmt3.render(t1_msgs, nullptr, ChatOptions{});
+  const std::vector<int32_t> span1 = {tok_un, tok_wrap, tok_think_end2, tok_un, tok_wrap};
+  const std::string span1_bytes = fmt3.tokenizer().decode(span1);
+  fmt3.note_generation(adj1.text, adj1.ids, span1);
+
+  const std::string adj2_prefix = adj1.text + span1_bytes;
+  std::vector<int32_t> adj2_prefix_ids = adj1.ids;
+  adj2_prefix_ids.insert(adj2_prefix_ids.end(), span1.begin(), span1.end());
+  const std::vector<int32_t> span2 = {
+      tok_im_end2, tok_un, tok_wrap, tok_think_end2, tok_un, tok_wrap};
+  fmt3.note_generation(adj2_prefix, adj2_prefix_ids, span2);
+
+  const OJson adj_base_msgs = OJson::array({
+      {{"role", "user"}, {"content", "turn 1"}},
+      {{"role", "assistant"},
+       {"reasoning_content", "unwrap"},
+       {"content", "unwrap<|im_end|>unwrap</think>unwrap"}},
+      {{"role", "user"}, {"content", "tail aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+  });
+  const RenderedPrompt adj_base = fmt3.render(adj_base_msgs, nullptr, ChatOptions{});
+  const OJson adj_next_msgs = OJson::array({
+      {{"role", "user"}, {"content", "turn 1"}},
+      {{"role", "assistant"},
+       {"reasoning_content", "unwrap"},
+       {"content", "unwrap<|im_end|>unwrap</think>unwrap"}},
+      {{"role", "user"}, {"content", "tail bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+  });
+  const RenderedPrompt adj_next = fmt3.render(adj_next_msgs, nullptr, ChatOptions{});
+
+  std::vector<int32_t> adj_expected = adj2_prefix_ids;
+  adj_expected.insert(adj_expected.end(), span2.begin(), span2.end());
+  SEPPIA_TEST_CHECK(adj_base.ids.size() > adj_expected.size());
+  SEPPIA_TEST_CHECK(std::equal(adj_expected.begin(), adj_expected.end(), adj_base.ids.begin()));
+  SEPPIA_TEST_CHECK(adj_next.ids.size() > adj_expected.size());
+  SEPPIA_TEST_CHECK(std::equal(adj_expected.begin(), adj_expected.end(), adj_next.ids.begin()));
+}
+
 }  // namespace
 
 int main() {
@@ -995,5 +1230,6 @@ int main() {
     test_long_stream_stability(fmt);
     test_qwen4_jinja_and_tool_choice();
     test_qwen4_tool_call_parser();
+    test_tito_drift_map();
   });
 }

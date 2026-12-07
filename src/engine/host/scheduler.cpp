@@ -26,10 +26,11 @@ std::string random_hex32() {
 }  // namespace
 
 Job::Job(std::vector<int32_t>&& prompt_ids_in, int max_new_tokens_in, Sampling sampling_in,
-         std::vector<PromptImage>&& images_in)
+         std::vector<PromptImage>&& images_in, std::string prompt_text_in)
     : id("chatcmpl-" + random_hex32()),
       prompt_ids(std::move(prompt_ids_in)),
       images(std::move(images_in)),
+      prompt_text(std::move(prompt_text_in)),
       max_new_tokens(max_new_tokens_in),
       sampling(sampling_in),
       submitted_at(Clock::now()) {}
@@ -91,11 +92,13 @@ void Job::finish() {
     cv_.notify_all();
 }
 
-Scheduler::Scheduler(Engine& engine, std::vector<int32_t> stop_ids, int max_queue)
+Scheduler::Scheduler(Engine& engine, std::vector<int32_t> stop_ids, int max_queue,
+                     FinishCallback on_finished)
     : engine_(engine),
       stop_list_(std::move(stop_ids)),
       stop_set_(stop_list_.begin(), stop_list_.end()),
       max_queue_(std::max(0, max_queue)),
+      on_finished_(std::move(on_finished)),
       worker_([this] { worker_loop(); }) {}
 
 Scheduler::~Scheduler() { close(); }
@@ -178,7 +181,14 @@ void Scheduler::run_job(Job& job) {
 
     int emitted = 0;
     std::vector<int32_t> batch;
+    std::vector<int32_t> generated;
+    if (on_finished_ && !job.prompt_text.empty() && job.max_new_tokens > 0) {
+        generated.reserve(static_cast<std::size_t>(std::min(job.max_new_tokens, 4096)));
+    }
     const auto on_tokens = [&](std::span<const int32_t> tokens) -> bool {
+        if (on_finished_ && !job.prompt_text.empty()) {
+            generated.insert(generated.end(), tokens.begin(), tokens.end());
+        }
         batch.clear();
         bool keep_going = true;
         for (int32_t tok : tokens) {
@@ -204,6 +214,13 @@ void Scheduler::run_job(Job& job) {
             prompt, job.max_new_tokens, job.sampling, stop_list_, on_tokens, job.cancel_token(),
             &job.reused_tokens_);
         job.record_stats(st);
+        if (on_finished_ && !job.prompt_text.empty() && st.finish == FinishReason::stop &&
+            st.drafter_synced && st.materialized_tokens > 0 &&
+            static_cast<std::size_t>(st.materialized_tokens) <= generated.size()) {
+            on_finished_(job, st,
+                         std::span<const int32_t>(generated.data(),
+                                                  static_cast<std::size_t>(st.materialized_tokens)));
+        }
         char fields[256];
         std::snprintf(fields, sizeof(fields),
                       "id=%s reuse=%.*s reused=%d prefilled=%d generated=%d prefill_s=%.3f decode_s=%.3f",

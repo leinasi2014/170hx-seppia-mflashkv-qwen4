@@ -97,6 +97,7 @@ struct Completion {
   std::string content;
   std::vector<ToolCall> tool_calls;
   std::optional<std::string> finish_reason;
+  std::optional<std::string> stop_sequence;
 };
 
 std::vector<Delta> merge_deltas(const std::vector<Delta>& deltas);
@@ -117,7 +118,9 @@ class StreamParser {
   bool finished() const noexcept { return saw_stop_token_ || stopped_by_string_ || finish_reason_.has_value(); }
   Completion result() const;
   int num_tokens() const noexcept { return num_tokens_; }
+  int reasoning_tokens() const noexcept { return reasoning_tokens_; }
   const std::optional<std::string>& finish_reason() const noexcept { return finish_reason_; }
+  const std::optional<std::string>& stop_sequence() const noexcept { return matched_stop_sequence_; }
   std::size_t pending_utf8_bytes() const noexcept { return pending_utf8_.size(); }
   std::size_t held_stop_bytes() const noexcept { return hold_.size(); }
   std::size_t pending_tag_bytes() const noexcept { return tag_buf_.size() + tool_tag_buf_.size(); }
@@ -189,9 +192,11 @@ class StreamParser {
   std::vector<ToolCall> tool_calls_;
   int tool_call_count_ = 0;
   int num_tokens_ = 0;
+  int reasoning_tokens_ = 0;
   bool saw_stop_token_ = false;
   bool stopped_by_string_ = false;
   std::optional<std::string> finish_reason_;
+  std::optional<std::string> matched_stop_sequence_;
 };
 
 class ChatFormat {
@@ -213,6 +218,8 @@ class ChatFormat {
   std::vector<int32_t> no_thinking_prefill() const;
   std::string decode(std::span<const int32_t> ids) const;
   const Tokenizer& tokenizer() const;
+  void note_generation(std::string_view prompt_text, std::span<const int32_t> prompt_ids,
+                       std::span<const int32_t> materialized_ids) const;
 
  private:
   explicit ChatFormat(std::shared_ptr<const detail::FormatData> data) : data_(std::move(data)) {}

@@ -1,6 +1,8 @@
 #include "serve/chat.h"
 
 #include "core/host/log.h"
+#include "serve/anthropic.h"
+#include "serve/responses.h"
 
 #include <httplib.h>
 
@@ -24,7 +26,9 @@ namespace {
 
 constexpr auto k_poll_interval = std::chrono::milliseconds(50);
 constexpr auto k_heartbeat_interval = std::chrono::seconds(5);
+constexpr auto k_finish_drain_timeout = std::chrono::milliseconds(500);
 constexpr std::string_view k_heartbeat_comment = ": keep-alive\n\n";
+constexpr std::string_view k_anthropic_heartbeat = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
 
 struct ClientDisconnected final : std::exception {
     const char* what() const noexcept override { return "client disconnected"; }
@@ -36,8 +40,12 @@ struct RequestTimedOut final : std::exception {
 
 class SseTransport final {
   public:
-    SseTransport(httplib::DataSink& sink, std::atomic<bool>& cancelled)
-        : sink_(sink), cancelled_(cancelled), last_write_(Clock::now()) {}
+    SseTransport(httplib::DataSink& sink, std::atomic<bool>& cancelled,
+                 std::string_view heartbeat = k_heartbeat_comment)
+        : sink_(sink),
+          cancelled_(cancelled),
+          heartbeat_(heartbeat),
+          last_write_(Clock::now()) {}
 
     void write(std::string_view payload) {
         if (cancelled_.load(std::memory_order_acquire) || !sink_.write(payload.data(), payload.size())) {
@@ -55,7 +63,7 @@ class SseTransport final {
         }
         const Clock::time_point now = Clock::now();
         if (now - last_write_ < k_heartbeat_interval) return false;
-        if (!sink_.write(k_heartbeat_comment.data(), k_heartbeat_comment.size())) {
+        if (!sink_.write(heartbeat_.data(), heartbeat_.size())) {
             cancelled_.store(true, std::memory_order_release);
             return true;
         }
@@ -66,6 +74,7 @@ class SseTransport final {
   private:
     httplib::DataSink& sink_;
     std::atomic<bool>& cancelled_;
+    std::string_view heartbeat_;
     Clock::time_point last_write_;
 };
 
@@ -77,6 +86,10 @@ void send_json(httplib::Response& res, int status, const Json& body) {
 void send_error(httplib::Response& res, int status, std::string_view message,
                 const std::optional<std::string>& param = std::nullopt) {
     send_json(res, status, error_body(status, message, param));
+}
+
+void send_anthropic_error(httplib::Response& res, int status, std::string_view message) {
+    send_json(res, status, anthropic_error_body(status, message));
 }
 
 std::string sse_frame(std::string_view payload) {
@@ -119,6 +132,7 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
           std::optional<Clock::time_point> deadline) {
     Clock::time_point last_check = Clock::now();
     std::vector<text::Delta> deltas;
+    bool saw_end = false;
     for (;;) {
         auto wait = k_poll_interval;
         if (deadline.has_value()) {
@@ -132,6 +146,7 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
             }
         }
         JobBatch batch = x.job->take(wait);
+        if (batch.end) saw_end = true;
         const Clock::time_point now = Clock::now();
         if (!batch.end) {
             if (deadline.has_value() && now >= *deadline) throw RequestTimedOut{};
@@ -153,6 +168,22 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
         if (x.parser.finished() || batch.end) x.parser.finish(deltas);
         if (!deltas.empty()) emit(deltas);
         if (x.parser.finish_reason().has_value()) break;
+    }
+    if (!saw_end && !x.failure.has_value()) {
+        x.job->stop();
+        Clock::time_point settle_deadline = Clock::now() + k_finish_drain_timeout;
+        if (deadline.has_value() && *deadline < settle_deadline) settle_deadline = *deadline;
+        while (!saw_end) {
+            const Clock::time_point now = Clock::now();
+            if (now >= settle_deadline) break;
+            const auto rem =
+                std::chrono::duration_cast<std::chrono::milliseconds>(settle_deadline - now);
+            const auto slice =
+                std::min(k_poll_interval, std::max(std::chrono::milliseconds(1), rem));
+            JobBatch tail = x.job->take(slice);
+            if (tail.failure.has_value()) x.failure = std::move(tail.failure);
+            if (tail.end) saw_end = true;
+        }
     }
 }
 
@@ -206,7 +237,11 @@ ChatService::ChatService(Engine& engine, const text::ChatFormat& fmt, ServerOpti
           return img;
       }()),
       created_(static_cast<int64_t>(std::time(nullptr))),
-      scheduler_(engine, fmt.stop_ids(), options.max_queue) {}
+      scheduler_(engine, fmt.stop_ids(), options.max_queue,
+                 [this](const Job& job, const GenerateStats&,
+                        std::span<const int32_t> materialized) {
+                     fmt_.note_generation(job.prompt_text, job.prompt_ids, materialized);
+                 }) {}
 
 ChatService::~ChatService() { close(); }
 
@@ -281,7 +316,8 @@ void ChatService::handle_completions(const httplib::Request& req, httplib::Respo
 
 void ChatService::complete(const httplib::Request& req, httplib::Response& res, ChatRequest request) {
     auto job = std::make_shared<Job>(std::move(request.prompt_ids), request.max_new_tokens,
-                                     request.sampling, std::move(request.images));
+                                     request.sampling, std::move(request.images),
+                                     std::move(request.prompt_text));
     if (!scheduler_.submit(job)) {
         res.set_header("Retry-After", "1");
         send_error(res, 503, "server busy: request queue is full");
@@ -406,6 +442,421 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                 state->cancelled.store(true, std::memory_order_release);
                 scheduler_.withdraw(state->x->job);
                 log::error("sse stream error: unknown exception");
+                return false;
+            }
+        },
+        [this, state](bool success) {
+            if (!success || !state->started.load(std::memory_order_acquire)) {
+                scheduler_.withdraw(state->x->job);
+            }
+        });
+}
+
+void ChatService::handle_anthropic_messages(const httplib::Request& req, httplib::Response& res) {
+    if (!req.has_header("Content-Length") && !req.has_header("Transfer-Encoding")) {
+        res.set_header("Connection", "close");
+        send_anthropic_error(res, 411, "Content-Length required");
+        return;
+    }
+    ChatRequest parsed;
+    try {
+        Json body;
+        try {
+            body = Json::parse(req.body);
+        } catch (const Json::parse_error& e) {
+            send_anthropic_error(res, 400, std::string("invalid JSON body: ") + e.what());
+            return;
+        }
+        const Json oai = convert_anthropic_to_oai(body, false);
+        parsed = parse_request(oai, fmt_, max_model_len_, sampling_defaults_, image_options_);
+    } catch (const BadRequest& e) {
+        send_anthropic_error(res, e.status, e.what());
+        return;
+    } catch (const text::ChatError& e) {
+        send_anthropic_error(res, 400, e.what());
+        return;
+    } catch (const std::exception& e) {
+        log::error(std::string("anthropic messages error: ") + e.what());
+        send_anthropic_error(res, 500, std::string("internal error: ") + e.what());
+        return;
+    }
+
+    try {
+        complete_anthropic(req, res, std::move(parsed));
+    } catch (const std::exception& e) {
+        log::error(std::string("anthropic messages error: ") + e.what());
+        send_anthropic_error(res, 500, std::string("internal error: ") + e.what());
+    }
+}
+
+void ChatService::handle_anthropic_count_tokens(const httplib::Request& req,
+                                                httplib::Response& res) {
+    if (!req.has_header("Content-Length") && !req.has_header("Transfer-Encoding")) {
+        res.set_header("Connection", "close");
+        send_anthropic_error(res, 411, "Content-Length required");
+        return;
+    }
+    try {
+        Json body;
+        try {
+            body = Json::parse(req.body);
+        } catch (const Json::parse_error& e) {
+            send_anthropic_error(res, 400, std::string("invalid JSON body: ") + e.what());
+            return;
+        }
+        const Json oai = convert_anthropic_to_oai(body, true);
+        const int64_t count = count_prompt_tokens(oai, fmt_, image_options_);
+        send_json(res, 200, Json{{"input_tokens", count}});
+    } catch (const BadRequest& e) {
+        send_anthropic_error(res, e.status, e.what());
+    } catch (const text::ChatError& e) {
+        send_anthropic_error(res, 400, e.what());
+    } catch (const std::exception& e) {
+        log::error(std::string("anthropic count_tokens error: ") + e.what());
+        send_anthropic_error(res, 500, std::string("internal error: ") + e.what());
+    }
+}
+
+void ChatService::complete_anthropic(const httplib::Request& req, httplib::Response& res,
+                                     ChatRequest request) {
+    auto job = std::make_shared<Job>(std::move(request.prompt_ids), request.max_new_tokens,
+                                     request.sampling, std::move(request.images),
+                                     std::move(request.prompt_text));
+    if (!scheduler_.submit(job)) {
+        res.set_header("Retry-After", "1");
+        send_anthropic_error(res, 503, "server busy: request queue is full");
+        return;
+    }
+
+    const std::string msg_id = derive_protocol_id("msg_", job->id);
+    text::StreamOptions stream_opts;
+    stream_opts.stop = std::move(request.stop);
+    stream_opts.accumulate = !request.stream;
+    stream_opts.tool_param_types = std::move(request.tool_param_types);
+    text::StreamParser parser = fmt_.parser(request.prefill_ids, std::move(stream_opts));
+    auto x = std::make_shared<Exchange>(std::move(job), std::move(parser), request.stream, false);
+    const std::optional<Clock::time_point> deadline =
+        request_timeout_s_ > 0.0
+            ? std::optional<Clock::time_point>(
+                  x->job->submitted_at +
+                  std::chrono::duration_cast<Clock::duration>(
+                      std::chrono::duration<double>(request_timeout_s_)))
+            : std::nullopt;
+
+    if (!x->stream) {
+        try {
+            pump(*x, [&req] { return req.is_connection_closed(); }, [](std::vector<text::Delta>&) {},
+                 deadline);
+        } catch (const ClientDisconnected&) {
+            scheduler_.withdraw(x->job);
+            log_disconnect(*x);
+            res.set_header("Connection", "close");
+            send_anthropic_error(res, 500, "client disconnected");
+            return;
+        } catch (const RequestTimedOut&) {
+            scheduler_.withdraw(x->job);
+            log_timeout(*x);
+            send_anthropic_error(res, 504, "request timed out");
+            return;
+        } catch (...) {
+            scheduler_.withdraw(x->job);
+            throw;
+        }
+        log_completion(*x);
+        if (x->failure.has_value()) {
+            send_anthropic_error(res, 500, *x->failure);
+            return;
+        }
+        const text::Completion result = x->parser.result();
+        send_json(res, 200,
+                  anthropic_message_json(msg_id, model_id_, result,
+                                         static_cast<int>(x->job->prompt_ids.size()),
+                                         x->parser.num_tokens(), x->job->reused_tokens()));
+        return;
+    }
+
+    auto state = std::make_shared<StreamState>(std::move(x));
+    res.set_header("Cache-Control", "no-cache");
+    res.set_chunked_content_provider(
+        "text/event-stream",
+        [this, state, deadline, msg_id](std::size_t, httplib::DataSink& sink) -> bool {
+            try {
+                if (state->started.exchange(true, std::memory_order_acq_rel)) {
+                    sink.done();
+                    return true;
+                }
+                Exchange& ex = *state->x;
+                SseTransport transport(sink, state->cancelled, k_anthropic_heartbeat);
+                AnthropicStreamWriter writer(
+                    msg_id, model_id_, [&](std::string_view frame) { transport.write(frame); });
+                try {
+                    writer.start(static_cast<int>(ex.job->prompt_ids.size()));
+                    pump(ex, [&] { return transport.poll(); },
+                         [&](std::vector<text::Delta>& deltas) {
+                             for (const text::Delta& d : text::merge_deltas(deltas)) {
+                                 writer.on_delta(d);
+                             }
+                         },
+                         deadline);
+                } catch (const ClientDisconnected&) {
+                    scheduler_.withdraw(ex.job);
+                    log_disconnect(ex);
+                    return false;
+                } catch (const RequestTimedOut&) {
+                    scheduler_.withdraw(ex.job);
+                    log_timeout(ex);
+                    try {
+                        writer.fail(504, "request timed out");
+                    } catch (const ClientDisconnected&) {
+                        return false;
+                    }
+                    sink.done();
+                    return true;
+                }
+                log_completion(ex);
+                try {
+                    if (ex.failure.has_value()) {
+                        writer.fail(500, *ex.failure);
+                    } else {
+                        writer.finish(ex.parser.finish_reason(), ex.parser.stop_sequence(),
+                                      static_cast<int>(ex.job->prompt_ids.size()),
+                                      ex.parser.num_tokens(), ex.job->reused_tokens());
+                    }
+                } catch (const ClientDisconnected&) {
+                    return false;
+                }
+                sink.done();
+                return true;
+            } catch (const std::exception& e) {
+                state->cancelled.store(true, std::memory_order_release);
+                scheduler_.withdraw(state->x->job);
+                log::error(std::string("anthropic sse error: ") + e.what());
+                return false;
+            } catch (...) {
+                state->cancelled.store(true, std::memory_order_release);
+                scheduler_.withdraw(state->x->job);
+                log::error("anthropic sse error: unknown exception");
+                return false;
+            }
+        },
+        [this, state](bool success) {
+            if (!success || !state->started.load(std::memory_order_acquire)) {
+                scheduler_.withdraw(state->x->job);
+            }
+        });
+}
+
+void ChatService::handle_responses_create(const httplib::Request& req, httplib::Response& res) {
+    if (!req.has_header("Content-Length") && !req.has_header("Transfer-Encoding")) {
+        res.set_header("Connection", "close");
+        send_error(res, 411, "Content-Length required");
+        return;
+    }
+    TranslatedResponses translated;
+    ChatRequest parsed;
+    try {
+        Json body;
+        try {
+            body = Json::parse(req.body);
+        } catch (const Json::parse_error& e) {
+            send_error(res, 400, std::string("invalid JSON body: ") + e.what());
+            return;
+        }
+        translated = convert_responses_to_oai(body, responses_store_, false);
+        parsed = parse_request(translated.oai_body, fmt_, max_model_len_, sampling_defaults_,
+                               image_options_);
+    } catch (const BadRequest& e) {
+        send_error(res, e.status, e.what(), e.param);
+        return;
+    } catch (const text::ChatError& e) {
+        send_error(res, 400, e.what(), e.param);
+        return;
+    } catch (const std::exception& e) {
+        log::error(std::string("responses error: ") + e.what());
+        send_error(res, 500, std::string("internal error: ") + e.what());
+        return;
+    }
+
+    try {
+        complete_responses(req, res, std::move(parsed), std::move(translated));
+    } catch (const std::exception& e) {
+        log::error(std::string("responses error: ") + e.what());
+        send_error(res, 500, std::string("internal error: ") + e.what());
+    }
+}
+
+void ChatService::handle_responses_input_tokens(const httplib::Request& req,
+                                                httplib::Response& res) {
+    if (!req.has_header("Content-Length") && !req.has_header("Transfer-Encoding")) {
+        res.set_header("Connection", "close");
+        send_error(res, 411, "Content-Length required");
+        return;
+    }
+    try {
+        Json body;
+        try {
+            body = Json::parse(req.body);
+        } catch (const Json::parse_error& e) {
+            send_error(res, 400, std::string("invalid JSON body: ") + e.what());
+            return;
+        }
+        const TranslatedResponses translated =
+            convert_responses_to_oai(body, responses_store_, true);
+        const int64_t count = count_prompt_tokens(translated.oai_body, fmt_, image_options_);
+        send_json(res, 200, Json{{"object", "response.input_tokens"}, {"input_tokens", count}});
+    } catch (const BadRequest& e) {
+        send_error(res, e.status, e.what(), e.param);
+    } catch (const text::ChatError& e) {
+        send_error(res, 400, e.what(), e.param);
+    } catch (const std::exception& e) {
+        log::error(std::string("responses input_tokens error: ") + e.what());
+        send_error(res, 500, std::string("internal error: ") + e.what());
+    }
+}
+
+void ChatService::handle_responses_get(const httplib::Request&, httplib::Response& res,
+                                       std::string_view id) {
+    const auto found = responses_store_.get(id);
+    if (!found.has_value()) {
+        send_error(res, 404, "No stored response found with id '" + std::string(id) + "'",
+                   std::string("response_id"));
+        return;
+    }
+    send_json(res, 200, found->response_json);
+}
+
+void ChatService::handle_responses_delete(const httplib::Request&, httplib::Response& res,
+                                          std::string_view id) {
+    if (!responses_store_.erase(id)) {
+        send_error(res, 404, "No stored response found with id '" + std::string(id) + "'",
+                   std::string("response_id"));
+        return;
+    }
+    send_json(res, 200, Json{{"id", id}, {"object", "response.deleted"}, {"deleted", true}});
+}
+
+void ChatService::complete_responses(const httplib::Request& req, httplib::Response& res,
+                                     ChatRequest request, TranslatedResponses translated) {
+    auto job = std::make_shared<Job>(std::move(request.prompt_ids), request.max_new_tokens,
+                                     request.sampling, std::move(request.images),
+                                     std::move(request.prompt_text));
+    if (!scheduler_.submit(job)) {
+        res.set_header("Retry-After", "1");
+        send_error(res, 503, "server busy: request queue is full");
+        return;
+    }
+
+    const std::string resp_id = derive_protocol_id("resp_", job->id);
+    text::StreamOptions stream_opts;
+    stream_opts.stop = std::move(request.stop);
+    stream_opts.accumulate = !request.stream;
+    stream_opts.tool_param_types = std::move(request.tool_param_types);
+    text::StreamParser parser = fmt_.parser(request.prefill_ids, std::move(stream_opts));
+    auto x = std::make_shared<Exchange>(std::move(job), std::move(parser), request.stream, false);
+    const std::optional<Clock::time_point> deadline =
+        request_timeout_s_ > 0.0
+            ? std::optional<Clock::time_point>(
+                  x->job->submitted_at +
+                  std::chrono::duration_cast<Clock::duration>(
+                      std::chrono::duration<double>(request_timeout_s_)))
+            : std::nullopt;
+
+    if (!x->stream) {
+        try {
+            pump(*x, [&req] { return req.is_connection_closed(); }, [](std::vector<text::Delta>&) {},
+                 deadline);
+        } catch (const ClientDisconnected&) {
+            scheduler_.withdraw(x->job);
+            log_disconnect(*x);
+            res.set_header("Connection", "close");
+            send_error(res, 500, "client disconnected");
+            return;
+        } catch (const RequestTimedOut&) {
+            scheduler_.withdraw(x->job);
+            log_timeout(*x);
+            send_error(res, 504, "request timed out");
+            return;
+        } catch (...) {
+            scheduler_.withdraw(x->job);
+            throw;
+        }
+        log_completion(*x);
+        if (x->failure.has_value()) {
+            send_error(res, 500, *x->failure);
+            return;
+        }
+        ResponsesReply reply(resp_id, model_id_, x->created, translated, false, {});
+        const text::Completion result = x->parser.result();
+        send_json(res, 200,
+                  reply.from_completion(result, static_cast<int>(x->job->prompt_ids.size()),
+                                        x->parser.num_tokens(), x->job->reused_tokens(),
+                                        x->parser.reasoning_tokens(), responses_store_));
+        return;
+    }
+
+    auto state = std::make_shared<StreamState>(std::move(x));
+    auto shared_tr = std::make_shared<TranslatedResponses>(std::move(translated));
+    res.set_header("Cache-Control", "no-cache");
+    res.set_chunked_content_provider(
+        "text/event-stream",
+        [this, state, shared_tr, deadline, resp_id](std::size_t, httplib::DataSink& sink) -> bool {
+            try {
+                if (state->started.exchange(true, std::memory_order_acq_rel)) {
+                    sink.done();
+                    return true;
+                }
+                Exchange& ex = *state->x;
+                SseTransport transport(sink, state->cancelled);
+                ResponsesReply reply(resp_id, model_id_, ex.created, *shared_tr, true,
+                                     [&](std::string_view frame) { transport.write(frame); });
+                try {
+                    reply.start();
+                    pump(ex, [&] { return transport.poll(); },
+                         [&](std::vector<text::Delta>& deltas) {
+                             for (const text::Delta& d : text::merge_deltas(deltas)) {
+                                 reply.on_delta(d);
+                             }
+                         },
+                         deadline);
+                } catch (const ClientDisconnected&) {
+                    scheduler_.withdraw(ex.job);
+                    log_disconnect(ex);
+                    return false;
+                } catch (const RequestTimedOut&) {
+                    scheduler_.withdraw(ex.job);
+                    log_timeout(ex);
+                    try {
+                        reply.fail("timeout_error", "request timed out");
+                    } catch (const ClientDisconnected&) {
+                        return false;
+                    }
+                    sink.done();
+                    return true;
+                }
+                log_completion(ex);
+                try {
+                    if (ex.failure.has_value()) {
+                        reply.fail("server_error", *ex.failure);
+                    } else {
+                        (void)reply.finish(ex.parser.finish_reason(),
+                                           static_cast<int>(ex.job->prompt_ids.size()),
+                                           ex.parser.num_tokens(), ex.job->reused_tokens(),
+                                           ex.parser.reasoning_tokens(), responses_store_);
+                    }
+                } catch (const ClientDisconnected&) {
+                    return false;
+                }
+                sink.done();
+                return true;
+            } catch (const std::exception& e) {
+                state->cancelled.store(true, std::memory_order_release);
+                scheduler_.withdraw(state->x->job);
+                log::error(std::string("responses sse error: ") + e.what());
+                return false;
+            } catch (...) {
+                state->cancelled.store(true, std::memory_order_release);
+                scheduler_.withdraw(state->x->job);
+                log::error("responses sse error: unknown exception");
                 return false;
             }
         },

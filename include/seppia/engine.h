@@ -93,6 +93,8 @@ struct GenerateStats {
     int prompt_tokens = 0;
     int reused_tokens = 0;
     int generated_tokens = 0;
+    int materialized_tokens = 0;
+    bool drafter_synced = true;
     double prefill_s = 0.0;
     double decode_s = 0.0;
     double ttft_s = 0.0;

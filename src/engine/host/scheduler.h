@@ -7,9 +7,11 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -30,7 +32,7 @@ struct JobBatch {
 class Job {
   public:
     Job(std::vector<int32_t>&& prompt_ids, int max_new_tokens, Sampling sampling,
-        std::vector<PromptImage>&& images = {});
+        std::vector<PromptImage>&& images = {}, std::string prompt_text = {});
 
     Job(const Job&) = delete;
     Job& operator=(const Job&) = delete;
@@ -38,6 +40,7 @@ class Job {
     const std::string id;
     const std::vector<int32_t> prompt_ids;
     const std::vector<PromptImage> images;
+    const std::string prompt_text;
     const int max_new_tokens;
     const Sampling sampling;
     const Clock::time_point submitted_at;
@@ -82,7 +85,11 @@ struct SchedulerStats {
 
 class Scheduler {
   public:
-    Scheduler(Engine& engine, std::vector<int32_t> stop_ids, int max_queue);
+    using FinishCallback =
+        std::function<void(const Job&, const GenerateStats&, std::span<const int32_t>)>;
+
+    Scheduler(Engine& engine, std::vector<int32_t> stop_ids, int max_queue,
+              FinishCallback on_finished = {});
     ~Scheduler();
 
     Scheduler(const Scheduler&) = delete;
@@ -101,6 +108,7 @@ class Scheduler {
     const std::vector<int32_t> stop_list_;
     const std::unordered_set<int32_t> stop_set_;
     const int max_queue_;
+    FinishCallback on_finished_;
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::deque<std::shared_ptr<Job>> waiting_;

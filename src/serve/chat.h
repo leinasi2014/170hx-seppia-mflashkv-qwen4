@@ -3,11 +3,13 @@
 #include "engine/host/scheduler.h"
 #include "seppia/engine.h"
 #include "serve/openai.h"
+#include "serve/responses.h"
 #include "text/chat.h"
 
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace httplib {
 struct Request;
@@ -43,10 +45,22 @@ class ChatService {
     Json live_stats_json() const;
 
     void handle_completions(const httplib::Request& req, httplib::Response& res);
+    void handle_anthropic_messages(const httplib::Request& req, httplib::Response& res);
+    void handle_anthropic_count_tokens(const httplib::Request& req, httplib::Response& res);
+    void handle_responses_create(const httplib::Request& req, httplib::Response& res);
+    void handle_responses_input_tokens(const httplib::Request& req, httplib::Response& res);
+    void handle_responses_get(const httplib::Request& req, httplib::Response& res,
+                              std::string_view id);
+    void handle_responses_delete(const httplib::Request& req, httplib::Response& res,
+                                 std::string_view id);
     void close();
 
   private:
     void complete(const httplib::Request& req, httplib::Response& res, ChatRequest request);
+    void complete_anthropic(const httplib::Request& req, httplib::Response& res,
+                            ChatRequest request);
+    void complete_responses(const httplib::Request& req, httplib::Response& res,
+                            ChatRequest request, TranslatedResponses translated);
 
     Engine& engine_;
     const text::ChatFormat& fmt_;
@@ -56,6 +70,7 @@ class ChatService {
     const SamplingDefaults sampling_defaults_;
     const ImageOptions image_options_;
     const int64_t created_;
+    ResponsesStore responses_store_;
     Scheduler scheduler_;
 };
 
