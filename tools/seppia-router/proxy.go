@@ -90,13 +90,66 @@ func normalizePath(raw string) string {
 	return path
 }
 
+type apiProtocol int
+
+const (
+	protoOpenAIChat apiProtocol = iota
+	protoAnthropic
+	protoOpenAIResponses
+)
+
+func isAnthropicPath(path string) bool {
+	return path == "/v1/messages" || path == "/messages" ||
+		strings.HasPrefix(path, "/v1/messages/") || strings.HasPrefix(path, "/messages/")
+}
+
+func extractResponseID(path string) (string, bool) {
+	var rest string
+	switch {
+	case strings.HasPrefix(path, "/v1/responses/"):
+		rest = path[len("/v1/responses/"):]
+	case strings.HasPrefix(path, "/responses/"):
+		rest = path[len("/responses/"):]
+	default:
+		return "", false
+	}
+	if rest == "" || strings.Contains(rest, "/") || rest == "input_tokens" {
+		return "", false
+	}
+	return rest, true
+}
+
+func upstreamTargetPath(path, rawQuery string) string {
+	if rawQuery != "" {
+		return path + "?" + rawQuery
+	}
+	return path
+}
+
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := normalizePath(r.URL.Path)
 
 	switch r.Method {
 	case http.MethodPost:
-		if path == "/v1/chat/completions" {
-			p.handleChatCompletions(w, r)
+		switch path {
+		case "/v1/chat/completions":
+			p.handleInference(w, r, protoOpenAIChat, path)
+			return
+		case "/v1/messages", "/messages":
+			p.handleInference(w, r, protoAnthropic, path)
+			return
+		case "/v1/messages/count_tokens", "/messages/count_tokens":
+			p.handleStatelessPost(w, r, protoAnthropic, path, false)
+			return
+		case "/v1/responses", "/responses":
+			p.handleInference(w, r, protoOpenAIResponses, path)
+			return
+		case "/v1/responses/input_tokens", "/responses/input_tokens":
+			p.handleStatelessPost(w, r, protoOpenAIResponses, path, true)
+			return
+		}
+		if isAnthropicPath(path) {
+			writeAnthropicError(w, http.StatusNotFound, "no route for POST "+path)
 			return
 		}
 		writeOpenAIError(w, http.StatusNotFound, "no route for POST "+path)
@@ -111,9 +164,31 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case path == "/v1/logs" || path == "/" || path == "/index.html":
 			p.proxyToFirstHealthy(w, r)
 		default:
+			if respID, ok := extractResponseID(path); ok {
+				p.handleResponseByID(w, r, respID, path)
+				return
+			}
+			if isAnthropicPath(path) {
+				writeAnthropicError(w, http.StatusNotFound, "no route for GET "+path)
+				return
+			}
 			writeOpenAIError(w, http.StatusNotFound, "no route for GET "+path)
 		}
+	case http.MethodDelete:
+		if respID, ok := extractResponseID(path); ok {
+			p.handleResponseByID(w, r, respID, path)
+			return
+		}
+		if isAnthropicPath(path) {
+			writeAnthropicError(w, http.StatusNotFound, "no route for DELETE "+path)
+			return
+		}
+		writeOpenAIError(w, http.StatusNotFound, "no route for DELETE "+path)
 	default:
+		if isAnthropicPath(path) {
+			writeAnthropicError(w, http.StatusMethodNotAllowed, "method not allowed: "+r.Method)
+			return
+		}
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "method not allowed: "+r.Method)
 	}
 }
@@ -255,11 +330,11 @@ func (p *Proxy) proxyToFirstHealthy(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(w, resp.Body)
 }
 
-func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
+func (p *Proxy) handleStatelessPost(w http.ResponseWriter, r *http.Request, proto apiProtocol, upstreamPath string, checkPrevRespID bool) {
 	rawBody, err := readBoundedBody(r, p.maxBody)
 	if err != nil {
 		if errors.Is(err, errBodyTooLarge) {
-			writeOpenAIError(w, http.StatusRequestEntityTooLarge,
+			writeProtocolError(w, proto, http.StatusRequestEntityTooLarge,
 				fmt.Sprintf("request body exceeds limit of %d MB", p.cfg.MaxBodyMB))
 			return
 		}
@@ -267,11 +342,226 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			p.router.RecordClientCancel()
 			return
 		}
-		writeOpenAIError(w, http.StatusBadRequest, "failed to read request body: "+err.Error())
+		writeProtocolError(w, proto, http.StatusBadRequest, "failed to read request body: "+err.Error())
 		return
 	}
 
-	fp := FingerprintRequest(rawBody, r.Header.Get("X-Session-ID"))
+	timeout := 30 * time.Second
+	if p.cfg.RequestTimeout > 0 {
+		timeout = p.cfg.RequestTimeout
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+
+	targetPath := upstreamTargetPath(upstreamPath, r.URL.RawQuery)
+
+	if checkPrevRespID {
+		if prevID := extractPreviousResponseID(rawBody); prevID != "" {
+			if _, wk, healthy, found := p.router.LookupResponseOwner(prevID); found {
+				if !healthy {
+					writeProtocolError(w, proto, http.StatusServiceUnavailable, "response owner worker is unavailable")
+					return
+				}
+				upReq, reqErr := p.buildUpstreamRequest(ctx, wk, targetPath, r.Header, rawBody)
+				if reqErr != nil {
+					writeProtocolError(w, proto, http.StatusInternalServerError, reqErr.Error())
+					return
+				}
+				resp, doErr := p.client.Do(upReq)
+				if doErr != nil {
+					if r.Context().Err() != nil {
+						p.router.RecordClientCancel()
+						return
+					}
+					if isDialConnectError(doErr) {
+						p.router.MarkUnhealthy(wk, doErr.Error())
+						writeProtocolError(w, proto, http.StatusServiceUnavailable, "response owner worker is unavailable")
+						return
+					}
+					if errors.Is(doErr, context.DeadlineExceeded) {
+						writeProtocolError(w, proto, http.StatusGatewayTimeout, "upstream request timed out")
+						return
+					}
+					writeProtocolError(w, proto, http.StatusBadGateway, "upstream request failed: "+doErr.Error())
+					return
+				}
+				defer resp.Body.Close()
+				copyResponseHeaders(w.Header(), resp.Header)
+				w.Header().Set("X-Seppia-Worker", wk.Name)
+				w.WriteHeader(resp.StatusCode)
+				_, _ = io.Copy(w, resp.Body)
+				return
+			}
+		}
+	}
+
+	maxAttempts := p.router.WorkerCount()
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	excluded := make(map[string]bool, maxAttempts)
+
+	var (
+		wk            *Worker
+		resp          *http.Response
+		lastErr       error
+		saw503        bool
+		last503Header http.Header
+		last503Body   []byte
+		last503Worker string
+	)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		wk = p.router.FirstHealthyWorkerExcluding(excluded)
+		if wk == nil {
+			break
+		}
+		upReq, reqErr := p.buildUpstreamRequest(ctx, wk, targetPath, r.Header, rawBody)
+		if reqErr != nil {
+			writeProtocolError(w, proto, http.StatusInternalServerError, reqErr.Error())
+			return
+		}
+		var doErr error
+		resp, doErr = p.client.Do(upReq)
+		if doErr != nil {
+			if r.Context().Err() != nil {
+				p.router.RecordClientCancel()
+				return
+			}
+			lastErr = doErr
+			if isDialConnectError(doErr) {
+				p.router.MarkUnhealthy(wk, doErr.Error())
+				excluded[wk.Name] = true
+				continue
+			}
+			if errors.Is(doErr, context.DeadlineExceeded) {
+				writeProtocolError(w, proto, http.StatusGatewayTimeout, "upstream request timed out")
+				return
+			}
+			writeProtocolError(w, proto, http.StatusBadGateway, "upstream request failed: "+doErr.Error())
+			return
+		}
+		if resp.StatusCode == http.StatusServiceUnavailable {
+			saw503 = true
+			last503Header = resp.Header.Clone()
+			last503Worker = wk.Name
+			last503Body, _ = io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			resp = nil
+			excluded[wk.Name] = true
+			continue
+		}
+		break
+	}
+
+	if resp == nil {
+		if saw503 {
+			copyResponseHeaders(w.Header(), last503Header)
+			if last503Worker != "" {
+				w.Header().Set("X-Seppia-Worker", last503Worker)
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			if len(last503Body) > 0 {
+				_, _ = w.Write(last503Body)
+			} else {
+				_, _ = w.Write(fallback503Body(proto))
+			}
+			return
+		}
+		if lastErr != nil {
+			writeProtocolError(w, proto, http.StatusBadGateway, "upstream request failed: "+lastErr.Error())
+			return
+		}
+		writeProtocolError(w, proto, http.StatusServiceUnavailable, "no healthy backend workers available")
+		return
+	}
+	defer resp.Body.Close()
+
+	copyResponseHeaders(w.Header(), resp.Header)
+	w.Header().Set("X-Seppia-Worker", wk.Name)
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
+}
+
+func (p *Proxy) handleResponseByID(w http.ResponseWriter, r *http.Request, respID, upstreamPath string) {
+	_, wk, healthy, found := p.router.LookupResponseOwner(respID)
+	if !found {
+		writeOpenAIError(w, http.StatusNotFound, "response not found: "+respID)
+		return
+	}
+	if !healthy {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "response owner worker is unavailable")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	targetURL := wk.BaseURL + upstreamTargetPath(upstreamPath, r.URL.RawQuery)
+	upReq, err := http.NewRequestWithContext(ctx, r.Method, targetURL, nil)
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	copyRequestHeaders(upReq.Header, r.Header)
+
+	resp, doErr := p.client.Do(upReq)
+	if doErr != nil {
+		if r.Context().Err() != nil {
+			p.router.RecordClientCancel()
+			return
+		}
+		if isDialConnectError(doErr) {
+			p.router.MarkUnhealthy(wk, doErr.Error())
+			writeOpenAIError(w, http.StatusServiceUnavailable, "response owner worker is unavailable")
+			return
+		}
+		if errors.Is(doErr, context.DeadlineExceeded) {
+			writeOpenAIError(w, http.StatusGatewayTimeout, "upstream request timed out")
+			return
+		}
+		writeOpenAIError(w, http.StatusBadGateway, "upstream request failed: "+doErr.Error())
+		return
+	}
+	defer resp.Body.Close()
+
+	if (r.Method == http.MethodDelete && resp.StatusCode >= 200 && resp.StatusCode < 300) ||
+		resp.StatusCode == http.StatusNotFound {
+		p.router.DeleteResponseOwner(respID)
+	}
+
+	copyResponseHeaders(w.Header(), resp.Header)
+	w.Header().Set("X-Seppia-Worker", wk.Name)
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
+}
+
+func (p *Proxy) handleInference(w http.ResponseWriter, r *http.Request, proto apiProtocol, upstreamPath string) {
+	rawBody, err := readBoundedBody(r, p.maxBody)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeProtocolError(w, proto, http.StatusRequestEntityTooLarge,
+				fmt.Sprintf("request body exceeds limit of %d MB", p.cfg.MaxBodyMB))
+			return
+		}
+		if r.Context().Err() != nil {
+			p.router.RecordClientCancel()
+			return
+		}
+		writeProtocolError(w, proto, http.StatusBadRequest, "failed to read request body: "+err.Error())
+		return
+	}
+
+	sid := r.Header.Get("X-Session-ID")
+	var fp Fingerprint
+	switch proto {
+	case protoAnthropic:
+		fp = FingerprintAnthropicRequest(rawBody, sid)
+	case protoOpenAIResponses:
+		fp = FingerprintResponsesRequest(rawBody, sid)
+	default:
+		fp = FingerprintRequest(rawBody, sid)
+	}
 
 	reqCtx := r.Context()
 	if p.cfg.RequestTimeout > 0 {
@@ -279,6 +569,8 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		reqCtx, cancel = context.WithTimeout(r.Context(), p.cfg.RequestTimeout)
 		defer cancel()
 	}
+
+	targetPath := upstreamTargetPath(upstreamPath, r.URL.RawQuery)
 
 	maxAttempts := p.router.WorkerCount()
 	if maxAttempts < 1 {
@@ -319,6 +611,7 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	var (
 		sel           Selection
+		lastSelErr    error
 		resp          *http.Response
 		saw503        bool
 		last503Header http.Header
@@ -330,6 +623,7 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		var selErr error
 		sel, selErr = p.router.Select(fp, excluded)
 		if selErr != nil {
+			lastSelErr = selErr
 			break
 		}
 		activeWorker = sel.Worker
@@ -346,13 +640,14 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 						p.router.RecordClientCancel()
 						return
 					}
-					writeOpenAIError(w, http.StatusGatewayTimeout, "timed out waiting for SSD restore slot")
+					writeProtocolError(w, proto, http.StatusGatewayTimeout, "timed out waiting for SSD restore slot")
 					return
 				}
 				activeSemRelease = rel
 
 				sel, selErr = p.router.Select(fp, excluded)
 				if selErr != nil {
+					lastSelErr = selErr
 					releaseSem()
 					break
 				}
@@ -363,11 +658,11 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		upReq, reqErr := p.buildUpstreamChatRequest(reqCtx, sel.Worker, r.Header, rawBody)
+		upReq, reqErr := p.buildUpstreamRequest(reqCtx, sel.Worker, targetPath, r.Header, rawBody)
 		if reqErr != nil {
 			releaseSem()
 			releaseWorker()
-			writeOpenAIError(w, http.StatusInternalServerError, reqErr.Error())
+			writeProtocolError(w, proto, http.StatusInternalServerError, reqErr.Error())
 			return
 		}
 
@@ -388,10 +683,10 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if errors.Is(doErr, context.DeadlineExceeded) {
-				writeOpenAIError(w, http.StatusGatewayTimeout, "upstream request timed out")
+				writeProtocolError(w, proto, http.StatusGatewayTimeout, "upstream request timed out")
 				return
 			}
-			writeOpenAIError(w, http.StatusBadGateway, "upstream request failed: "+doErr.Error())
+			writeProtocolError(w, proto, http.StatusBadGateway, "upstream request failed: "+doErr.Error())
 			return
 		}
 
@@ -412,7 +707,7 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		if attempt > 0 {
+		if attempt > 0 && sel.Route != RouteRespPin {
 			sel.Route = RouteFailover
 		}
 
@@ -434,21 +729,39 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			if len(last503Body) > 0 {
 				_, _ = w.Write(last503Body)
 			} else {
-				_, _ = w.Write([]byte(`{"error":{"message":"all healthy backends returned 503 queue full","type":"server_busy","param":null,"code":503}}`))
+				_, _ = w.Write(fallback503Body(proto))
 			}
 			return
 		}
-		writeOpenAIError(w, http.StatusServiceUnavailable, "no healthy backend workers available")
+		if errors.Is(lastSelErr, ErrResponseOwnerUnavailable) {
+			writeProtocolError(w, proto, http.StatusServiceUnavailable, "response owner worker is unavailable")
+			return
+		}
+		writeProtocolError(w, proto, http.StatusServiceUnavailable, "no healthy backend workers available")
 		return
 	}
 	defer resp.Body.Close()
 
 	p.router.RecordRoute(sel.Route)
 
+	commitSession := func() {
+		if sel.Route == RouteRespPin {
+			p.router.CommitPinnedResponse(sel.Worker, fp.PreviousResponseID, fp)
+		} else {
+			p.router.CommitSession(sel.Worker, fp)
+		}
+	}
+	registerRespOwner := func(respID string, actualPromptTokens int) {
+		if proto != protoOpenAIResponses || fp.StoreDisabled || respID == "" {
+			return
+		}
+		p.router.RegisterResponseOwner(respID, sel.Worker.Name, fp.PreviousResponseID, fp.RootHash(), fp.TotalEstTokens, actualPromptTokens)
+	}
+
 	acceptedOK := resp.StatusCode >= 200 && resp.StatusCode < 300
 	isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
 	if !isSSE {
-		p.finishNonStreamResponse(w, r, resp, sel, fp, acceptedOK, releaseSem, releaseWorker)
+		p.finishNonStreamResponse(w, r, proto, resp, sel, fp, acceptedOK, commitSession, registerRespOwner, releaseSem, releaseWorker)
 		return
 	}
 
@@ -464,43 +777,69 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 
-	insp := newSSEInspector()
+	insp := newSSEInspector(proto)
 	committed := false
+	respRegistered := false
+	respFinalized := false
+	registeredRespID := ""
 	usageRecorded := false
 	clientAborted := false
+
+	syncInspectorState := func() {
+		// P0-1: Hold ssdRestoreSem until first real decode token (or error / terminal event),
+		// ignoring empty role frames, keep-alive comments, message_start, ping, response.created.
+		if insp.SawRealDecode() || insp.SawSSEError() || insp.SawDone() {
+			releaseSem()
+		}
+		if acceptedOK && insp.SawRealDecode() && !insp.SawSSEError() && !committed {
+			commitSession()
+			committed = true
+		}
+		if proto == protoOpenAIResponses && acceptedOK && !fp.StoreDisabled {
+			if insp.SawSSEError() {
+				if respRegistered && registeredRespID != "" {
+					p.router.DeleteResponseOwner(registeredRespID)
+					respRegistered = false
+				}
+			} else if id := insp.ResponseID(); id != "" && (insp.SawRealDecode() || insp.SawRespCompleted()) {
+				if !respRegistered || (insp.SawRespCompleted() && !respFinalized) {
+					registerRespOwner(id, insp.PromptTokens())
+					registeredRespID = id
+					respRegistered = true
+					if insp.SawRespCompleted() {
+						respFinalized = true
+					}
+				}
+			}
+		}
+		if !usageRecorded {
+			if u, ok := insp.TakeUsage(); ok {
+				p.router.RecordUsage(u.promptTokens, u.cachedTokens, u.completionTokens)
+				usageRecorded = true
+			}
+		}
+		// P2-3: Release worker immediately upon terminal SSE event ([DONE], message_stop,
+		// response.completed/incomplete/failed), before TCP EOF and before flushing the
+		// terminal chunk so immediate client follow-ups never observe stale in_flight/respOwners.
+		if insp.SawDone() {
+			releaseWorker()
+		}
+	}
 
 	buf := make([]byte, 32*1024)
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
 			chunk := buf[:n]
+			insp.Feed(chunk)
+			syncInspectorState()
+
 			if _, writeErr := w.Write(chunk); writeErr != nil {
 				clientAborted = true
 				break
 			}
 			if canFlush {
 				flusher.Flush()
-			}
-			insp.Feed(chunk)
-
-			// P0-1: Hold ssdRestoreSem until first real decode token (or error / [DONE]),
-			// ignoring seppia's immediate empty role frame and ": keep-alive" heartbeats.
-			if insp.SawRealDecode() || insp.SawSSEError() || insp.SawDone() {
-				releaseSem()
-			}
-			if acceptedOK && insp.SawRealDecode() && !insp.SawSSEError() && !committed {
-				p.router.CommitSession(sel.Worker, fp)
-				committed = true
-			}
-			if !usageRecorded {
-				if u, ok := insp.TakeUsage(); ok {
-					p.router.RecordUsage(u.promptTokens, u.cachedTokens, u.completionTokens)
-					usageRecorded = true
-				}
-			}
-			// P2-3: Release worker immediately upon flushing [DONE], before waiting for TCP EOF.
-			if insp.SawDone() {
-				releaseWorker()
 			}
 		}
 		if readErr != nil {
@@ -513,14 +852,10 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	insp.Finalize()
 	releaseSem()
+	syncInspectorState()
 
-	if !usageRecorded {
-		if u, ok := insp.TakeUsage(); ok {
-			p.router.RecordUsage(u.promptTokens, u.cachedTokens, u.completionTokens)
-		}
-	}
-	if acceptedOK && insp.SawRealDecode() && !insp.SawSSEError() && !committed {
-		p.router.CommitSession(sel.Worker, fp)
+	if proto == protoOpenAIResponses && respRegistered && !respFinalized && (clientAborted || r.Context().Err() != nil) {
+		p.router.DeleteResponseOwner(registeredRespID)
 	}
 	if clientAborted || r.Context().Err() != nil {
 		p.router.RecordClientCancel()
@@ -530,10 +865,13 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 func (p *Proxy) finishNonStreamResponse(
 	w http.ResponseWriter,
 	r *http.Request,
+	proto apiProtocol,
 	resp *http.Response,
 	sel Selection,
 	fp Fingerprint,
 	acceptedOK bool,
+	commitSession func(),
+	registerRespOwner func(respID string, actualPromptTokens int),
 	releaseSem func(),
 	releaseWorker func(),
 ) {
@@ -545,18 +883,41 @@ func (p *Proxy) finishNonStreamResponse(
 			p.router.RecordClientCancel()
 			return
 		}
-		writeOpenAIError(w, http.StatusBadGateway, "upstream read failed: "+err.Error())
+		writeProtocolError(w, proto, http.StatusBadGateway, "upstream read failed: "+err.Error())
 		return
 	}
 
 	if len(head) <= maxNonStreamSniffBytes {
-		if bytes.Contains(head, []byte(`"usage"`)) {
-			if u, ok := extractUsageJSON(head); ok {
-				p.router.RecordUsage(u.promptTokens, u.cachedTokens, u.completionTokens)
+		switch proto {
+		case protoAnthropic:
+			if bytes.Contains(head, []byte(`"usage"`)) {
+				if u, ok := extractAnthropicUsageJSON(head); ok {
+					p.router.RecordUsage(u.promptTokens, u.cachedTokens, u.completionTokens)
+				}
 			}
-		}
-		if acceptedOK {
-			p.router.CommitSession(sel.Worker, fp)
+			if acceptedOK {
+				commitSession()
+			}
+		case protoOpenAIResponses:
+			meta := extractResponsesMetaJSON(head)
+			if meta.hasUsage {
+				p.router.RecordUsage(meta.usage.promptTokens, meta.usage.cachedTokens, meta.usage.completionTokens)
+			}
+			if acceptedOK && !meta.failed {
+				commitSession()
+				if meta.id != "" {
+					registerRespOwner(meta.id, meta.usage.promptTokens)
+				}
+			}
+		default:
+			if bytes.Contains(head, []byte(`"usage"`)) {
+				if u, ok := extractUsageJSON(head); ok {
+					p.router.RecordUsage(u.promptTokens, u.cachedTokens, u.completionTokens)
+				}
+			}
+			if acceptedOK {
+				commitSession()
+			}
 		}
 		// Release worker slot before writing the complete body so a client's immediate
 		// follow-up request never observes stale in_flight or uncommitted state.
@@ -575,6 +936,10 @@ func (p *Proxy) finishNonStreamResponse(
 	}
 
 	// Oversized non-SSE response (>2 MiB): stream remaining bytes without Content-Length.
+	var oversizedRespID string
+	if proto == protoOpenAIResponses && acceptedOK {
+		oversizedRespID = extractTopLevelJSONID(head)
+	}
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.Header().Del("Content-Length")
 	w.Header().Set("X-Seppia-Worker", sel.Worker.Name)
@@ -590,7 +955,10 @@ func (p *Proxy) finishNonStreamResponse(
 		p.router.RecordClientCancel()
 	}
 	if acceptedOK {
-		p.router.CommitSession(sel.Worker, fp)
+		commitSession()
+		if oversizedRespID != "" {
+			registerRespOwner(oversizedRespID, 0)
+		}
 	}
 }
 
@@ -600,8 +968,8 @@ func needsSSDRestoreSlot(sel Selection) bool {
 	return sel.Route == RouteSSDParked && sel.MatchedTokens >= ssdRestoreMinTokens
 }
 
-func (p *Proxy) buildUpstreamChatRequest(ctx context.Context, wk *Worker, srcHdr http.Header, rawBody []byte) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, wk.BaseURL+"/v1/chat/completions", bytes.NewReader(rawBody))
+func (p *Proxy) buildUpstreamRequest(ctx context.Context, wk *Worker, targetPath string, srcHdr http.Header, rawBody []byte) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, wk.BaseURL+targetPath, bytes.NewReader(rawBody))
 	if err != nil {
 		return nil, err
 	}
@@ -759,6 +1127,41 @@ func writeOpenAIError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, body)
 }
 
+func writeAnthropicError(w http.ResponseWriter, status int, message string) {
+	kind := "api_error"
+	switch status {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusMethodNotAllowed:
+		kind = "invalid_request_error"
+	case http.StatusNotFound:
+		kind = "not_found_error"
+	case http.StatusServiceUnavailable:
+		kind = "overloaded_error"
+	}
+	body := map[string]any{
+		"type": "error",
+		"error": map[string]any{
+			"type":    kind,
+			"message": message,
+		},
+	}
+	writeJSON(w, status, body)
+}
+
+func writeProtocolError(w http.ResponseWriter, proto apiProtocol, status int, message string) {
+	if proto == protoAnthropic {
+		writeAnthropicError(w, status, message)
+		return
+	}
+	writeOpenAIError(w, status, message)
+}
+
+func fallback503Body(proto apiProtocol) []byte {
+	if proto == protoAnthropic {
+		return []byte(`{"type":"error","error":{"type":"overloaded_error","message":"all healthy backends returned 503 queue full"}}`)
+	}
+	return []byte(`{"error":{"message":"all healthy backends returned 503 queue full","type":"server_busy","param":null,"code":503}}`)
+}
+
 type parsedUsage struct {
 	promptTokens     int
 	cachedTokens     int
@@ -791,26 +1194,108 @@ type sseProbeFrame struct {
 	Usage *usageFields `json:"usage"`
 }
 
+type anthropicUsageFields struct {
+	InputTokens              *int `json:"input_tokens"`
+	OutputTokens             *int `json:"output_tokens"`
+	CacheReadInputTokens     *int `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens *int `json:"cache_creation_input_tokens"`
+}
+
+type anthropicNonStreamEnvelope struct {
+	Usage *anthropicUsageFields `json:"usage"`
+}
+
+type anthropicSSEFrame struct {
+	Type         string          `json:"type"`
+	Error        json.RawMessage `json:"error"`
+	ContentBlock *struct {
+		Type     string `json:"type"`
+		Text     string `json:"text"`
+		Thinking string `json:"thinking"`
+	} `json:"content_block"`
+	Delta *struct {
+		Type        string          `json:"type"`
+		Text        string          `json:"text"`
+		Thinking    string          `json:"thinking"`
+		PartialJSON string          `json:"partial_json"`
+		StopReason  json.RawMessage `json:"stop_reason"`
+	} `json:"delta"`
+	Message *struct {
+		Usage *anthropicUsageFields `json:"usage"`
+	} `json:"message"`
+	Usage *anthropicUsageFields `json:"usage"`
+}
+
+type responsesUsageFields struct {
+	InputTokens        int `json:"input_tokens"`
+	OutputTokens       int `json:"output_tokens"`
+	InputTokensDetails *struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"input_tokens_details"`
+}
+
+type responsesNonStreamEnvelope struct {
+	ID     string                `json:"id"`
+	Status string                `json:"status"`
+	Error  json.RawMessage       `json:"error"`
+	Usage  *responsesUsageFields `json:"usage"`
+}
+
+type responsesSSEFrame struct {
+	Type     string          `json:"type"`
+	Delta    json.RawMessage `json:"delta"`
+	Error    json.RawMessage `json:"error"`
+	Response *struct {
+		ID     string                `json:"id"`
+		Status string                `json:"status"`
+		Error  json.RawMessage       `json:"error"`
+		Usage  *responsesUsageFields `json:"usage"`
+	} `json:"response"`
+}
+
+type responsesMeta struct {
+	id       string
+	failed   bool
+	hasUsage bool
+	usage    parsedUsage
+}
+
 const maxNonStreamSniffBytes = 2 * 1024 * 1024
 
 // sseInspector passively inspects SSE frames across arbitrary TCP chunk boundaries
-// to detect real decode events, SSE error frames, [DONE], and usage telemetry.
+// for OpenAI Chat Completions, Anthropic Messages, and OpenAI Responses streams.
 type sseInspector struct {
-	lineBuf       bytes.Buffer
-	sawRealDecode bool
-	sawSSEError   bool
-	sawDone       bool
-	hasUsage      bool
-	usage         parsedUsage
+	proto            apiProtocol
+	lineBuf          bytes.Buffer
+	currentEvent     string
+	sawRealDecode    bool
+	sawSSEError      bool
+	sawDone          bool
+	sawRespCompleted bool
+	respID           string
+	promptTokens     int
+	hasUsage         bool
+	usage            parsedUsage
+
+	// Anthropic splits usage across message_start and message_delta.
+	sawAnthroUsage  bool
+	anthroPublished bool
+	anthroInput     int
+	anthroCacheRead int
+	anthroCacheMake int
+	anthroOutput    int
 }
 
-func newSSEInspector() *sseInspector {
-	return &sseInspector{}
+func newSSEInspector(proto apiProtocol) *sseInspector {
+	return &sseInspector{proto: proto}
 }
 
-func (s *sseInspector) SawRealDecode() bool { return s.sawRealDecode }
-func (s *sseInspector) SawSSEError() bool   { return s.sawSSEError }
-func (s *sseInspector) SawDone() bool       { return s.sawDone }
+func (s *sseInspector) SawRealDecode() bool    { return s.sawRealDecode }
+func (s *sseInspector) SawSSEError() bool      { return s.sawSSEError }
+func (s *sseInspector) SawDone() bool          { return s.sawDone }
+func (s *sseInspector) SawRespCompleted() bool { return s.sawRespCompleted }
+func (s *sseInspector) ResponseID() string     { return s.respID }
+func (s *sseInspector) PromptTokens() int      { return s.promptTokens }
 
 func (s *sseInspector) Feed(chunk []byte) {
 	for len(chunk) > 0 {
@@ -837,6 +1322,9 @@ func (s *sseInspector) Finalize() {
 		s.parseSSELine(s.lineBuf.Bytes())
 		s.lineBuf.Reset()
 	}
+	if s.proto == protoAnthropic && s.sawAnthroUsage && !s.anthroPublished && (s.sawRealDecode || s.sawDone) {
+		s.publishAnthropicUsage()
+	}
 }
 
 func (s *sseInspector) TakeUsage() (parsedUsage, bool) {
@@ -850,8 +1338,16 @@ func (s *sseInspector) TakeUsage() (parsedUsage, bool) {
 
 func (s *sseInspector) parseSSELine(line []byte) {
 	line = bytes.TrimSpace(line)
-	if len(line) == 0 || line[0] == ':' {
-		// Ignore blank lines and ": keep-alive" comments.
+	if len(line) == 0 {
+		s.currentEvent = ""
+		return
+	}
+	if line[0] == ':' {
+		// Ignore ": keep-alive" comments.
+		return
+	}
+	if bytes.HasPrefix(line, []byte("event:")) {
+		s.currentEvent = string(bytes.TrimSpace(line[len("event:"):]))
 		return
 	}
 	if !bytes.HasPrefix(line, []byte("data:")) {
@@ -861,6 +1357,19 @@ func (s *sseInspector) parseSSELine(line []byte) {
 	if len(payload) == 0 {
 		return
 	}
+
+	switch s.proto {
+	case protoAnthropic:
+		s.parseAnthropicPayload(payload)
+	case protoOpenAIResponses:
+		s.parseResponsesPayload(payload)
+	default:
+		s.parseOpenAIChatPayload(payload)
+	}
+	s.currentEvent = ""
+}
+
+func (s *sseInspector) parseOpenAIChatPayload(payload []byte) {
 	if bytes.Equal(payload, []byte("[DONE]")) {
 		s.sawDone = true
 		return
@@ -900,7 +1409,204 @@ func (s *sseInspector) parseSSELine(line []byte) {
 		if u, ok := normalizeUsageFields(frame.Usage); ok {
 			s.usage = u
 			s.hasUsage = true
+			s.promptTokens = u.promptTokens
 		}
+	}
+}
+
+func (s *sseInspector) mergeAnthropicUsage(u *anthropicUsageFields) {
+	if u == nil {
+		return
+	}
+	s.sawAnthroUsage = true
+	if u.InputTokens != nil {
+		s.anthroInput = *u.InputTokens
+	}
+	if u.CacheReadInputTokens != nil {
+		s.anthroCacheRead = *u.CacheReadInputTokens
+	}
+	if u.CacheCreationInputTokens != nil {
+		s.anthroCacheMake = *u.CacheCreationInputTokens
+	}
+	if u.OutputTokens != nil {
+		s.anthroOutput = *u.OutputTokens
+	}
+}
+
+func (s *sseInspector) publishAnthropicUsage() {
+	if !s.sawAnthroUsage {
+		return
+	}
+	prompt := s.anthroInput + s.anthroCacheRead + s.anthroCacheMake
+	if prompt == 0 && s.anthroCacheRead == 0 && s.anthroOutput == 0 {
+		return
+	}
+	s.usage = parsedUsage{
+		promptTokens:     prompt,
+		cachedTokens:     s.anthroCacheRead,
+		completionTokens: s.anthroOutput,
+	}
+	s.promptTokens = prompt
+	s.hasUsage = true
+	s.anthroPublished = true
+}
+
+func (s *sseInspector) parseAnthropicPayload(payload []byte) {
+	if s.sawRealDecode {
+		switch s.currentEvent {
+		case "content_block_delta", "content_block_start", "content_block_stop", "ping":
+			return
+		case "":
+			if !bytes.Contains(payload, []byte(`"message_delta"`)) &&
+				!bytes.Contains(payload, []byte(`"message_stop"`)) &&
+				!bytes.Contains(payload, []byte(`"message_start"`)) &&
+				!bytes.Contains(payload, []byte(`"error"`)) &&
+				!bytes.Contains(payload, []byte(`"usage"`)) {
+				return
+			}
+		}
+	}
+
+	var frame anthropicSSEFrame
+	if err := json.Unmarshal(payload, &frame); err != nil {
+		return
+	}
+	evType := frame.Type
+	if evType == "" {
+		evType = s.currentEvent
+	}
+	if isNonNullJSON(frame.Error) {
+		s.sawSSEError = true
+	}
+
+	switch evType {
+	case "ping":
+		return
+	case "message_start":
+		if frame.Message != nil && frame.Message.Usage != nil {
+			s.mergeAnthropicUsage(frame.Message.Usage)
+		}
+	case "content_block_start":
+		if frame.ContentBlock != nil {
+			if frame.ContentBlock.Type == "tool_use" ||
+				(frame.ContentBlock.Type == "text" && frame.ContentBlock.Text != "") ||
+				(frame.ContentBlock.Type == "thinking" && frame.ContentBlock.Thinking != "") {
+				s.sawRealDecode = true
+			}
+		}
+	case "content_block_delta":
+		if frame.Delta != nil {
+			switch frame.Delta.Type {
+			case "text_delta":
+				if frame.Delta.Text != "" {
+					s.sawRealDecode = true
+				}
+			case "thinking_delta":
+				if frame.Delta.Thinking != "" {
+					s.sawRealDecode = true
+				}
+			case "input_json_delta":
+				if frame.Delta.PartialJSON != "" {
+					s.sawRealDecode = true
+				}
+			}
+		}
+	case "message_delta":
+		if frame.Delta != nil && isNonNullJSON(frame.Delta.StopReason) {
+			s.sawRealDecode = true
+		}
+		if frame.Usage != nil {
+			s.mergeAnthropicUsage(frame.Usage)
+		}
+		s.publishAnthropicUsage()
+	case "message_stop":
+		s.sawDone = true
+		if !s.anthroPublished {
+			s.publishAnthropicUsage()
+		}
+	case "error":
+		s.sawSSEError = true
+	}
+}
+
+func isNonEmptyResponsesDelta(raw json.RawMessage) bool {
+	t := bytes.TrimSpace(raw)
+	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
+		return false
+	}
+	if t[0] == '"' {
+		return decodeJSONStringSlice(t) != ""
+	}
+	return true
+}
+
+func (s *sseInspector) parseResponsesPayload(payload []byte) {
+	if s.sawRealDecode && s.respID != "" {
+		switch s.currentEvent {
+		case "response.output_text.delta",
+			"response.reasoning_text.delta",
+			"response.reasoning_summary_text.delta",
+			"response.function_call_arguments.delta",
+			"response.output_text.done",
+			"response.reasoning_text.done",
+			"response.reasoning_summary_text.done",
+			"response.function_call_arguments.done",
+			"response.content_part.added",
+			"response.content_part.done",
+			"response.output_item.added",
+			"response.output_item.done",
+			"tensorfold.progress":
+			return
+		case "":
+			if !bytes.Contains(payload, []byte(`"response.completed"`)) &&
+				!bytes.Contains(payload, []byte(`"response.incomplete"`)) &&
+				!bytes.Contains(payload, []byte(`"response.failed"`)) &&
+				!bytes.Contains(payload, []byte(`"error"`)) &&
+				!bytes.Contains(payload, []byte(`"usage"`)) {
+				return
+			}
+		}
+	}
+
+	var frame responsesSSEFrame
+	if err := json.Unmarshal(payload, &frame); err != nil {
+		return
+	}
+	evType := frame.Type
+	if evType == "" {
+		evType = s.currentEvent
+	}
+	if frame.Response != nil && frame.Response.ID != "" {
+		s.respID = frame.Response.ID
+	}
+	if isNonNullJSON(frame.Error) || (frame.Response != nil && (isNonNullJSON(frame.Response.Error) || frame.Response.Status == "failed")) {
+		s.sawSSEError = true
+	}
+
+	switch evType {
+	case "response.created", "response.in_progress":
+		return
+	case "response.output_text.delta",
+		"response.reasoning_text.delta",
+		"response.reasoning_summary_text.delta",
+		"response.function_call_arguments.delta":
+		if isNonEmptyResponsesDelta(frame.Delta) {
+			s.sawRealDecode = true
+		}
+	case "response.completed", "response.incomplete":
+		s.sawRealDecode = true
+		s.sawRespCompleted = true
+		s.sawDone = true
+		if frame.Response != nil && frame.Response.Usage != nil {
+			if u, ok := normalizeResponsesUsage(frame.Response.Usage); ok {
+				s.usage = u
+				s.hasUsage = true
+				s.promptTokens = u.promptTokens
+			}
+		}
+	case "response.failed", "error":
+		s.sawSSEError = true
+		s.sawDone = true
 	}
 }
 
@@ -927,4 +1633,87 @@ func normalizeUsageFields(u *usageFields) (parsedUsage, bool) {
 		cachedTokens:     cached,
 		completionTokens: u.CompletionTokens,
 	}, true
+}
+
+func extractAnthropicUsageJSON(raw []byte) (parsedUsage, bool) {
+	var env anthropicNonStreamEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil || env.Usage == nil {
+		return parsedUsage{}, false
+	}
+	u := env.Usage
+	var inTok, cacheRead, cacheMake, outTok int
+	if u.InputTokens != nil {
+		inTok = *u.InputTokens
+	}
+	if u.CacheReadInputTokens != nil {
+		cacheRead = *u.CacheReadInputTokens
+	}
+	if u.CacheCreationInputTokens != nil {
+		cacheMake = *u.CacheCreationInputTokens
+	}
+	if u.OutputTokens != nil {
+		outTok = *u.OutputTokens
+	}
+	prompt := inTok + cacheRead + cacheMake
+	if prompt == 0 && cacheRead == 0 && outTok == 0 {
+		return parsedUsage{}, false
+	}
+	return parsedUsage{
+		promptTokens:     prompt,
+		cachedTokens:     cacheRead,
+		completionTokens: outTok,
+	}, true
+}
+
+func normalizeResponsesUsage(u *responsesUsageFields) (parsedUsage, bool) {
+	if u == nil {
+		return parsedUsage{}, false
+	}
+	cached := 0
+	if u.InputTokensDetails != nil {
+		cached = u.InputTokensDetails.CachedTokens
+	}
+	if u.InputTokens == 0 && u.OutputTokens == 0 && cached == 0 {
+		return parsedUsage{}, false
+	}
+	return parsedUsage{
+		promptTokens:     u.InputTokens,
+		cachedTokens:     cached,
+		completionTokens: u.OutputTokens,
+	}, true
+}
+
+func extractResponsesMetaJSON(raw []byte) responsesMeta {
+	var env responsesNonStreamEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return responsesMeta{}
+	}
+	meta := responsesMeta{
+		id:     env.ID,
+		failed: env.Status == "failed" || isNonNullJSON(env.Error),
+	}
+	if env.Usage != nil {
+		if u, ok := normalizeResponsesUsage(env.Usage); ok {
+			meta.usage = u
+			meta.hasUsage = true
+		}
+	}
+	return meta
+}
+
+func extractTopLevelJSONID(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	var out string
+	sc := jsonScanner{data: trimmed}
+	sc.scanObject(func(key, val []byte) bool {
+		if string(key) == "id" {
+			out = decodeJSONStringSlice(val)
+			return false
+		}
+		return true
+	})
+	return out
 }

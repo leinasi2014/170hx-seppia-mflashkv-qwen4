@@ -68,6 +68,7 @@ func main() {
 	flag.DurationVar(&cfg.HealthInterval, "health-interval", cfg.HealthInterval, "backend /health polling interval")
 	flag.DurationVar(&cfg.RequestTimeout, "request-timeout", cfg.RequestTimeout, "upstream chat completion timeout (0 = unlimited)")
 	flag.IntVar(&cfg.MaxPrefixesPerWorker, "max-prefixes-per-worker", cfg.MaxPrefixesPerWorker, "LRU capacity of SSD-parked prefixes per worker")
+	flag.IntVar(&cfg.MaxResponseOwners, "max-response-owners", cfg.MaxResponseOwners, "LRU capacity of OpenAI Responses owner table")
 	flag.Parse()
 
 	logger := log.New(os.Stderr, "[seppia-router] ", log.LstdFlags|log.LUTC)

@@ -33,6 +33,7 @@ const (
 	RouteIdleLRU       RouteReason = "idle_lru"
 	RouteLeastLoaded   RouteReason = "least_loaded"
 	RouteFailover      RouteReason = "failover"
+	RouteRespPin       RouteReason = "resp_pin"
 )
 
 type ParkedEntry struct {
@@ -116,6 +117,109 @@ func (c *ParkedLRU) Snapshot() []ParkedEntry {
 		out = append(out, el.Value.(ParkedEntry))
 	}
 	return out
+}
+
+type RespOwnerEntry struct {
+	RespID     string
+	WorkerName string
+	RootHash   string
+	EstTokens  int
+	UpdatedAt  time.Time
+}
+
+// RespOwnerLRU is an O(1) bounded LRU cache mapping OpenAI Responses IDs
+// ("resp_...") to their owning backend worker and session root hash.
+// Callers must hold the router mutex.
+type RespOwnerLRU struct {
+	cap   int
+	ll    *list.List
+	items map[string]*list.Element
+}
+
+func NewRespOwnerLRU(capacity int) *RespOwnerLRU {
+	if capacity <= 0 {
+		capacity = 2048
+	}
+	return &RespOwnerLRU{
+		cap:   capacity,
+		ll:    list.New(),
+		items: make(map[string]*list.Element),
+	}
+}
+
+func (c *RespOwnerLRU) Len() int {
+	return len(c.items)
+}
+
+func (c *RespOwnerLRU) Peek(respID string) (RespOwnerEntry, bool) {
+	el, ok := c.items[respID]
+	if !ok {
+		return RespOwnerEntry{}, false
+	}
+	return el.Value.(RespOwnerEntry), true
+}
+
+func (c *RespOwnerLRU) Get(respID string) (RespOwnerEntry, bool) {
+	el, ok := c.items[respID]
+	if !ok {
+		return RespOwnerEntry{}, false
+	}
+	c.ll.MoveToFront(el)
+	return el.Value.(RespOwnerEntry), true
+}
+
+func (c *RespOwnerLRU) Put(entry RespOwnerEntry) {
+	if entry.RespID == "" || entry.WorkerName == "" {
+		return
+	}
+	if el, ok := c.items[entry.RespID]; ok {
+		prev := el.Value.(RespOwnerEntry)
+		if entry.RootHash == "" {
+			entry.RootHash = prev.RootHash
+		}
+		if entry.EstTokens < prev.EstTokens {
+			entry.EstTokens = prev.EstTokens
+		}
+		if entry.UpdatedAt.IsZero() {
+			entry.UpdatedAt = prev.UpdatedAt
+		}
+		el.Value = entry
+		c.ll.MoveToFront(el)
+		return
+	}
+	el := c.ll.PushFront(entry)
+	c.items[entry.RespID] = el
+	for c.ll.Len() > c.cap {
+		tail := c.ll.Back()
+		if tail == nil {
+			break
+		}
+		evicted := tail.Value.(RespOwnerEntry)
+		delete(c.items, evicted.RespID)
+		c.ll.Remove(tail)
+	}
+}
+
+func (c *RespOwnerLRU) Delete(respID string) {
+	if el, ok := c.items[respID]; ok {
+		delete(c.items, respID)
+		c.ll.Remove(el)
+	}
+}
+
+func (c *RespOwnerLRU) DeleteByWorker(workerName string) int {
+	removed := 0
+	for el := c.ll.Front(); el != nil; {
+		next := el.Next()
+		entry := el.Value.(RespOwnerEntry)
+		if entry.WorkerName == workerName {
+			delete(c.items, entry.RespID)
+			c.ll.Remove(el)
+			removed++
+		}
+		el = next
+	}
+	return removed
 }
 
 type Worker struct {

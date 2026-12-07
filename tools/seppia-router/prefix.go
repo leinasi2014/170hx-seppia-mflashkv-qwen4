@@ -12,9 +12,11 @@ import (
 )
 
 const (
-	prefixHashDomain     = "seppia-prefix-v1"
-	estTokensPerImage    = 2000
-	estBytesPerTextToken = 4
+	prefixHashDomain          = "seppia-prefix-v1"
+	prefixHashDomainAnthropic = "seppia-prefix-anthropic-v1"
+	prefixHashDomainResponses = "seppia-prefix-responses-v1"
+	estTokensPerImage         = 2000
+	estBytesPerTextToken      = 4
 )
 
 type PrefixEntry struct {
@@ -24,10 +26,12 @@ type PrefixEntry struct {
 }
 
 type Fingerprint struct {
-	Prefixes       []PrefixEntry
-	TotalEstTokens int
-	MinPrefixIdx   int
-	PromptCacheKey string
+	Prefixes           []PrefixEntry
+	TotalEstTokens     int
+	MinPrefixIdx       int
+	PromptCacheKey     string
+	PreviousResponseID string
+	StoreDisabled      bool
 }
 
 func (f Fingerprint) Empty() bool {
@@ -163,6 +167,905 @@ func FingerprintRequest(rawBody []byte, sessionIDHeader string) Fingerprint {
 
 	fp.TotalEstTokens = int(cumTextBytes/estBytesPerTextToken) + cumImages*estTokensPerImage
 	return fp
+}
+
+// FingerprintAnthropicRequest extracts rolling SHA-256 prefix keys and cumulative
+// token estimates from an Anthropic /v1/messages JSON body zero-copy directly over
+// rawBody. It normalizes Claude Code's rotating x-anthropic-billing-header cch=...;
+// token while hashing system without mutating rawBody.
+func FingerprintAnthropicRequest(rawBody []byte, sessionIDHeader string) Fingerprint {
+	var fp Fingerprint
+	trimmed := bytes.TrimSpace(rawBody)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		fp.TotalEstTokens = len(rawBody) / estBytesPerTextToken
+		return fp
+	}
+
+	var (
+		systemRaw     []byte
+		messagesRaw   []byte
+		toolsRaw      []byte
+		toolChoiceRaw []byte
+	)
+
+	sc := jsonScanner{data: trimmed}
+	if !sc.scanObject(func(key, val []byte) bool {
+		switch string(key) {
+		case "system":
+			systemRaw = val
+		case "messages":
+			messagesRaw = val
+		case "tools":
+			toolsRaw = val
+		case "tool_choice":
+			toolChoiceRaw = val
+		}
+		return true
+	}) {
+		fp.TotalEstTokens = len(rawBody) / estBytesPerTextToken
+		return fp
+	}
+
+	if len(messagesRaw) == 0 || messagesRaw[0] != '[' {
+		fp.TotalEstTokens = len(rawBody) / estBytesPerTextToken
+		return fp
+	}
+
+	type msgSpan struct {
+		raw  []byte
+		role string
+	}
+	var msgs []msgSpan
+	minPrefixIdx := -1
+
+	msgArr := jsonScanner{data: messagesRaw}
+	if !msgArr.scanArray(func(elem []byte) bool {
+		role := extractMessageRole(elem)
+		idx := len(msgs)
+		msgs = append(msgs, msgSpan{raw: elem, role: role})
+		if minPrefixIdx < 0 && role != "system" && role != "developer" {
+			minPrefixIdx = idx
+		}
+		return true
+	}) {
+		fp.TotalEstTokens = len(rawBody) / estBytesPerTextToken
+		return fp
+	}
+
+	if len(msgs) == 0 {
+		fp.TotalEstTokens = len(rawBody) / estBytesPerTextToken
+		return fp
+	}
+	if minPrefixIdx < 0 {
+		minPrefixIdx = len(msgs) - 1
+	}
+	fp.MinPrefixIdx = minPrefixIdx
+
+	h := sha256.New()
+	writeTaggedString(h, "dom", prefixHashDomainAnthropic)
+
+	if sid := strings.TrimSpace(sessionIDHeader); sid != "" {
+		writeTaggedString(h, "sid", sid)
+	}
+
+	var cumTextBytes int64
+	var cumImages int
+
+	if !isEmptyJSONListOrNull(toolsRaw) {
+		n := writeTaggedCanonicalJSON(h, "tools", toolsRaw)
+		cumTextBytes += int64(n)
+	}
+	if !isNullOrEmpty(toolChoiceRaw) {
+		n := writeTaggedCanonicalJSON(h, "tc", toolChoiceRaw)
+		cumTextBytes += int64(n)
+	}
+	if !isNullOrEmpty(systemRaw) {
+		cumTextBytes += hashAnthropicSystemRaw(h, systemRaw)
+	}
+
+	for i := 0; i < minPrefixIdx; i++ {
+		tb, imgs := hashAnthropicMessageRaw(h, msgs[i].raw)
+		cumTextBytes += tb
+		cumImages += imgs
+	}
+
+	fp.Prefixes = make([]PrefixEntry, 0, len(msgs)-minPrefixIdx)
+	var sumBuf [sha256.Size]byte
+	for i := minPrefixIdx; i < len(msgs); i++ {
+		tb, imgs := hashAnthropicMessageRaw(h, msgs[i].raw)
+		cumTextBytes += tb
+		cumImages += imgs
+
+		sum := h.Sum(sumBuf[:0])
+		est := int(cumTextBytes/estBytesPerTextToken) + cumImages*estTokensPerImage
+		fp.Prefixes = append(fp.Prefixes, PrefixEntry{
+			Hash:      hex.EncodeToString(sum),
+			EstTokens: est,
+			MsgIdx:    i,
+		})
+	}
+
+	fp.TotalEstTokens = int(cumTextBytes/estBytesPerTextToken) + cumImages*estTokensPerImage
+	return fp
+}
+
+// FingerprintResponsesRequest extracts previous_response_id, store flag,
+// prompt_cache_key, and rolling SHA-256 prefix keys from an OpenAI /v1/responses
+// JSON body zero-copy directly over rawBody.
+func FingerprintResponsesRequest(rawBody []byte, sessionIDHeader string) Fingerprint {
+	var fp Fingerprint
+	trimmed := bytes.TrimSpace(rawBody)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		fp.TotalEstTokens = len(rawBody) / estBytesPerTextToken
+		return fp
+	}
+
+	var (
+		prevRespIDRaw   []byte
+		storeRaw        []byte
+		pckRaw          []byte
+		instructionsRaw []byte
+		toolsRaw        []byte
+		toolChoiceRaw   []byte
+		inputRaw        []byte
+	)
+
+	sc := jsonScanner{data: trimmed}
+	if !sc.scanObject(func(key, val []byte) bool {
+		switch string(key) {
+		case "previous_response_id":
+			prevRespIDRaw = val
+		case "store":
+			storeRaw = val
+		case "prompt_cache_key":
+			pckRaw = val
+		case "instructions":
+			instructionsRaw = val
+		case "tools":
+			toolsRaw = val
+		case "tool_choice":
+			toolChoiceRaw = val
+		case "input":
+			inputRaw = val
+		}
+		return true
+	}) {
+		fp.TotalEstTokens = len(rawBody) / estBytesPerTextToken
+		return fp
+	}
+
+	fp.PreviousResponseID = decodeJSONStringSlice(prevRespIDRaw)
+	fp.PromptCacheKey = decodeJSONStringSlice(pckRaw)
+	if bytes.Equal(bytes.TrimSpace(storeRaw), []byte("false")) {
+		fp.StoreDisabled = true
+	}
+
+	input := bytes.TrimSpace(inputRaw)
+	if len(input) == 0 || bytes.Equal(input, []byte("null")) {
+		fp.TotalEstTokens = len(rawBody) / estBytesPerTextToken
+		return fp
+	}
+
+	h := sha256.New()
+	writeTaggedString(h, "dom", prefixHashDomainResponses)
+
+	if fp.PromptCacheKey != "" {
+		writeTaggedString(h, "pck", fp.PromptCacheKey)
+	}
+	if sid := strings.TrimSpace(sessionIDHeader); sid != "" {
+		writeTaggedString(h, "sid", sid)
+	}
+
+	var cumTextBytes int64
+	var cumImages int
+
+	if !isEmptyJSONListOrNull(toolsRaw) {
+		n := writeTaggedCanonicalJSON(h, "tools", toolsRaw)
+		cumTextBytes += int64(n)
+	}
+	if !isNullOrEmpty(toolChoiceRaw) {
+		n := writeTaggedCanonicalJSON(h, "tc", toolChoiceRaw)
+		cumTextBytes += int64(n)
+	}
+	if !isNullOrEmpty(instructionsRaw) {
+		cumTextBytes += hashJSONStringSlice(h, "instr", bytes.TrimSpace(instructionsRaw))
+	}
+
+	var sumBuf [sha256.Size]byte
+	switch input[0] {
+	case '"':
+		// Hash string shorthand identically to a single user message item so a client
+		// using string input on turn 1 and item array on turn 2 preserves prefix affinity.
+		writeTaggedString(h, "itype", "message")
+		writeTaggedString(h, "role", "user")
+		cumTextBytes += int64(len("user"))
+		cumTextBytes += hashJSONStringSlice(h, "cstr", input)
+
+		sum := h.Sum(sumBuf[:0])
+		est := int(cumTextBytes/estBytesPerTextToken) + cumImages*estTokensPerImage
+		fp.MinPrefixIdx = 0
+		fp.Prefixes = []PrefixEntry{{
+			Hash:      hex.EncodeToString(sum),
+			EstTokens: est,
+			MsgIdx:    0,
+		}}
+		fp.TotalEstTokens = est
+		return fp
+
+	case '{':
+		tb, imgs := hashResponsesItemRaw(h, input)
+		cumTextBytes += tb
+		cumImages += imgs
+		sum := h.Sum(sumBuf[:0])
+		est := int(cumTextBytes/estBytesPerTextToken) + cumImages*estTokensPerImage
+		fp.MinPrefixIdx = 0
+		fp.Prefixes = []PrefixEntry{{
+			Hash:      hex.EncodeToString(sum),
+			EstTokens: est,
+			MsgIdx:    0,
+		}}
+		fp.TotalEstTokens = est
+		return fp
+
+	case '[':
+		type itemSpan struct {
+			raw      []byte
+			isSystem bool
+		}
+		var items []itemSpan
+		minPrefixIdx := -1
+
+		arrSc := jsonScanner{data: input}
+		if !arrSc.scanArray(func(elem []byte) bool {
+			isSys := isResponsesSystemItem(elem)
+			idx := len(items)
+			items = append(items, itemSpan{raw: elem, isSystem: isSys})
+			if minPrefixIdx < 0 && !isSys {
+				minPrefixIdx = idx
+			}
+			return true
+		}) {
+			fp.TotalEstTokens = len(rawBody) / estBytesPerTextToken
+			return fp
+		}
+
+		if len(items) == 0 {
+			fp.TotalEstTokens = len(rawBody) / estBytesPerTextToken
+			return fp
+		}
+		if minPrefixIdx < 0 {
+			minPrefixIdx = len(items) - 1
+		}
+		fp.MinPrefixIdx = minPrefixIdx
+
+		for i := 0; i < minPrefixIdx; i++ {
+			tb, imgs := hashResponsesItemRaw(h, items[i].raw)
+			cumTextBytes += tb
+			cumImages += imgs
+		}
+
+		fp.Prefixes = make([]PrefixEntry, 0, len(items)-minPrefixIdx)
+		for i := minPrefixIdx; i < len(items); i++ {
+			tb, imgs := hashResponsesItemRaw(h, items[i].raw)
+			cumTextBytes += tb
+			cumImages += imgs
+
+			sum := h.Sum(sumBuf[:0])
+			est := int(cumTextBytes/estBytesPerTextToken) + cumImages*estTokensPerImage
+			fp.Prefixes = append(fp.Prefixes, PrefixEntry{
+				Hash:      hex.EncodeToString(sum),
+				EstTokens: est,
+				MsgIdx:    i,
+			})
+		}
+
+		fp.TotalEstTokens = int(cumTextBytes/estBytesPerTextToken) + cumImages*estTokensPerImage
+		return fp
+
+	default:
+		fp.TotalEstTokens = len(rawBody) / estBytesPerTextToken
+		return fp
+	}
+}
+
+// extractPreviousResponseID extracts only top-level previous_response_id zero-copy.
+func extractPreviousResponseID(rawBody []byte) string {
+	trimmed := bytes.TrimSpace(rawBody)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	var out string
+	sc := jsonScanner{data: trimmed}
+	sc.scanObject(func(key, val []byte) bool {
+		if string(key) == "previous_response_id" {
+			out = decodeJSONStringSlice(val)
+			return false
+		}
+		return true
+	})
+	return out
+}
+
+func isHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// normalizeAnthropicBillingHeader masks the rotating Claude Code cache-buster
+// ("x-anthropic-billing-header: ... cch=<hex>;") to "cch=fffff;" matching
+// llama.cpp normalize_anthropic_billing_header without mutating rawBody.
+func normalizeAnthropicBillingHeader(s string) string {
+	const prefix = "x-anthropic-billing-header:"
+	idxPrefix := strings.Index(s, prefix)
+	if idxPrefix < 0 {
+		return s
+	}
+	if idxPrefix > 0 && s[idxPrefix-1] != '\n' && s[idxPrefix-1] != '\r' {
+		return s
+	}
+	searchFrom := idxPrefix + len(prefix)
+	lineEnd := len(s)
+	if nl := strings.IndexByte(s[searchFrom:], '\n'); nl >= 0 {
+		lineEnd = searchFrom + nl
+	}
+	relCch := strings.Index(s[searchFrom:lineEnd], "cch=")
+	if relCch < 0 {
+		return s
+	}
+	valStart := searchFrom + relCch + len("cch=")
+	valEnd := valStart
+	for valEnd < lineEnd && isHexByte(s[valEnd]) {
+		valEnd++
+	}
+	if valEnd > valStart && valEnd < lineEnd && s[valEnd] == ';' {
+		return s[:valStart] + "fffff" + s[valEnd:]
+	}
+	return s
+}
+
+func hashAnthropicSystemText(h io.Writer, tag string, raw []byte) int64 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+		inner := trimmed[1 : len(trimmed)-1]
+		if bytes.IndexByte(inner, '\\') < 0 && !bytes.Contains(inner, []byte("x-anthropic-billing-header:")) {
+			writeTaggedBytes(h, tag, inner)
+			return int64(len(inner))
+		}
+		s := decodeJSONStringSlice(trimmed)
+		norm := normalizeAnthropicBillingHeader(s)
+		writeTaggedString(h, tag, norm)
+		return int64(len(norm))
+	}
+	writeTaggedBytes(h, tag, trimmed)
+	return int64(len(trimmed))
+}
+
+func hashAnthropicSystemRaw(h io.Writer, systemRaw []byte) int64 {
+	trimmed := bytes.TrimSpace(systemRaw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0
+	}
+	switch trimmed[0] {
+	case '"':
+		return hashAnthropicSystemText(h, "systxt", trimmed)
+	case '[':
+		var textBytes int64
+		arrSc := jsonScanner{data: trimmed}
+		if arrSc.scanArray(func(elem []byte) bool {
+			et := bytes.TrimSpace(elem)
+			if len(et) == 0 {
+				return true
+			}
+			if et[0] == '"' {
+				textBytes += hashAnthropicSystemText(h, "systxt", et)
+				return true
+			}
+			if et[0] == '{' {
+				var typeRaw, textRaw []byte
+				sc := jsonScanner{data: et}
+				if sc.scanObject(func(key, val []byte) bool {
+					switch string(key) {
+					case "type":
+						typeRaw = val
+					case "text":
+						textRaw = val
+					}
+					return true
+				}) {
+					ptype := decodeJSONStringSlice(typeRaw)
+					if ptype == "" || ptype == "text" {
+						textBytes += hashAnthropicSystemText(h, "systxt", textRaw)
+						return true
+					}
+				}
+			}
+			textBytes += int64(writeTaggedCanonicalJSON(h, "sysblk", et))
+			return true
+		}) {
+			return textBytes
+		}
+	}
+	return int64(writeTaggedCanonicalJSON(h, "sysraw", trimmed))
+}
+
+func hashAnthropicMessageRaw(h io.Writer, rawMsg []byte) (int64, int) {
+	trimmed := bytes.TrimSpace(rawMsg)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		n := writeTaggedCanonicalJSON(h, "mraw", trimmed)
+		return int64(n), 0
+	}
+
+	var (
+		roleRaw    []byte
+		contentRaw []byte
+	)
+	sc := jsonScanner{data: trimmed}
+	if !sc.scanObject(func(key, val []byte) bool {
+		switch string(key) {
+		case "role":
+			roleRaw = val
+		case "content":
+			contentRaw = val
+		}
+		return true
+	}) {
+		n := writeTaggedCanonicalJSON(h, "mraw", trimmed)
+		return int64(n), 0
+	}
+
+	var textBytes int64
+	var images int
+
+	role := strings.ToLower(strings.TrimSpace(decodeJSONStringSlice(roleRaw)))
+	writeTaggedString(h, "role", role)
+	textBytes += int64(len(role))
+
+	content := bytes.TrimSpace(contentRaw)
+	switch {
+	case len(content) == 0 || bytes.Equal(content, []byte("null")):
+		writeTaggedBytes(h, "cnull", nil)
+	case content[0] == '"':
+		textBytes += hashJSONStringSlice(h, "cstr", content)
+	case content[0] == '[':
+		writeTaggedString(h, "carr", "start")
+		arrSc := jsonScanner{data: content}
+		if arrSc.scanArray(func(elem []byte) bool {
+			tb, imgs := hashAnthropicContentPartRaw(h, elem)
+			textBytes += tb
+			images += imgs
+			return true
+		}) {
+			writeTaggedString(h, "carr", "end")
+		} else {
+			writeTaggedBytes(h, "craw", content)
+			textBytes += int64(len(content))
+		}
+	default:
+		n := writeTaggedCanonicalJSON(h, "cjson", content)
+		textBytes += int64(n)
+	}
+
+	return textBytes, images
+}
+
+func hashAnthropicContentPartRaw(h io.Writer, rawPart []byte) (int64, int) {
+	trimmed := bytes.TrimSpace(rawPart)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		n := writeTaggedCanonicalJSON(h, "part", trimmed)
+		return int64(n), 0
+	}
+
+	var (
+		typeRaw      []byte
+		textRaw      []byte
+		thinkingRaw  []byte
+		imageURLRaw  []byte
+		imageRaw     []byte
+		urlRaw       []byte
+		sourceRaw    []byte
+		idRaw        []byte
+		nameRaw      []byte
+		inputRaw     []byte
+		toolUseIDRaw []byte
+		isErrorRaw   []byte
+		contentRaw   []byte
+	)
+	sc := jsonScanner{data: trimmed}
+	if !sc.scanObject(func(key, val []byte) bool {
+		switch string(key) {
+		case "type":
+			typeRaw = val
+		case "text":
+			textRaw = val
+		case "thinking":
+			thinkingRaw = val
+		case "image_url":
+			imageURLRaw = val
+		case "image":
+			imageRaw = val
+		case "url":
+			urlRaw = val
+		case "source":
+			sourceRaw = val
+		case "id":
+			idRaw = val
+		case "name":
+			nameRaw = val
+		case "input":
+			inputRaw = val
+		case "tool_use_id":
+			toolUseIDRaw = val
+		case "is_error":
+			isErrorRaw = val
+		case "content":
+			contentRaw = val
+		}
+		return true
+	}) {
+		n := writeTaggedCanonicalJSON(h, "part", trimmed)
+		return int64(n), 0
+	}
+
+	ptype := decodeJSONStringSlice(typeRaw)
+	switch ptype {
+	case "text":
+		writeTaggedString(h, "ptype", "text")
+		return hashJSONStringSlice(h, "ptext", bytes.TrimSpace(textRaw)), 0
+
+	case "thinking":
+		writeTaggedString(h, "ptype", "thinking")
+		return hashJSONStringSlice(h, "pthink", bytes.TrimSpace(thinkingRaw)), 0
+
+	case "image", "image_url", "input_image":
+		writeTaggedString(h, "pimg", ptype)
+		hashImageFieldsRaw(h, imageURLRaw, imageRaw, urlRaw, sourceRaw)
+		return 0, 1
+
+	case "tool_use":
+		writeTaggedString(h, "ptype", "tool_use")
+		var tb int64
+		if id := decodeJSONStringSlice(idRaw); id != "" {
+			writeTaggedString(h, "tuid", id)
+			tb += int64(len(id))
+		}
+		if name := decodeJSONStringSlice(nameRaw); name != "" {
+			writeTaggedString(h, "tuname", name)
+			tb += int64(len(name))
+		}
+		if !isNullOrEmpty(inputRaw) {
+			tb += int64(writeTaggedCanonicalJSON(h, "tuin", inputRaw))
+		}
+		return tb, 0
+
+	case "tool_result":
+		writeTaggedString(h, "ptype", "tool_result")
+		var tb int64
+		var imgs int
+		if tuid := decodeJSONStringSlice(toolUseIDRaw); tuid != "" {
+			writeTaggedString(h, "trid", tuid)
+			tb += int64(len(tuid))
+		}
+		if bytes.Equal(bytes.TrimSpace(isErrorRaw), []byte("true")) {
+			writeTaggedString(h, "trerr", "1")
+		}
+		ct := bytes.TrimSpace(contentRaw)
+		switch {
+		case len(ct) == 0 || bytes.Equal(ct, []byte("null")):
+			writeTaggedBytes(h, "trnull", nil)
+		case ct[0] == '"':
+			tb += hashJSONStringSlice(h, "trstr", ct)
+		case ct[0] == '[':
+			writeTaggedString(h, "trarr", "start")
+			arrSc := jsonScanner{data: ct}
+			if arrSc.scanArray(func(elem []byte) bool {
+				etb, eimgs := hashAnthropicContentPartRaw(h, elem)
+				tb += etb
+				imgs += eimgs
+				return true
+			}) {
+				writeTaggedString(h, "trarr", "end")
+			} else {
+				writeTaggedBytes(h, "trraw", ct)
+				tb += int64(len(ct))
+			}
+		default:
+			tb += int64(writeTaggedCanonicalJSON(h, "trjson", ct))
+		}
+		return tb, imgs
+
+	default:
+		n := writeTaggedCanonicalJSON(h, "part", trimmed)
+		return int64(n), 0
+	}
+}
+
+func isResponsesSystemItem(rawItem []byte) bool {
+	trimmed := bytes.TrimSpace(rawItem)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var itype, role string
+	sc := jsonScanner{data: trimmed}
+	sc.scanObject(func(key, val []byte) bool {
+		switch string(key) {
+		case "type":
+			itype = decodeJSONStringSlice(val)
+		case "role":
+			role = strings.ToLower(strings.TrimSpace(decodeJSONStringSlice(val)))
+		}
+		return true
+	})
+	return (itype == "" || itype == "message") && (role == "system" || role == "developer")
+}
+
+func hashResponsesItemRaw(h io.Writer, rawItem []byte) (int64, int) {
+	trimmed := bytes.TrimSpace(rawItem)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		n := writeTaggedCanonicalJSON(h, "item", trimmed)
+		return int64(n), 0
+	}
+
+	var (
+		typeRaw      []byte
+		roleRaw      []byte
+		contentRaw   []byte
+		callIDRaw    []byte
+		nameRaw      []byte
+		argumentsRaw []byte
+		outputRaw    []byte
+		summaryRaw   []byte
+		idRaw        []byte
+		imageURLRaw  []byte
+		imageRaw     []byte
+		urlRaw       []byte
+		sourceRaw    []byte
+		detailRaw    []byte
+	)
+	sc := jsonScanner{data: trimmed}
+	if !sc.scanObject(func(key, val []byte) bool {
+		switch string(key) {
+		case "type":
+			typeRaw = val
+		case "role":
+			roleRaw = val
+		case "content":
+			contentRaw = val
+		case "call_id":
+			callIDRaw = val
+		case "name":
+			nameRaw = val
+		case "arguments":
+			argumentsRaw = val
+		case "output":
+			outputRaw = val
+		case "summary":
+			summaryRaw = val
+		case "id":
+			idRaw = val
+		case "image_url":
+			imageURLRaw = val
+		case "image":
+			imageRaw = val
+		case "url":
+			urlRaw = val
+		case "source":
+			sourceRaw = val
+		case "detail":
+			detailRaw = val
+		}
+		return true
+	}) {
+		n := writeTaggedCanonicalJSON(h, "item", trimmed)
+		return int64(n), 0
+	}
+
+	itype := decodeJSONStringSlice(typeRaw)
+	switch itype {
+	case "", "message":
+		writeTaggedString(h, "itype", "message")
+		var tb int64
+		var imgs int
+		role := strings.ToLower(strings.TrimSpace(decodeJSONStringSlice(roleRaw)))
+		writeTaggedString(h, "role", role)
+		tb += int64(len(role))
+
+		content := bytes.TrimSpace(contentRaw)
+		switch {
+		case len(content) == 0 || bytes.Equal(content, []byte("null")):
+			writeTaggedBytes(h, "cnull", nil)
+		case content[0] == '"':
+			tb += hashJSONStringSlice(h, "cstr", content)
+		case content[0] == '[':
+			writeTaggedString(h, "carr", "start")
+			arrSc := jsonScanner{data: content}
+			if arrSc.scanArray(func(elem []byte) bool {
+				etb, eimgs := hashResponsesContentPartRaw(h, elem)
+				tb += etb
+				imgs += eimgs
+				return true
+			}) {
+				writeTaggedString(h, "carr", "end")
+			} else {
+				writeTaggedBytes(h, "craw", content)
+				tb += int64(len(content))
+			}
+		default:
+			tb += int64(writeTaggedCanonicalJSON(h, "cjson", content))
+		}
+		return tb, imgs
+
+	case "function_call":
+		writeTaggedString(h, "itype", "function_call")
+		var tb int64
+		if cid := decodeJSONStringSlice(callIDRaw); cid != "" {
+			writeTaggedString(h, "cid", cid)
+			tb += int64(len(cid))
+		}
+		if name := decodeJSONStringSlice(nameRaw); name != "" {
+			writeTaggedString(h, "fname", name)
+			tb += int64(len(name))
+		}
+		args := bytes.TrimSpace(argumentsRaw)
+		if len(args) > 0 && args[0] == '"' {
+			tb += hashJSONStringSlice(h, "fargs", args)
+		} else if !isNullOrEmpty(args) {
+			tb += int64(writeTaggedCanonicalJSON(h, "fargs", args))
+		}
+		return tb, 0
+
+	case "function_call_output":
+		writeTaggedString(h, "itype", "function_call_output")
+		var tb int64
+		var imgs int
+		if cid := decodeJSONStringSlice(callIDRaw); cid != "" {
+			writeTaggedString(h, "cid", cid)
+			tb += int64(len(cid))
+		}
+		out := bytes.TrimSpace(outputRaw)
+		switch {
+		case len(out) == 0 || bytes.Equal(out, []byte("null")):
+			writeTaggedBytes(h, "fout_null", nil)
+		case out[0] == '"':
+			tb += hashJSONStringSlice(h, "fout_s", out)
+		case out[0] == '[':
+			writeTaggedString(h, "fout_a", "start")
+			arrSc := jsonScanner{data: out}
+			if arrSc.scanArray(func(elem []byte) bool {
+				etb, eimgs := hashResponsesContentPartRaw(h, elem)
+				tb += etb
+				imgs += eimgs
+				return true
+			}) {
+				writeTaggedString(h, "fout_a", "end")
+			} else {
+				writeTaggedBytes(h, "fout_raw", out)
+				tb += int64(len(out))
+			}
+		default:
+			tb += int64(writeTaggedCanonicalJSON(h, "fout_j", out))
+		}
+		return tb, imgs
+
+	case "reasoning":
+		writeTaggedString(h, "itype", "reasoning")
+		var tb int64
+		var imgs int
+		hashedAny := false
+		if ct := bytes.TrimSpace(contentRaw); len(ct) > 0 && ct[0] == '[' {
+			writeTaggedString(h, "rcarr", "start")
+			arrSc := jsonScanner{data: ct}
+			if arrSc.scanArray(func(elem []byte) bool {
+				etb, eimgs := hashResponsesContentPartRaw(h, elem)
+				tb += etb
+				imgs += eimgs
+				return true
+			}) {
+				writeTaggedString(h, "rcarr", "end")
+				hashedAny = true
+			}
+		}
+		if sm := bytes.TrimSpace(summaryRaw); len(sm) > 0 && sm[0] == '[' {
+			writeTaggedString(h, "rsarr", "start")
+			arrSc := jsonScanner{data: sm}
+			if arrSc.scanArray(func(elem []byte) bool {
+				etb, eimgs := hashResponsesContentPartRaw(h, elem)
+				tb += etb
+				imgs += eimgs
+				return true
+			}) {
+				writeTaggedString(h, "rsarr", "end")
+				hashedAny = true
+			}
+		}
+		if !hashedAny {
+			tb += int64(writeTaggedCanonicalJSON(h, "rraw", trimmed))
+		}
+		return tb, imgs
+
+	case "item_reference":
+		writeTaggedString(h, "itype", "item_reference")
+		id := decodeJSONStringSlice(idRaw)
+		writeTaggedString(h, "refid", id)
+		return int64(len(id)), 0
+
+	case "input_image", "image_url", "image":
+		writeTaggedString(h, "pimg", itype)
+		hashImageFieldsRaw(h, imageURLRaw, imageRaw, urlRaw, sourceRaw)
+		if det := decodeJSONStringSlice(detailRaw); det != "" {
+			writeTaggedString(h, "pdet", det)
+		}
+		return 0, 1
+
+	default:
+		n := writeTaggedCanonicalJSON(h, "item", trimmed)
+		return int64(n), 0
+	}
+}
+
+func hashResponsesContentPartRaw(h io.Writer, rawPart []byte) (int64, int) {
+	trimmed := bytes.TrimSpace(rawPart)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		n := writeTaggedCanonicalJSON(h, "part", trimmed)
+		return int64(n), 0
+	}
+
+	var (
+		typeRaw     []byte
+		textRaw     []byte
+		refusalRaw  []byte
+		imageURLRaw []byte
+		imageRaw    []byte
+		urlRaw      []byte
+		sourceRaw   []byte
+		detailRaw   []byte
+	)
+	sc := jsonScanner{data: trimmed}
+	if !sc.scanObject(func(key, val []byte) bool {
+		switch string(key) {
+		case "type":
+			typeRaw = val
+		case "text":
+			textRaw = val
+		case "refusal":
+			refusalRaw = val
+		case "image_url":
+			imageURLRaw = val
+		case "image":
+			imageRaw = val
+		case "url":
+			urlRaw = val
+		case "source":
+			sourceRaw = val
+		case "detail":
+			detailRaw = val
+		}
+		return true
+	}) {
+		n := writeTaggedCanonicalJSON(h, "part", trimmed)
+		return int64(n), 0
+	}
+
+	ptype := decodeJSONStringSlice(typeRaw)
+	switch ptype {
+	case "text", "input_text", "output_text", "reasoning_text", "summary_text":
+		writeTaggedString(h, "ptype", ptype)
+		return hashJSONStringSlice(h, "ptext", bytes.TrimSpace(textRaw)), 0
+	case "refusal":
+		writeTaggedString(h, "ptype", "refusal")
+		if !isNullOrEmpty(refusalRaw) {
+			return hashJSONStringSlice(h, "pref", bytes.TrimSpace(refusalRaw)), 0
+		}
+		return hashJSONStringSlice(h, "pref", bytes.TrimSpace(textRaw)), 0
+	case "input_image", "image_url", "image":
+		writeTaggedString(h, "pimg", ptype)
+		hashImageFieldsRaw(h, imageURLRaw, imageRaw, urlRaw, sourceRaw)
+		if det := decodeJSONStringSlice(detailRaw); det != "" {
+			writeTaggedString(h, "pdet", det)
+		}
+		return 0, 1
+	default:
+		n := writeTaggedCanonicalJSON(h, "part", trimmed)
+		return int64(n), 0
+	}
 }
 
 func extractMessageRole(rawMsg []byte) string {

@@ -14,7 +14,10 @@ import (
 
 const ssdRestoreMinTokens = 65536
 
-var ErrNoHealthyWorkers = errors.New("no healthy backend workers available")
+var (
+	ErrNoHealthyWorkers         = errors.New("no healthy backend workers available")
+	ErrResponseOwnerUnavailable = errors.New("response owner worker is unavailable")
+)
 
 type BackendConfig struct {
 	Name string
@@ -33,6 +36,7 @@ type Config struct {
 	HealthInterval           time.Duration
 	RequestTimeout           time.Duration
 	MaxPrefixesPerWorker     int
+	MaxResponseOwners        int
 }
 
 func DefaultConfig() Config {
@@ -46,6 +50,7 @@ func DefaultConfig() Config {
 		HealthInterval:           1 * time.Second,
 		RequestTimeout:           0, // 0 = unlimited total streaming duration
 		MaxPrefixesPerWorker:     2048,
+		MaxResponseOwners:        2048,
 	}
 }
 
@@ -60,9 +65,10 @@ type Router struct {
 	startedAt time.Time
 	logger    *log.Logger
 
-	mu      sync.Mutex
-	workers []*Worker
-	seq     uint64
+	mu         sync.Mutex
+	workers    []*Worker
+	seq        uint64
+	respOwners *RespOwnerLRU
 
 	// Telemetry (protected by mu except active atomic):
 	totalRequests         uint64
@@ -91,6 +97,9 @@ func NewRouter(cfg Config, logger *log.Logger) (*Router, error) {
 	}
 	if cfg.MaxPrefixesPerWorker <= 0 {
 		cfg.MaxPrefixesPerWorker = 2048
+	}
+	if cfg.MaxResponseOwners <= 0 {
+		cfg.MaxResponseOwners = 2048
 	}
 	if cfg.MaxAffinityQueue <= 0 {
 		cfg.MaxAffinityQueue = 2
@@ -125,6 +134,7 @@ func NewRouter(cfg Config, logger *log.Logger) (*Router, error) {
 		startedAt:     time.Now(),
 		logger:        logger,
 		workers:       workers,
+		respOwners:    NewRespOwnerLRU(cfg.MaxResponseOwners),
 		routeCounts:   make(map[RouteReason]uint64),
 		ssdRestoreSem: make(chan struct{}, cfg.MaxConcurrentSSDRestores),
 		healthClient: &http.Client{
@@ -201,6 +211,15 @@ func (r *Router) touchLocked(w *Worker) {
 	w.lastActiveSeq = r.seq
 }
 
+func (r *Router) workerByNameLocked(name string) *Worker {
+	for _, w := range r.workers {
+		if w.Name == name {
+			return w
+		}
+	}
+	return nil
+}
+
 // Select chooses the best healthy worker for fp and atomically increments its inFlight count.
 // Caller must invoke Release or ReleaseReservation when done.
 func (r *Router) Select(fp Fingerprint, exclude map[string]bool) (Selection, error) {
@@ -228,6 +247,23 @@ func (r *Router) Select(fp Fingerprint, exclude map[string]bool) (Selection, err
 			Worker:        w,
 			Route:         reason,
 			MatchedTokens: matched,
+		}
+	}
+
+	// Priority 0: Stateful OpenAI Responses previous_response_id hard-pin.
+	// Only the owning worker holds the in-memory ResponseStore chain, so never spill
+	// to another GPU even if busy or short prompt.
+	if fp.PreviousResponseID != "" {
+		if entry, ok := r.respOwners.Get(fp.PreviousResponseID); ok {
+			owner := r.workerByNameLocked(entry.WorkerName)
+			if owner != nil && owner.healthy && (exclude == nil || !exclude[owner.Name]) {
+				matched := entry.EstTokens
+				if fp.TotalEstTokens > matched {
+					matched = fp.TotalEstTokens
+				}
+				return reserve(owner, RouteRespPin, matched), nil
+			}
+			return Selection{}, ErrResponseOwnerUnavailable
 		}
 	}
 
@@ -542,6 +578,110 @@ func (r *Router) commitSessionLocked(w *Worker, fp Fingerprint) {
 	}
 }
 
+// CommitPinnedResponse updates VRAM-hot bookkeeping after a chained
+// previous_response_id turn completes on its pinned worker without demoting the
+// chain's existing vramHotRoot (since delta turns only carry new input items).
+func (r *Router) CommitPinnedResponse(w *Worker, prevRespID string, fp Fingerprint) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	parent, hasParent := r.respOwners.Peek(prevRespID)
+	if hasParent && parent.RootHash != "" {
+		if w.vramHotRoot == parent.RootHash {
+			if fp.TotalEstTokens > 0 {
+				if prev := w.vramHot[parent.RootHash]; parent.EstTokens+fp.TotalEstTokens > prev {
+					w.vramHot[parent.RootHash] = parent.EstTokens + fp.TotalEstTokens
+				}
+			}
+			r.touchLocked(w)
+			return
+		}
+		now := time.Now()
+		stateDirty := false
+		if w.vramHotRoot != "" {
+			if r.demoteVRAMHotLocked(w, now) {
+				stateDirty = true
+			}
+		}
+		w.vramHotRoot = parent.RootHash
+		if w.vramHot == nil {
+			w.vramHot = make(map[string]int)
+		}
+		est := parent.EstTokens + fp.TotalEstTokens
+		if est <= 0 {
+			est = parent.EstTokens
+		}
+		w.vramHot[parent.RootHash] = est
+		if _, inSSD := w.ssdParked.Peek(parent.RootHash); inSSD {
+			w.ssdParked.Delete(parent.RootHash)
+			stateDirty = true
+		}
+		r.touchLocked(w)
+		if stateDirty {
+			r.triggerAsyncSaveLocked()
+		}
+		return
+	}
+	r.touchLocked(w)
+}
+
+// LookupResponseOwner returns the owning worker metadata and current health for respID.
+func (r *Router) LookupResponseOwner(respID string) (RespOwnerEntry, *Worker, bool, bool) {
+	if respID == "" {
+		return RespOwnerEntry{}, nil, false, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry, ok := r.respOwners.Peek(respID)
+	if !ok {
+		return RespOwnerEntry{}, nil, false, false
+	}
+	wk := r.workerByNameLocked(entry.WorkerName)
+	if wk == nil {
+		return RespOwnerEntry{}, nil, false, false
+	}
+	return entry, wk, wk.healthy, true
+}
+
+// RegisterResponseOwner records that workerName owns respID. For chained turns
+// (prevRespID != ""), it inherits the parent's rootHash and accumulates estTokens.
+func (r *Router) RegisterResponseOwner(respID, workerName, prevRespID, rootHash string, deltaEstTokens, actualPromptTokens int) {
+	if respID == "" || workerName == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	estTokens := deltaEstTokens
+	if prevRespID != "" {
+		if parent, ok := r.respOwners.Peek(prevRespID); ok && parent.WorkerName == workerName {
+			if parent.RootHash != "" {
+				rootHash = parent.RootHash
+			}
+			estTokens = parent.EstTokens + deltaEstTokens
+		}
+	}
+	if actualPromptTokens > estTokens {
+		estTokens = actualPromptTokens
+	}
+	r.respOwners.Put(RespOwnerEntry{
+		RespID:     respID,
+		WorkerName: workerName,
+		RootHash:   rootHash,
+		EstTokens:  estTokens,
+		UpdatedAt:  time.Now(),
+	})
+}
+
+// DeleteResponseOwner removes respID from the response ownership LRU.
+func (r *Router) DeleteResponseOwner(respID string) {
+	if respID == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.respOwners.Delete(respID)
+}
+
 // Release finishes an active request on w, clearing stale remoteRunning/remoteWaiting
 // and bumping releaseSeq when w.inFlight reaches 0 so an in-flight /health poll cannot
 // mark an idle worker spuriously busy.
@@ -714,8 +854,10 @@ func (r *Router) probeWorker(ctx context.Context, w *Worker) {
 		w.remoteModel = hr.Model
 	}
 	if !wasHealthy {
-		// Worker recovered from unhealthy -> healthy; assume VRAM may be empty and demote to ssdParked.
+		// Worker recovered from unhealthy -> healthy; assume VRAM and in-memory
+		// ResponseStore were lost on restart, demote VRAM to ssdParked and purge respOwners.
 		r.demoteVRAMHotLocked(w, time.Now())
+		r.respOwners.DeleteByWorker(w.Name)
 	}
 	// Ignore stale running/waiting from a probe started before a local release-to-idle.
 	if w.releaseSeq == snapSeq || w.inFlight > 0 {
@@ -816,6 +958,7 @@ type RouterTelemetry struct {
 	SSDRestoresActive int64                           `json:"ssd_restores_active"`
 	ClientCancels     uint64                          `json:"client_cancels"`
 	ActiveSessions    int                             `json:"active_sessions"`
+	ResponseOwners    int                             `json:"response_owners"`
 	Workers           map[string]WorkerTelemetryEntry `json:"workers"`
 }
 
@@ -842,6 +985,7 @@ func (r *Router) TelemetrySnapshot() RouterTelemetry {
 		RouteIdleLRU:       r.routeCounts[RouteIdleLRU],
 		RouteLeastLoaded:   r.routeCounts[RouteLeastLoaded],
 		RouteFailover:      r.routeCounts[RouteFailover],
+		RouteRespPin:       r.routeCounts[RouteRespPin],
 	}
 
 	vramHits := routes[RouteVRAMHot] + routes[RouteVRAMHotWait]
@@ -852,7 +996,7 @@ func (r *Router) TelemetrySnapshot() RouterTelemetry {
 		total := float64(r.totalRequests)
 		vramRate = float64(vramHits) / total
 		ssdRate = float64(ssdHits) / total
-		prefixRate = float64(vramHits+ssdHits) / total
+		prefixRate = float64(vramHits+ssdHits+routes[RouteRespPin]) / total
 	}
 	if r.promptTokensTotal > 0 {
 		tokCacheRate = float64(r.cachedTokensTotal) / float64(r.promptTokensTotal)
@@ -895,6 +1039,7 @@ func (r *Router) TelemetrySnapshot() RouterTelemetry {
 		SSDRestoresActive: r.ssdRestoresActive.Load(),
 		ClientCancels:     r.clientCancels,
 		ActiveSessions:    activeSessions,
+		ResponseOwners:    r.respOwners.Len(),
 		Workers:           workerViews,
 	}
 }
