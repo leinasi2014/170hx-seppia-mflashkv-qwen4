@@ -269,10 +269,11 @@ struct GqaPrefill {
 static_assert(std::is_trivially_copyable_v<GqaPrefill>);
 static_assert(!std::is_polymorphic_v<GqaPrefill>);
 
-inline constexpr int k_gqa_prefill_unpack_max_kv = 524288;
+inline constexpr int k_gqa_prefill_unpack_max_kv = 2097152;
 
 std::size_t gqa_prefill_scratch_bytes(kv::Format format, int kv_len,
-                                      const GqaShape& shape = {}) noexcept;
+                                      const GqaShape& shape = {},
+                                      int max_tokens = 2048) noexcept;
 void gqa_prefill(const GqaPrefill& args, Stream stream);
 
-}  // namespace seppia::kernels::attn
+}

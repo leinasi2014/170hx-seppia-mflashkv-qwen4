@@ -562,6 +562,37 @@ void MappedFile::advise_dontneed_range(const std::byte* ptr, std::size_t bytes) 
     advise_dontneed(static_cast<std::size_t>(ptr - data_), bytes);
 }
 
+void MappedFile::evict_cache(std::size_t offset, std::size_t length) const noexcept {
+    if (data_ == nullptr || size_ == 0 || offset >= size_) return;
+    const std::size_t raw_len =
+        (length == 0 || length > size_ - offset) ? (size_ - offset) : length;
+    const std::size_t page = page_size_bytes();
+    if (page == 0 || offset > std::numeric_limits<std::size_t>::max() - (page - 1)) return;
+    const std::size_t begin = math::align_up(offset, page);
+    const std::size_t end = ((offset + raw_len) / page) * page;
+    if (begin >= end) return;
+#ifdef _WIN32
+    (void)::VirtualUnlock(const_cast<std::byte*>(data_) + begin, end - begin);
+#else
+    (void)::madvise(const_cast<std::byte*>(data_) + begin, end - begin, MADV_DONTNEED);
+#if defined(__linux__) || defined(POSIX_FADV_DONTNEED)
+    if (!path_.empty()) {
+        const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            constexpr auto k_max_off =
+                static_cast<std::size_t>(std::numeric_limits<off_t>::max());
+            if (begin <= k_max_off) {
+                const std::size_t len = std::min(end - begin, k_max_off - begin);
+                (void)::posix_fadvise(fd, static_cast<off_t>(begin), static_cast<off_t>(len),
+                                      POSIX_FADV_DONTNEED);
+            }
+            (void)::close(fd);
+        }
+    }
+#endif
+#endif
+}
+
 std::optional<std::size_t> MappedFile::offset_of(const void* ptr,
                                                  std::size_t bytes) const noexcept {
     if (!data_ || size_ == 0 || !ptr) return std::nullopt;
@@ -974,6 +1005,41 @@ void free_aligned(void* ptr) noexcept {
 #else
     std::free(ptr);
 #endif
+}
+
+AlignedBuffer::AlignedBuffer(std::size_t bytes, std::size_t align_bytes)
+    : bytes_(bytes), align_bytes_(align_bytes) {
+    if (!math::is_pow2(align_bytes)) {
+        throw std::invalid_argument("os::AlignedBuffer: align_bytes must be a power of two");
+    }
+    if (bytes > 0) {
+        data_ = static_cast<std::byte*>(alloc_aligned(bytes, align_bytes));
+    }
+}
+
+AlignedBuffer::~AlignedBuffer() noexcept { reset(); }
+
+AlignedBuffer::AlignedBuffer(AlignedBuffer&& other) noexcept
+    : data_(std::exchange(other.data_, nullptr)),
+      bytes_(std::exchange(other.bytes_, 0)),
+      align_bytes_(other.align_bytes_) {}
+
+AlignedBuffer& AlignedBuffer::operator=(AlignedBuffer&& other) noexcept {
+    if (this != &other) {
+        reset();
+        data_ = std::exchange(other.data_, nullptr);
+        bytes_ = std::exchange(other.bytes_, 0);
+        align_bytes_ = other.align_bytes_;
+    }
+    return *this;
+}
+
+void AlignedBuffer::reset() noexcept {
+    if (data_ != nullptr) {
+        free_aligned(data_);
+        data_ = nullptr;
+    }
+    bytes_ = 0;
 }
 
 void* alloc_host(std::size_t bytes) {

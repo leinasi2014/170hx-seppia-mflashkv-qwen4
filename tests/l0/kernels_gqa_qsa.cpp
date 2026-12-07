@@ -95,24 +95,29 @@ std::vector<double> cpu_gqa_ref(const std::vector<float>& q, const std::vector<f
     return out;
 }
 
-double rel_l2_err(const std::vector<float>& got, const std::vector<double>& ref) noexcept {
+template <class RefT>
+double rel_l2_err(const std::vector<float>& got, const std::vector<RefT>& ref) noexcept {
+    SEPPIA_TEST_EQ(got.size(), ref.size());
     double num = 0.0;
     double den = 0.0;
     for (std::size_t i = 0; i < got.size(); ++i) {
-        const double diff = static_cast<double>(got[i]) - ref[i];
+        const double r = static_cast<double>(ref[i]);
+        const double diff = static_cast<double>(got[i]) - r;
         num += diff * diff;
-        den += ref[i] * ref[i];
+        den += r * r;
     }
     return std::sqrt(num / std::max(den, 1e-30));
 }
 
-double cosine_sim(const std::vector<float>& got, const std::vector<double>& ref) noexcept {
+template <class RefT>
+double cosine_sim(const std::vector<float>& got, const std::vector<RefT>& ref) noexcept {
+    SEPPIA_TEST_EQ(got.size(), ref.size());
     double dot = 0.0;
     double ng = 0.0;
     double nr = 0.0;
     for (std::size_t i = 0; i < got.size(); ++i) {
         const double g = static_cast<double>(got[i]);
-        const double r = ref[i];
+        const double r = static_cast<double>(ref[i]);
         dot += g * r;
         ng += g * g;
         nr += r * r;
@@ -120,7 +125,8 @@ double cosine_sim(const std::vector<float>& got, const std::vector<double>& ref)
     return dot / std::sqrt(std::max(ng * nr, 1e-30));
 }
 
-double max_abs_diff_f32(const std::vector<float>& a, const std::vector<float>& b) noexcept {
+template <class RefT>
+double max_abs_diff_f32(const std::vector<float>& a, const std::vector<RefT>& b) noexcept {
     SEPPIA_TEST_EQ(a.size(), b.size());
     double mx = 0.0;
     for (std::size_t i = 0; i < a.size(); ++i) {
@@ -1428,24 +1434,326 @@ void test_gqa_sparse_union_graph_long_ctx(const GpuContext& gpu, uint64_t seed) 
     std::printf("  gqa_sparse_union_graph_long_ctx slots=500..131080 m=%d: exact parity\n", k_m);
 }
 
+void test_gqa_sparse_union_1m_long_ctx(const GpuContext& gpu, uint64_t seed) {
+    Rng rng(seed);
+    const attn::GqaShape shape{.q_heads = k_hq, .kv_heads = k_hkv, .head_dim = k_d};
+    constexpr int k_max_kv = 1048576;
+    constexpr int k_m = 8;
+    constexpr int k_r = k_qsa_r;
+    constexpr int k_budget = 2048;
+    constexpr int k_top_blocks = k_budget / k_r;
+    constexpr int k_max_blocks = k_max_kv / k_r;
+    static_assert(k_max_blocks == 262144);
+    constexpr int k_period = 4093;
+
+    const auto k_chunk = randn_bf16(rng, static_cast<std::size_t>(k_period) * k_hkv * k_d, 0.5);
+    const auto v_chunk = randn_bf16(rng, static_cast<std::size_t>(k_period) * k_hkv * k_d, 0.5);
+    const auto q_dec = randn_bf16(rng, static_cast<std::size_t>(k_m) * k_hq * k_d, 0.5);
+
+    std::vector<float> k_ref = k_chunk;
+    std::vector<float> v_ref = v_chunk;
+    quantize_fp8_ref(kv::Format::fp8, k_ref, v_ref);
+
+    DeviceArray<uint16_t> d_k_chunk(to_bf16(k_chunk));
+    DeviceArray<uint16_t> d_v_chunk(to_bf16(v_chunk));
+    DeviceArray<uint16_t> d_q(to_bf16(q_dec));
+    PackedKv kv_buf(kv::Format::fp8, k_max_kv, k_hkv, k_d);
+    for (int off = 0; off < k_max_kv; off += k_period) {
+        const int n = std::min(k_period, k_max_kv - off);
+        attn::GqaPackKv pk{};
+        pk.format = kv::Format::fp8;
+        pk.k = d_k_chunk.get();
+        pk.v = d_v_chunk.get();
+        pk.tokens = n;
+        pk.pos0 = off;
+        pk.shape = shape;
+        kv_buf.bind(pk);
+        attn::gqa_pack_kv(pk, gpu.stream.get());
+    }
+    gpu.sync();
+
+    const std::size_t dec_ws_b = attn::gqa_decode_scratch_bytes(k_m, shape);
+    const std::size_t dec_m1_ws_b = attn::gqa_decode_scratch_bytes(1, shape);
+    const std::size_t union_ws_b = attn::gqa_sparse_union_scratch_bytes(k_m, k_top_blocks);
+    const std::size_t union_cap =
+        static_cast<std::size_t>(k_m) * static_cast<std::size_t>(k_top_blocks) +
+        static_cast<std::size_t>(k_m);
+    const std::size_t union_blocks_b = (union_cap * sizeof(int32_t) + 255u) & ~std::size_t{255};
+    const std::size_t union_masks_b = (union_cap * sizeof(uint8_t) + 255u) & ~std::size_t{255};
+
+    DeviceArray<uint8_t> d_dec_ws(dec_ws_b);
+    DeviceArray<uint8_t> d_dec_m1_ws(dec_m1_ws_b);
+    DeviceArray<uint8_t> d_union_ws(union_ws_b);
+    DeviceArray<int32_t> d_sel_raw(static_cast<std::size_t>(k_m) * k_top_blocks);
+    DeviceArray<int32_t> d_sel_dedup(static_cast<std::size_t>(k_m) * k_top_blocks);
+    DeviceArray<int32_t> d_sel_m1(static_cast<std::size_t>(k_top_blocks));
+    DeviceArray<int64_t> d_pos(std::vector<int64_t>{k_max_kv - k_m});
+    DeviceArray<int64_t> d_pos_m1(std::vector<int64_t>{k_max_kv - 1});
+    DeviceArray<uint16_t> d_out_graph(static_cast<std::size_t>(k_m) * k_hq * k_d);
+    DeviceArray<uint16_t> d_out_eager(static_cast<std::size_t>(k_m) * k_hq * k_d);
+    DeviceArray<uint16_t> d_out_scalar(static_cast<std::size_t>(k_m) * k_hq * k_d);
+    DeviceArray<uint16_t> d_out_m1_graph(static_cast<std::size_t>(k_hq) * k_d);
+    DeviceArray<uint16_t> d_out_m1_eager(static_cast<std::size_t>(k_hq) * k_d);
+
+    attn::GqaDecode dec_g{};
+    dec_g.q = d_q.get();
+    dec_g.m = k_m;
+    dec_g.format = kv::Format::fp8;
+    kv_buf.bind(dec_g);
+    dec_g.pos_dev = d_pos.get();
+    dec_g.max_ctx_tokens = k_max_kv;
+    dec_g.selected_blocks = d_sel_raw.get();
+    dec_g.top_blocks = k_top_blocks;
+    dec_g.compress_ratio = k_r;
+    dec_g.budget_tokens = k_budget;
+    dec_g.scratch = d_dec_ws.get();
+    dec_g.scratch_bytes = dec_ws_b;
+    dec_g.out = d_out_graph.get();
+    dec_g.shape = shape;
+    dec_g.sparse_union_scratch = d_union_ws.get();
+    dec_g.sparse_union_scratch_bytes = union_ws_b;
+
+    attn::GqaDecode dec_m1_g{};
+    dec_m1_g.q = d_q.get() + static_cast<std::size_t>(k_m - 1) * k_hq * k_d;
+    dec_m1_g.m = 1;
+    dec_m1_g.format = kv::Format::fp8;
+    kv_buf.bind(dec_m1_g);
+    dec_m1_g.pos_dev = d_pos_m1.get();
+    dec_m1_g.max_ctx_tokens = k_max_kv;
+    dec_m1_g.selected_blocks = d_sel_m1.get();
+    dec_m1_g.top_blocks = k_top_blocks;
+    dec_m1_g.compress_ratio = k_r;
+    dec_m1_g.budget_tokens = k_budget;
+    dec_m1_g.scratch = d_dec_m1_ws.get();
+    dec_m1_g.scratch_bytes = dec_m1_ws_b;
+    dec_m1_g.out = d_out_m1_graph.get();
+    dec_m1_g.shape = shape;
+
+    attn::gqa_decode(dec_g, gpu.stream.get());
+    attn::gqa_decode(dec_m1_g, gpu.stream.get());
+    gpu.sync();
+
+    cuda::Graph graph_m8;
+    graph_m8.capture(gpu.stream.get(), [&] { attn::gqa_decode(dec_g, gpu.stream.get()); });
+    graph_m8.instantiate(gpu.stream.get());
+
+    cuda::Graph graph_m1;
+    graph_m1.capture(gpu.stream.get(), [&] { attn::gqa_decode(dec_m1_g, gpu.stream.get()); });
+    graph_m1.instantiate(gpu.stream.get());
+
+    auto verify_union_ws = [&](bool expect_dense, const std::vector<int32_t>& exp_blocks,
+                               const std::vector<uint8_t>& exp_masks) {
+        const auto raw = d_union_ws.download();
+        int32_t got_cnt = 0;
+        std::memcpy(&got_cnt, raw.data() + union_blocks_b + union_masks_b, sizeof(int32_t));
+        if (expect_dense) {
+            SEPPIA_TEST_EQ(got_cnt, -1);
+            return;
+        }
+        SEPPIA_TEST_EQ(got_cnt, static_cast<int32_t>(exp_blocks.size()));
+        std::vector<int32_t> got_blocks(exp_blocks.size(), -1);
+        std::vector<uint8_t> got_masks(exp_masks.size(), 0u);
+        if (!exp_blocks.empty()) {
+            std::memcpy(got_blocks.data(), raw.data(), exp_blocks.size() * sizeof(int32_t));
+            std::memcpy(got_masks.data(), raw.data() + union_blocks_b,
+                        exp_masks.size() * sizeof(uint8_t));
+        }
+        for (std::size_t u = 0; u < got_blocks.size(); ++u) {
+            if (u > 0) SEPPIA_TEST_CHECK(got_blocks[u] > got_blocks[u - 1]);
+            SEPPIA_TEST_EQ(got_blocks[u], exp_blocks[u]);
+            SEPPIA_TEST_EQ(got_masks[u], exp_masks[u]);
+        }
+    };
+
+    const std::array<int64_t, 9> replay_p0s = {0,      2040,   2043,   4088,   65528,
+                                               524280, 524281, 565528, 1048568};
+    for (int64_t p0 : replay_p0s) {
+        struct BlkMask {
+            int32_t blk;
+            uint8_t mask;
+        };
+        std::vector<int32_t> sel_raw(static_cast<std::size_t>(k_m) * k_top_blocks, -1);
+        std::vector<int32_t> sel_dedup(static_cast<std::size_t>(k_m) * k_top_blocks, -1);
+        std::vector<std::vector<int>> mapped_keys(static_cast<std::size_t>(k_m));
+        std::vector<BlkMask> blk_entries;
+
+        for (int mi = 0; mi < k_m; ++mi) {
+            const int ctx_mi = static_cast<int>(p0 + mi + 1);
+            const int n_pool = ctx_mi / k_r;
+            std::vector<int32_t> uniq;
+            uniq.reserve(k_top_blocks);
+            if (n_pool > 0) {
+                uniq.push_back(0);
+                uniq.push_back(n_pool - 1);
+                const int n_shared = std::min(n_pool, (k_top_blocks * 3) / 4);
+                for (int j = 0; j < n_shared; ++j) {
+                    const int32_t blk = static_cast<int32_t>(
+                        (static_cast<uint64_t>(j) * 2654435761ULL + 17ULL) %
+                        static_cast<uint64_t>(n_pool));
+                    uniq.push_back(blk);
+                }
+                const int n_priv = std::min(n_pool, k_top_blocks - 8 - n_shared);
+                for (int j = 0; j < n_priv; ++j) {
+                    const int32_t blk = static_cast<int32_t>(
+                        (static_cast<uint64_t>(j) * 2246822519ULL +
+                         static_cast<uint64_t>(mi + 1) * 1315423911ULL) %
+                        static_cast<uint64_t>(n_pool));
+                    uniq.push_back(blk);
+                }
+            }
+            std::sort(uniq.begin(), uniq.end());
+            uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+
+            std::vector<int32_t> row = uniq;
+            if (!uniq.empty() && static_cast<int>(row.size()) < k_top_blocks) {
+                row.push_back(uniq.front());
+            }
+            if (!uniq.empty() && static_cast<int>(row.size()) < k_top_blocks) {
+                row.push_back(uniq.back());
+            }
+            if (static_cast<int>(row.size()) < k_top_blocks) row.push_back(-1);
+            if (static_cast<int>(row.size()) < k_top_blocks) row.push_back(n_pool + 5);
+            shuffle_i32(rng, row);
+
+            for (std::size_t j = 0; j < row.size(); ++j) {
+                sel_raw[static_cast<std::size_t>(mi) * k_top_blocks + j] = row[j];
+            }
+            for (std::size_t j = 0; j < uniq.size(); ++j) {
+                sel_dedup[static_cast<std::size_t>(mi) * k_top_blocks + j] = uniq[j];
+            }
+
+            const uint8_t qbit = static_cast<uint8_t>(1u << mi);
+            auto& keys_mi = mapped_keys[static_cast<std::size_t>(mi)];
+            if (ctx_mi <= k_budget) {
+                keys_mi.reserve(static_cast<std::size_t>(ctx_mi));
+                for (int kt = 0; kt < ctx_mi; ++kt) {
+                    keys_mi.push_back(kt % k_period);
+                }
+                const int lim = std::min(n_pool, k_top_blocks);
+                for (int b = 0; b < lim; ++b) {
+                    blk_entries.push_back(BlkMask{b, qbit});
+                }
+            } else {
+                keys_mi.reserve(uniq.size() * k_r + k_r);
+                for (int32_t blk : uniq) {
+                    blk_entries.push_back(BlkMask{blk, qbit});
+                    for (int r = 0; r < k_r; ++r) {
+                        keys_mi.push_back((blk * k_r + r) % k_period);
+                    }
+                }
+                for (int kt = n_pool * k_r; kt < ctx_mi; ++kt) {
+                    keys_mi.push_back(kt % k_period);
+                }
+            }
+            if ((ctx_mi % k_r) != 0) {
+                blk_entries.push_back(BlkMask{n_pool, qbit});
+            }
+        }
+
+        std::sort(blk_entries.begin(), blk_entries.end(),
+                  [](const BlkMask& a, const BlkMask& b) { return a.blk < b.blk; });
+        std::vector<int32_t> exp_blocks;
+        std::vector<uint8_t> exp_masks;
+        for (const BlkMask& e : blk_entries) {
+            if (exp_blocks.empty() || exp_blocks.back() != e.blk) {
+                exp_blocks.push_back(e.blk);
+                exp_masks.push_back(e.mask);
+            } else {
+                exp_masks.back() = static_cast<uint8_t>(exp_masks.back() | e.mask);
+            }
+        }
+
+        const int64_t p0_m1 = p0 + (k_m - 1);
+        std::vector<int32_t> sel_m1(
+            sel_dedup.begin() + static_cast<std::ptrdiff_t>(k_m - 1) * k_top_blocks,
+            sel_dedup.begin() + static_cast<std::ptrdiff_t>(k_m) * k_top_blocks);
+
+        d_pos.upload(std::vector<int64_t>{p0});
+        d_sel_raw.upload(sel_raw);
+        d_sel_dedup.upload(sel_dedup);
+        d_pos_m1.upload(std::vector<int64_t>{p0_m1});
+        d_sel_m1.upload(sel_m1);
+
+        d_union_ws.zero(gpu.stream.get());
+        graph_m8.launch(gpu.stream.get());
+        graph_m1.launch(gpu.stream.get());
+        gpu.sync();
+        const bool expect_dense = (p0 + k_m <= k_budget);
+        verify_union_ws(expect_dense, exp_blocks, exp_masks);
+
+        d_union_ws.zero(gpu.stream.get());
+        attn::GqaDecode dec_e = dec_g;
+        dec_e.out = d_out_eager.get();
+        attn::gqa_decode(dec_e, gpu.stream.get());
+
+        attn::GqaDecode dec_s = dec_g;
+        dec_s.selected_blocks = d_sel_dedup.get();
+        dec_s.out = d_out_scalar.get();
+        dec_s.sparse_union_scratch = nullptr;
+        dec_s.sparse_union_scratch_bytes = 0;
+        attn::gqa_decode(dec_s, gpu.stream.get());
+
+        attn::GqaDecode dec_m1_e = dec_m1_g;
+        dec_m1_e.pos0 = p0_m1;
+        dec_m1_e.pos_dev = nullptr;
+        dec_m1_e.out = d_out_m1_eager.get();
+        attn::gqa_decode(dec_m1_e, gpu.stream.get());
+        gpu.sync();
+        verify_union_ws(expect_dense, exp_blocks, exp_masks);
+
+        const auto ref = cpu_gqa_ref(q_dec, k_ref, v_ref, nullptr, 0, 0, k_m, static_cast<int>(p0),
+                                     k_hq, k_hkv, k_d, &mapped_keys);
+        const auto got_g = bf16_download(d_out_graph);
+        const auto got_e = bf16_download(d_out_eager);
+        const auto got_s = bf16_download(d_out_scalar);
+        const auto got_m1_g = bf16_download(d_out_m1_graph);
+        const auto got_m1_e = bf16_download(d_out_m1_eager);
+
+        check_gqa_accuracy(kv::Format::fp8, rel_l2_err(got_g, ref), cosine_sim(got_g, ref));
+        check_gqa_accuracy(kv::Format::fp8, rel_l2_err(got_s, ref), cosine_sim(got_s, ref));
+        SEPPIA_TEST_CHECK(max_abs_diff_f32(got_g, got_e) == 0.0);
+        const double max_diff_gs = (p0 == 0) ? 1.6e-2 : 2e-3;
+        SEPPIA_TEST_CHECK(max_abs_diff_f32(got_g, got_s) < max_diff_gs);
+        SEPPIA_TEST_CHECK(rel_l2_err(got_g, got_s) < 5e-3);
+        SEPPIA_TEST_CHECK(cosine_sim(got_g, got_s) > 0.99998);
+
+        const std::vector<float> got_g_last(
+            got_g.begin() + static_cast<std::ptrdiff_t>(k_m - 1) * k_hq * k_d, got_g.end());
+        SEPPIA_TEST_CHECK(max_abs_diff_f32(got_g_last, got_m1_g) < max_diff_gs);
+        SEPPIA_TEST_CHECK(max_abs_diff_f32(got_m1_g, got_m1_e) < 2e-3);
+    }
+    std::printf(
+        "  gqa_sparse_union_1m_long_ctx blocks=0..%d tokens=8..%d m=%d: ascending union + oracle "
+        "parity\n",
+        k_max_blocks, k_max_kv, k_m);
+}
+
 void test_gqa_prefill_seal42_long_ctx(const GpuContext& gpu, uint64_t seed) {
     Rng rng(seed);
     const attn::GqaShape shape{.q_heads = k_hq, .kv_heads = k_hkv, .head_dim = k_d};
     constexpr int k_kv_len = 20480;
-    constexpr int k_tokens = 16;
+    constexpr int k_tokens = 32;
     constexpr int k_pos0 = k_kv_len - k_tokens;
-    constexpr int k_budget = 2048;
-    constexpr int k_top_blocks = k_budget / k_qsa_r;
+    constexpr int k_top_blocks = 16;
+    constexpr int k_budget = k_top_blocks * k_qsa_r;
 
-    const std::size_t expected_20k =
+    const std::size_t min_20k_kv_bytes =
         std::size_t{2} * k_kv_len * k_hkv * k_d * sizeof(uint16_t);
-    SEPPIA_TEST_EQ(attn::gqa_prefill_scratch_bytes(kv::Format::seal42, k_kv_len, shape),
-                   expected_20k);
-    SEPPIA_TEST_EQ(attn::gqa_prefill_scratch_bytes(kv::Format::seal42, 262144, shape),
-                   std::size_t{512} << 20);
-    SEPPIA_TEST_EQ(attn::gqa_prefill_scratch_bytes(kv::Format::seal42, 524288, shape),
-                   std::size_t{1024} << 20);
-    SEPPIA_TEST_EQ(attn::gqa_prefill_scratch_bytes(kv::Format::seal42, 524289, shape),
+    const std::size_t ws_20k =
+        attn::gqa_prefill_scratch_bytes(kv::Format::seal42, k_kv_len, shape, k_tokens);
+    const std::size_t ws_256k =
+        attn::gqa_prefill_scratch_bytes(kv::Format::seal42, 262144, shape, 2048);
+    const std::size_t ws_512k =
+        attn::gqa_prefill_scratch_bytes(kv::Format::seal42, 524288, shape, 2048);
+    const std::size_t ws_2m = attn::gqa_prefill_scratch_bytes(
+        kv::Format::seal42, attn::k_gqa_prefill_unpack_max_kv, shape, 2048);
+    SEPPIA_TEST_CHECK(ws_20k > min_20k_kv_bytes);
+    SEPPIA_TEST_CHECK(ws_256k > 0);
+    SEPPIA_TEST_CHECK(ws_512k >= ws_256k);
+    SEPPIA_TEST_CHECK(ws_2m >= ws_512k);
+    SEPPIA_TEST_CHECK(ws_2m <= (std::size_t{304} << 20));
+    SEPPIA_TEST_EQ(attn::gqa_prefill_scratch_bytes(
+                       kv::Format::seal42, attn::k_gqa_prefill_unpack_max_kv + 1, shape, 2048),
                    std::size_t{0});
 
     const auto k_all = randn_bf16(rng, static_cast<std::size_t>(k_kv_len) * k_hkv * k_d, 0.5);
@@ -1483,7 +1791,7 @@ void test_gqa_prefill_seal42_long_ctx(const GpuContext& gpu, uint64_t seed) {
     DeviceArray<int32_t> d_sel(sel_blocks);
     DeviceArray<uint16_t> d_out_auto(static_cast<std::size_t>(k_tokens) * k_hq * k_d);
     DeviceArray<uint16_t> d_out_ws(static_cast<std::size_t>(k_tokens) * k_hq * k_d);
-    DeviceArray<uint8_t> d_ws(expected_20k);
+    cuda::DeviceBuffer d_ws(ws_20k);
 
     PackedKv kv_buf(kv::Format::seal42, k_kv_len, k_hkv, k_d);
     constexpr int k_pack_chunk = 4096;
@@ -1516,8 +1824,9 @@ void test_gqa_prefill_seal42_long_ctx(const GpuContext& gpu, uint64_t seed) {
     pre.shape = shape;
     attn::gqa_prefill(pre, gpu.stream.get());
 
-    pre.scratch = d_ws.get();
-    pre.scratch_bytes = expected_20k;
+    CUDA_CHECK(cudaMemsetAsync(d_ws.data(), 0xA5, ws_20k, gpu.stream.get()));
+    pre.scratch = d_ws.data();
+    pre.scratch_bytes = ws_20k;
     pre.out = d_out_ws.get();
     attn::gqa_prefill(pre, gpu.stream.get());
 
@@ -1567,11 +1876,459 @@ void test_gqa_prefill_seal42_long_ctx(const GpuContext& gpu, uint64_t seed) {
         got_pre.end());
     const double pre_dec_diff = max_abs_diff_f32(pre_tail, got_dec);
 
+    constexpr int k_full_top = 512;
+    constexpr int k_full_budget = k_full_top * k_qsa_r;
+    std::vector<int32_t> sel_full(static_cast<std::size_t>(k_tokens) * k_full_top, -1);
+    std::vector<std::vector<int>> keys_full(static_cast<std::size_t>(k_tokens));
+    for (int qi = 0; qi < k_tokens; ++qi) {
+        const int ctx_qi = k_pos0 + qi + 1;
+        const int n_pool = ctx_qi / k_qsa_r;
+        const int stride = std::max(1, n_pool / k_full_top);
+        for (int j = 0; j < k_full_top; ++j) {
+            const int32_t blk = static_cast<int32_t>((j * stride + qi * 7) % n_pool);
+            sel_full[static_cast<std::size_t>(qi) * k_full_top + j] = blk;
+            for (int r = 0; r < k_qsa_r; ++r) {
+                keys_full[static_cast<std::size_t>(qi)].push_back(blk * k_qsa_r + r);
+            }
+        }
+        for (int t = n_pool * k_qsa_r; t < ctx_qi; ++t) {
+            keys_full[static_cast<std::size_t>(qi)].push_back(t);
+        }
+    }
+    DeviceArray<int32_t> d_sel_full(sel_full);
+    DeviceArray<uint16_t> d_out_full_auto(static_cast<std::size_t>(k_tokens) * k_hq * k_d);
+    DeviceArray<uint16_t> d_out_full_ws(static_cast<std::size_t>(k_tokens) * k_hq * k_d);
+    attn::GqaPrefill pre_full = pre;
+    pre_full.selected_blocks = d_sel_full.get();
+    pre_full.top_blocks = k_full_top;
+    pre_full.budget_tokens = k_full_budget;
+    pre_full.scratch = nullptr;
+    pre_full.scratch_bytes = 0;
+    pre_full.out = d_out_full_auto.get();
+    attn::gqa_prefill(pre_full, gpu.stream.get());
+
+    CUDA_CHECK(cudaMemsetAsync(d_ws.data(), 0xA5, ws_20k, gpu.stream.get()));
+    pre_full.scratch = d_ws.data();
+    pre_full.scratch_bytes = ws_20k;
+    pre_full.out = d_out_full_ws.get();
+    attn::gqa_prefill(pre_full, gpu.stream.get());
+    gpu.sync();
+    SEPPIA_TEST_CHECK(d_out_full_auto.download() == d_out_full_ws.download());
+    const auto ref_full =
+        cpu_gqa_ref(q_pre, k_all, v_all, &gate_pre, k_d, k_hq * k_d, k_tokens, k_pos0, k_hq, k_hkv,
+                    k_d, &keys_full);
+    const auto got_full = bf16_download(d_out_full_ws);
+    check_gqa_accuracy(kv::Format::seal42, rel_l2_err(got_full, ref_full),
+                       cosine_sim(got_full, ref_full));
+
     std::printf(
         "  gqa_prefill_seal42_long kv=%d T=%d: rel=%.5f cos=%.6f pre_vs_dec=%.5f (auto==ws)\n",
         k_kv_len, k_tokens, rel, cos, pre_dec_diff);
     check_gqa_accuracy(kv::Format::seal42, rel, cos);
     SEPPIA_TEST_CHECK(pre_dec_diff < 2e-3);
+}
+
+void unpack_gqa_seal_bf16(const PackedKv& kv_buf, kv::Format fmt, int total_tokens, int kv_heads,
+                          std::vector<float>& k_deq_out, std::vector<float>& v_deq_out) {
+    SEPPIA_TEST_CHECK(kv::is_sealed(fmt) && kv_buf.seal != nullptr);
+    constexpr int k_sink = kv::k_seal_sink_tokens;
+    constexpr int k_ring = kv::k_seal_ring_tokens;
+    constexpr int k_blk = kv::k_seal_block_tokens;
+    constexpr int k_halves = attn::k_gqa_seal_halves;
+    constexpr uint64_t k_sign_lo = 0x2638575833613CF3ULL;
+    constexpr uint64_t k_sign_hi = 0x1D8EB24658C92DBFULL;
+    constexpr float k_rsqrt_128 = 0.08838834764831845f;
+    constexpr std::array<uint16_t, 64> k_tab64 = {
+        0x46C0u, 0x4600u, 0x45A0u, 0x4560u, 0x4520u, 0x44E0u, 0x44C0u, 0x44A0u,
+        0x4480u, 0x4460u, 0x4440u, 0x4420u, 0x43E0u, 0x43A0u, 0x4380u, 0x4340u,
+        0x4300u, 0x42E0u, 0x42A0u, 0x4280u, 0x4260u, 0x4220u, 0x4200u, 0x41C0u,
+        0x41A0u, 0x4180u, 0x4160u, 0x4140u, 0x4100u, 0x40E0u, 0x40C0u, 0x40A0u,
+        0x4080u, 0x4040u, 0x4020u, 0x4000u, 0x3FA0u, 0x3F60u, 0x3F20u, 0x3EC0u,
+        0x3E80u, 0x3E40u, 0x3DE0u, 0x3DA0u, 0x3D60u, 0x3D20u, 0x3CE0u, 0x3C80u,
+        0x3C40u, 0x3C00u, 0x3B80u, 0x3B00u, 0x3A40u, 0x39C0u, 0x3940u, 0x38C0u,
+        0x3800u, 0x3700u, 0x3600u, 0x3500u, 0x3300u, 0x3100u, 0x2C00u, 0x0000u,
+    };
+    std::array<float, 1024> lut{};
+    for (uint32_t w = 0; w < 1024u; ++w) {
+        const uint32_t x0 = ((0x39C0u * w) & 0xFFFFu) >> 10;
+        const uint32_t x1 = ((0x4E00u * w) & 0xFFFFu) >> 10;
+        const uint32_t h = x0 + x1;
+        const uint16_t bits =
+            (h < 64u) ? k_tab64[h] : static_cast<uint16_t>(k_tab64[126u - h] | 0x8000u);
+        lut[w] = f16_to_f32(bits);
+    }
+
+    const int bk = attn::gqa_seal_k_bits(fmt);
+    const int bv = attn::gqa_seal_v_bits(fmt);
+    const std::size_t kb_half = static_cast<std::size_t>(bk * 256 + 32);
+    const std::size_t vb_half = static_cast<std::size_t>(bv * 256 + 32);
+    const int boundary = kv::seal_boundary(total_tokens);
+
+    const auto hk = kv_buf.seal->k_cache.download();
+    const auto hv = kv_buf.seal->v_cache.download();
+    const auto ha = kv_buf.seal->aux_cache.download();
+    const auto hks = kv_buf.seal->k_sink.download();
+    const auto hvs = kv_buf.seal->v_sink.download();
+    const auto hkw = kv_buf.seal->k_win.download();
+    const auto hvw = kv_buf.seal->v_win.download();
+
+    const std::size_t total_elems = static_cast<std::size_t>(total_tokens) * kv_heads * k_d;
+    k_deq_out.resize(total_elems);
+    v_deq_out.resize(total_elems);
+
+    auto decode_one = [&](const std::vector<uint8_t>& cache, const std::vector<uint16_t>& sink,
+                          const std::vector<uint16_t>& win, int b, std::size_t blk_half_b,
+                          int kv_slot, std::vector<float>& dst_vec) {
+        const int nw = 4 * b;
+        uint32_t words[16]{};
+        float x_rot[128]{};
+        for (int tok = 0; tok < total_tokens; ++tok) {
+            for (int g = 0; g < kv_heads; ++g) {
+                float* const dst_row =
+                    dst_vec.data() + (static_cast<std::size_t>(tok) * kv_heads + g) * k_d;
+                for (int h = 0; h < k_halves; ++h) {
+                    if (tok < k_sink) {
+                        const std::size_t off =
+                            (static_cast<std::size_t>(g) * k_sink + tok) * k_d + h * 128;
+                        for (int d = 0; d < 128; ++d) x_rot[d] = bf16_to_f32(sink[off + d]);
+                    } else if (tok >= boundary) {
+                        const int rslot = (tok - k_sink) & (k_ring - 1);
+                        const std::size_t off =
+                            (static_cast<std::size_t>(g) * k_ring + rslot) * k_d + h * 128;
+                        for (int d = 0; d < 128; ++d) x_rot[d] = bf16_to_f32(win[off + d]);
+                    } else {
+                        const int bi = tok / k_blk;
+                        const int slot = tok % k_blk;
+                        const std::size_t hb =
+                            (static_cast<std::size_t>(bi) * kv_heads + g) * k_halves + h;
+                        const uint8_t* const blk = cache.data() + hb * blk_half_b;
+                        const uint8_t* const aux = ha.data() + hb * 144u;
+                        uint16_t a_bits = 0u;
+                        uint16_t m_bits = 0u;
+                        std::memcpy(&a_bits, blk + b * 256 + 2 * slot, sizeof(uint16_t));
+                        std::memcpy(&m_bits, aux + 128 + kv_slot * 2, sizeof(uint16_t));
+                        const float a_sc = bf16_to_f32(a_bits);
+                        const float m_val = bf16_to_f32(m_bits);
+                        const uint8_t* const u_ptr = aux + kv_slot * 64;
+                        std::memcpy(words, blk + slot * b * 16,
+                                    static_cast<std::size_t>(nw) * sizeof(uint32_t));
+                        for (int d = 0; d < 128; ++d) {
+                            const int bit0 = b * d;
+                            const int wi0 = bit0 >> 5;
+                            const int wi1 = (wi0 + 1 < nw) ? (wi0 + 1) : 0;
+                            const uint64_t pair = static_cast<uint64_t>(words[wi0]) |
+                                                  (static_cast<uint64_t>(words[wi1]) << 32);
+                            const uint32_t w10 =
+                                static_cast<uint32_t>((pair >> (bit0 & 31)) & 0x3FFULL);
+                            const int u = (u_ptr[d >> 1] >> (4 * (d & 1))) & 0xF;
+                            const float mu = m_val * static_cast<float>(u - 8);
+                            x_rot[d] = round_bf16_f32(std::fma(a_sc, lut[w10], mu));
+                        }
+                    }
+                    for (int len = 1; len < 128; len <<= 1) {
+                        for (int i = 0; i < 128; i += 2 * len) {
+                            for (int j = 0; j < len; ++j) {
+                                const float a = x_rot[i + j];
+                                const float b_val = x_rot[i + j + len];
+                                x_rot[i + j] = a + b_val;
+                                x_rot[i + j + len] = a - b_val;
+                            }
+                        }
+                    }
+                    for (int d = 0; d < 128; ++d) {
+                        const uint64_t mask = (d < 64) ? k_sign_lo : k_sign_hi;
+                        const float sgn = ((mask >> (d & 63)) & 1ULL) ? 1.0f : -1.0f;
+                        dst_row[h * 128 + d] = round_bf16_f32(x_rot[d] * sgn * k_rsqrt_128);
+                    }
+                }
+            }
+        }
+    };
+
+    decode_one(hk, hks, hkw, bk, kb_half, 0, k_deq_out);
+    decode_one(hv, hvs, hvw, bv, vb_half, 1, v_deq_out);
+}
+
+void test_gqa_prefill_seal42_multiwave(const GpuContext& gpu, uint64_t seed) {
+    LockGen gen(seed);
+    constexpr int k_kv_len = 163843;
+    constexpr int k_q_h = 4;
+    constexpr int k_kv_h = 1;
+    const attn::GqaShape shape{.q_heads = k_q_h, .kv_heads = k_kv_h, .head_dim = k_d};
+
+    const auto k_all = gen.vec_bf16(static_cast<std::size_t>(k_kv_len) * k_kv_h * k_d, 0.5f);
+    const auto v_all = gen.vec_bf16(static_cast<std::size_t>(k_kv_len) * k_kv_h * k_d, 0.5f);
+    DeviceArray<uint16_t> d_k(to_bf16(k_all));
+    DeviceArray<uint16_t> d_v(to_bf16(v_all));
+
+    PackedKv kv_buf(kv::Format::seal42, k_kv_len, k_kv_h, k_d);
+    constexpr int k_pack_chunk = 16384;
+    for (int off = 0; off < k_kv_len; off += k_pack_chunk) {
+        const int n = std::min(k_pack_chunk, k_kv_len - off);
+        attn::GqaPackKv pk{};
+        pk.format = kv::Format::seal42;
+        pk.k = d_k.get() + static_cast<std::size_t>(off) * k_kv_h * k_d;
+        pk.v = d_v.get() + static_cast<std::size_t>(off) * k_kv_h * k_d;
+        pk.tokens = n;
+        pk.pos0 = off;
+        pk.shape = shape;
+        kv_buf.bind(pk);
+        attn::gqa_pack_kv(pk, gpu.stream.get());
+    }
+    gpu.sync();
+
+    std::vector<float> h_k_deq;
+    std::vector<float> h_v_deq;
+    unpack_gqa_seal_bf16(kv_buf, kv::Format::seal42, k_kv_len, k_kv_h, h_k_deq, h_v_deq);
+    const double k_deq_rel = rel_l2_err(h_k_deq, k_all);
+    const double v_deq_rel = rel_l2_err(h_v_deq, v_all);
+    SEPPIA_TEST_CHECK(k_deq_rel > 0.01 && k_deq_rel < 0.20);
+    SEPPIA_TEST_CHECK(v_deq_rel > 0.05 && v_deq_rel < 0.40);
+    DeviceArray<uint16_t> d_k_deq(to_bf16(h_k_deq));
+    DeviceArray<uint16_t> d_v_deq(to_bf16(h_v_deq));
+
+    constexpr int k_sp_tokens = 40;
+    constexpr int k_sp_pos0 = k_kv_len - k_sp_tokens;
+    constexpr int k_sp_top = 256;
+    constexpr int k_sp_budget = k_sp_top * k_qsa_r;
+    const auto q_sp = gen.vec_bf16(static_cast<std::size_t>(k_sp_tokens) * k_q_h * k_d, 0.5f);
+    const auto gate_sp = gen.vec_bf16(static_cast<std::size_t>(k_sp_tokens) * k_q_h * k_d, 1.0f);
+
+    std::vector<int32_t> sel_sp(static_cast<std::size_t>(k_sp_tokens) * k_sp_top, -1);
+    std::vector<std::vector<int>> sparse_keys(static_cast<std::size_t>(k_sp_tokens));
+    constexpr int k_w0_qsa_lim = 8192 * k_qsa_r;
+    constexpr int k_w1_qsa_span = (10237 - 8192) * k_qsa_r;
+    for (int qi = 0; qi < k_sp_tokens; ++qi) {
+        const int ctx_qi = k_sp_pos0 + qi + 1;
+        const int n_pool = ctx_qi / k_qsa_r;
+        for (int j = 0; j < k_sp_top; ++j) {
+            int32_t blk = 0;
+            if (qi == 0) {
+                blk = static_cast<int32_t>((j * 127 + 3) % k_w0_qsa_lim);
+            } else if (qi == 1) {
+                blk = static_cast<int32_t>(k_w0_qsa_lim + ((j * 31 + 7) % k_w1_qsa_span));
+            } else if (qi < 34) {
+                const int sb = (qi - 2) * k_sp_top + j;
+                blk = static_cast<int32_t>(sb * k_qsa_r + (sb & 3));
+            } else if (j < 32) {
+                const int sb = ((qi - 34) * 251 + j * 97) % 8192;
+                blk = static_cast<int32_t>(sb * k_qsa_r + (j & 3));
+            } else {
+                const int w1_sb = 8192 + (((qi - 34) * 224 + (j - 32)) % (10240 - 8192));
+                blk = static_cast<int32_t>(w1_sb * k_qsa_r + (j & 3));
+            }
+            SEPPIA_TEST_CHECK(blk >= 0 && blk < n_pool);
+            sel_sp[static_cast<std::size_t>(qi) * k_sp_top + j] = blk;
+            for (int r = 0; r < k_qsa_r; ++r) {
+                sparse_keys[static_cast<std::size_t>(qi)].push_back(blk * k_qsa_r + r);
+            }
+        }
+        for (int t = n_pool * k_qsa_r; t < ctx_qi; ++t) {
+            sparse_keys[static_cast<std::size_t>(qi)].push_back(t);
+        }
+    }
+
+    DeviceArray<uint16_t> d_q_sp(to_bf16(q_sp));
+    DeviceArray<uint16_t> d_gate_sp(to_bf16(gate_sp));
+    DeviceArray<int32_t> d_sel_sp(sel_sp);
+    DeviceArray<uint16_t> d_out_sp(static_cast<std::size_t>(k_sp_tokens) * k_q_h * k_d);
+    DeviceArray<uint16_t> d_out_sp_inline(static_cast<std::size_t>(k_sp_tokens) * k_q_h * k_d);
+    DeviceArray<uint16_t> d_out_sp_bf16(static_cast<std::size_t>(k_sp_tokens) * k_q_h * k_d);
+
+    const std::size_t ws_sp =
+        attn::gqa_prefill_scratch_bytes(kv::Format::seal42, k_kv_len, shape, k_sp_tokens);
+    SEPPIA_TEST_CHECK(ws_sp > (std::size_t{128} << 20));
+    cuda::DeviceBuffer d_ws(ws_sp);
+    CUDA_CHECK(cudaMemsetAsync(d_ws.data(), 0xFF, ws_sp, gpu.stream.get()));
+
+    attn::GqaPrefill pre_sp{};
+    pre_sp.q = d_q_sp.get();
+    pre_sp.gate = d_gate_sp.get();
+    pre_sp.format = kv::Format::seal42;
+    kv_buf.bind(pre_sp);
+    pre_sp.tokens = k_sp_tokens;
+    pre_sp.pos0 = k_sp_pos0;
+    pre_sp.kv_len = k_kv_len;
+    pre_sp.selected_blocks = d_sel_sp.get();
+    pre_sp.top_blocks = k_sp_top;
+    pre_sp.compress_ratio = k_qsa_r;
+    pre_sp.budget_tokens = k_sp_budget;
+    pre_sp.out = d_out_sp.get();
+    pre_sp.shape = shape;
+    pre_sp.scratch = d_ws.data();
+    pre_sp.scratch_bytes = ws_sp;
+    attn::gqa_prefill(pre_sp, gpu.stream.get());
+
+    for (int off = 0; off < k_sp_tokens; off += 16) {
+        const int sub_t = std::min(16, k_sp_tokens - off);
+        attn::GqaPrefill pre_sub = pre_sp;
+        pre_sub.q = d_q_sp.get() + static_cast<std::size_t>(off) * k_q_h * k_d;
+        pre_sub.gate = d_gate_sp.get() + static_cast<std::size_t>(off) * k_q_h * k_d;
+        pre_sub.tokens = sub_t;
+        pre_sub.pos0 = k_sp_pos0 + off;
+        pre_sub.kv_len = k_kv_len;
+        pre_sub.selected_blocks = d_sel_sp.get() + static_cast<std::size_t>(off) * k_sp_top;
+        pre_sub.out = d_out_sp_inline.get() + static_cast<std::size_t>(off) * k_q_h * k_d;
+        pre_sub.scratch = nullptr;
+        pre_sub.scratch_bytes = 0;
+        attn::gqa_prefill(pre_sub, gpu.stream.get());
+    }
+
+    attn::GqaPrefill pre_sp_bf16 = pre_sp;
+    pre_sp_bf16.format = kv::Format::bf16;
+    pre_sp_bf16.k_cache = d_k_deq.get();
+    pre_sp_bf16.v_cache = d_v_deq.get();
+    pre_sp_bf16.aux_cache = nullptr;
+    pre_sp_bf16.k_sink = nullptr;
+    pre_sp_bf16.v_sink = nullptr;
+    pre_sp_bf16.k_win = nullptr;
+    pre_sp_bf16.v_win = nullptr;
+    pre_sp_bf16.out = d_out_sp_bf16.get();
+    pre_sp_bf16.scratch = nullptr;
+    pre_sp_bf16.scratch_bytes = 0;
+    attn::gqa_prefill(pre_sp_bf16, gpu.stream.get());
+    gpu.sync();
+
+    constexpr int k_total_sblks = (k_kv_len + 15) / 16;
+    const std::size_t half_kv_b =
+        math::align_up(std::size_t{8192} * 16 * k_kv_h * k_d * sizeof(uint16_t), std::size_t{256});
+    const std::size_t bmap_b =
+        math::align_up(static_cast<std::size_t>((k_total_sblks + 31) >> 5) * sizeof(uint32_t),
+                       std::size_t{256});
+    const std::size_t map_b =
+        math::align_up(static_cast<std::size_t>(k_total_sblks) * sizeof(uint32_t),
+                       std::size_t{256});
+    const std::size_t union_cnt_off = std::size_t{2} * half_kv_b + bmap_b + std::size_t{2} * map_b;
+    int32_t got_union_cnt = 0;
+    CUDA_CHECK(cudaMemcpy(&got_union_cnt, static_cast<const char*>(d_ws.data()) + union_cnt_off,
+                          sizeof(int32_t), cudaMemcpyDeviceToHost));
+    SEPPIA_TEST_CHECK(got_union_cnt > 8192 && got_union_cnt <= k_total_sblks);
+
+    const auto got_sp = bf16_download(d_out_sp);
+    const auto got_sp_inline = bf16_download(d_out_sp_inline);
+    const auto got_sp_bf16 = bf16_download(d_out_sp_bf16);
+    const double sp_inline_rel = rel_l2_err(got_sp, got_sp_inline);
+    const double sp_inline_diff = max_abs_diff_f32(got_sp, got_sp_inline);
+    const double sp_inline_cos = cosine_sim(got_sp, got_sp_inline);
+    SEPPIA_TEST_CHECK(sp_inline_rel < 5e-3);
+    SEPPIA_TEST_CHECK(sp_inline_diff < 2e-3);
+    SEPPIA_TEST_CHECK(sp_inline_cos > 0.9999);
+    SEPPIA_TEST_CHECK(rel_l2_err(got_sp, got_sp_bf16) < 5e-3);
+    SEPPIA_TEST_CHECK(max_abs_diff_f32(got_sp, got_sp_bf16) < 2e-3);
+    SEPPIA_TEST_CHECK(cosine_sim(got_sp, got_sp_bf16) > 0.9999);
+
+    const auto ref_sp = cpu_gqa_ref(q_sp, h_k_deq, h_v_deq, &gate_sp, k_d, k_q_h * k_d, k_sp_tokens,
+                                    k_sp_pos0, k_q_h, k_kv_h, k_d, &sparse_keys);
+    SEPPIA_TEST_CHECK(rel_l2_err(got_sp, ref_sp) < 5e-3);
+    SEPPIA_TEST_CHECK(max_abs_diff_f32(got_sp, ref_sp) < 2e-3);
+    SEPPIA_TEST_CHECK(cosine_sim(got_sp, ref_sp) > 0.9999);
+    for (int r : {0, 1, k_sp_tokens - 1}) {
+        const auto off0 = static_cast<std::ptrdiff_t>(r) * k_q_h * k_d;
+        const auto off1 = off0 + k_q_h * k_d;
+        const std::vector<float> row_got(got_sp.begin() + off0, got_sp.begin() + off1);
+        const std::vector<float> row_in(got_sp_inline.begin() + off0, got_sp_inline.begin() + off1);
+        const std::vector<double> row_ref(ref_sp.begin() + off0, ref_sp.begin() + off1);
+        SEPPIA_TEST_CHECK(rel_l2_err(row_got, row_in) < 5e-3);
+        SEPPIA_TEST_CHECK(max_abs_diff_f32(row_got, row_in) < 2e-3);
+        SEPPIA_TEST_CHECK(cosine_sim(row_got, row_in) > 0.9999);
+        SEPPIA_TEST_CHECK(rel_l2_err(row_got, row_ref) < 5e-3);
+        SEPPIA_TEST_CHECK(max_abs_diff_f32(row_got, row_ref) < 2e-3);
+        SEPPIA_TEST_CHECK(cosine_sim(row_got, row_ref) > 0.9999);
+    }
+
+    constexpr int k_dn_tokens = 32;
+    constexpr int k_dn_pos0 = k_kv_len - k_dn_tokens;
+    const auto q_dn = gen.vec_bf16(static_cast<std::size_t>(k_dn_tokens) * k_q_h * k_d, 0.5f);
+    const auto gate_dn = gen.vec_bf16(static_cast<std::size_t>(k_dn_tokens) * k_q_h * k_d, 1.0f);
+    DeviceArray<uint16_t> d_q_dn(to_bf16(q_dn));
+    DeviceArray<uint16_t> d_gate_dn(to_bf16(gate_dn));
+    DeviceArray<uint16_t> d_out_dn(static_cast<std::size_t>(k_dn_tokens) * k_q_h * k_d);
+    DeviceArray<uint16_t> d_out_dn_bf16(static_cast<std::size_t>(k_dn_tokens) * k_q_h * k_d);
+
+    CUDA_CHECK(cudaMemsetAsync(d_ws.data(), 0xFF, ws_sp, gpu.stream.get()));
+    attn::GqaPrefill pre_dn{};
+    pre_dn.q = d_q_dn.get();
+    pre_dn.gate = d_gate_dn.get();
+    pre_dn.format = kv::Format::seal42;
+    kv_buf.bind(pre_dn);
+    pre_dn.tokens = k_dn_tokens;
+    pre_dn.pos0 = k_dn_pos0;
+    pre_dn.kv_len = k_kv_len;
+    pre_dn.out = d_out_dn.get();
+    pre_dn.shape = shape;
+    pre_dn.scratch = d_ws.data();
+    pre_dn.scratch_bytes = ws_sp;
+    attn::gqa_prefill(pre_dn, gpu.stream.get());
+
+    attn::GqaPrefill pre_dn_bf16 = pre_dn;
+    pre_dn_bf16.format = kv::Format::bf16;
+    pre_dn_bf16.k_cache = d_k_deq.get();
+    pre_dn_bf16.v_cache = d_v_deq.get();
+    pre_dn_bf16.aux_cache = nullptr;
+    pre_dn_bf16.k_sink = nullptr;
+    pre_dn_bf16.v_sink = nullptr;
+    pre_dn_bf16.k_win = nullptr;
+    pre_dn_bf16.v_win = nullptr;
+    pre_dn_bf16.out = d_out_dn_bf16.get();
+    pre_dn_bf16.scratch = nullptr;
+    pre_dn_bf16.scratch_bytes = 0;
+    attn::gqa_prefill(pre_dn_bf16, gpu.stream.get());
+
+    constexpr int k_dec_m = 8;
+    const std::size_t dec_ws_b = attn::gqa_decode_scratch_bytes(k_dec_m, shape);
+    DeviceArray<uint8_t> d_dec_ws(dec_ws_b);
+    DeviceArray<uint16_t> d_out_dn_dec(static_cast<std::size_t>(k_dec_m) * k_q_h * k_d);
+    attn::GqaDecode dec_dn{};
+    dec_dn.q = d_q_dn.get() + static_cast<std::size_t>(k_dn_tokens - k_dec_m) * k_q_h * k_d;
+    dec_dn.gate = d_gate_dn.get() + static_cast<std::size_t>(k_dn_tokens - k_dec_m) * k_q_h * k_d;
+    dec_dn.m = k_dec_m;
+    dec_dn.format = kv::Format::seal42;
+    kv_buf.bind(dec_dn);
+    dec_dn.pos0 = k_kv_len - k_dec_m;
+    dec_dn.max_ctx_tokens = k_kv_len;
+    dec_dn.scratch = d_dec_ws.get();
+    dec_dn.scratch_bytes = dec_ws_b;
+    dec_dn.out = d_out_dn_dec.get();
+    dec_dn.shape = shape;
+    attn::gqa_decode(dec_dn, gpu.stream.get());
+    gpu.sync();
+
+    const auto got_dn = bf16_download(d_out_dn);
+    const auto got_dn_bf16 = bf16_download(d_out_dn_bf16);
+    const auto got_dn_dec = bf16_download(d_out_dn_dec);
+    SEPPIA_TEST_CHECK(rel_l2_err(got_dn, got_dn_bf16) < 5e-3);
+    SEPPIA_TEST_CHECK(max_abs_diff_f32(got_dn, got_dn_bf16) < 2e-3);
+    SEPPIA_TEST_CHECK(cosine_sim(got_dn, got_dn_bf16) > 0.9999);
+
+    const std::vector<float> got_dn_tail(
+        got_dn.begin() + static_cast<std::ptrdiff_t>(k_dn_tokens - k_dec_m) * k_q_h * k_d,
+        got_dn.end());
+    const double dn_dec_rel = rel_l2_err(got_dn_tail, got_dn_dec);
+    const double dn_dec_diff = max_abs_diff_f32(got_dn_tail, got_dn_dec);
+    const double dn_dec_cos = cosine_sim(got_dn_tail, got_dn_dec);
+    SEPPIA_TEST_CHECK(dn_dec_rel < 5e-3);
+    SEPPIA_TEST_CHECK(dn_dec_diff < 2e-3);
+    SEPPIA_TEST_CHECK(dn_dec_cos > 0.9999);
+
+    const std::vector<float> q_dn_last(
+        q_dn.begin() + static_cast<std::ptrdiff_t>(k_dn_tokens - 1) * k_q_h * k_d, q_dn.end());
+    const std::vector<float> gate_dn_last(
+        gate_dn.begin() + static_cast<std::ptrdiff_t>(k_dn_tokens - 1) * k_q_h * k_d,
+        gate_dn.end());
+    const auto ref_dn_last =
+        cpu_gqa_ref(q_dn_last, h_k_deq, h_v_deq, &gate_dn_last, k_d, k_q_h * k_d, 1, k_kv_len - 1,
+                    k_q_h, k_kv_h, k_d, nullptr);
+    const std::vector<float> got_dn_last(
+        got_dn.begin() + static_cast<std::ptrdiff_t>(k_dn_tokens - 1) * k_q_h * k_d, got_dn.end());
+    SEPPIA_TEST_CHECK(rel_l2_err(got_dn_last, ref_dn_last) < 5e-3);
+    SEPPIA_TEST_CHECK(max_abs_diff_f32(got_dn_last, ref_dn_last) < 2e-3);
+    SEPPIA_TEST_CHECK(cosine_sim(got_dn_last, ref_dn_last) > 0.9999);
+
+    std::printf(
+        "  gqa_prefill_seal42_multiwave kv=%d union=%d: sp_rel=%.5f sp_diff=%.5f sp_cos=%.6f "
+        "dn_rel=%.5f dn_diff=%.5f dn_cos=%.6f\n",
+        k_kv_len, got_union_cnt, sp_inline_rel, sp_inline_diff, sp_inline_cos, dn_dec_rel,
+        dn_dec_diff, dn_dec_cos);
 }
 
 void test_gqa_prefill_seal42_extend_gate(const GpuContext& gpu, uint64_t seed) {
@@ -2964,7 +3721,9 @@ int main(int argc, char** argv) {
 
     test_gqa_sparse_union_parity(gpu);
     test_gqa_sparse_union_graph_long_ctx(gpu, 560);
+    test_gqa_sparse_union_1m_long_ctx(gpu, 580);
     test_gqa_prefill_seal42_long_ctx(gpu, 601);
+    test_gqa_prefill_seal42_multiwave(gpu, 612);
     test_gqa_prefill_seal42_extend_gate(gpu, 625);
     test_gqa_prefill_sparse_1w_parity(gpu, 650);
     test_qsa_score_tc_small_m(gpu, 701);

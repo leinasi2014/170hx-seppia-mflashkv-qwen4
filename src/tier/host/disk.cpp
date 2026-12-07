@@ -15,6 +15,21 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace seppia::tier::disk {
 namespace {
 
@@ -23,6 +38,10 @@ constexpr uint32_t k_version = 1;
 constexpr std::size_t k_header_bytes = 80;
 constexpr uint64_t k_max_tokens = uint64_t{1} << 22;
 constexpr uint64_t k_max_drafter_context = uint64_t{1} << 20;
+constexpr std::size_t k_direct_align_bytes = 4096;
+constexpr std::size_t k_io_slab_bytes = std::size_t{8} << 20;
+
+static_assert((k_io_slab_bytes % k_direct_align_bytes) == 0);
 
 struct FileHeader {
     Fingerprint fingerprint{};
@@ -30,6 +49,12 @@ struct FileHeader {
     uint64_t drafter_context_count = 0;
     uint64_t payload_bytes = 0;
     uint64_t last_used_tick = 0;
+};
+
+enum class ReadStatus : uint8_t {
+    ok,
+    open_failed,
+    corrupt_or_io_error,
 };
 
 template <class T>
@@ -88,45 +113,542 @@ uint64_t hash_tokens(std::span<const int32_t> tokens) noexcept {
     return math::hash_combine(h, static_cast<uint64_t>(tokens.size()));
 }
 
-bool write_atomic(const std::filesystem::path& file_path, const FileHeader& hdr,
-                  const Entry& entry, std::span<const std::byte> blob) {
-    const std::filesystem::path tmp_path = os::unique_temp_path(file_path);
+#ifdef _WIN32
 
-    auto cleanup = [&]() noexcept {
-        std::error_code ec;
-        std::filesystem::remove(tmp_path, ec);
-    };
-
-    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) return false;
-
-    const auto raw_hdr = encode_header(hdr);
-    out.write(reinterpret_cast<const char*>(raw_hdr.data()), static_cast<std::streamsize>(raw_hdr.size()));
-    if (!entry.tokens.empty()) {
-        out.write(reinterpret_cast<const char*>(entry.tokens.data()),
-                  static_cast<std::streamsize>(entry.tokens.size() * sizeof(int32_t)));
-    }
-    if (!entry.drafter_context.empty()) {
-        out.write(reinterpret_cast<const char*>(entry.drafter_context.data()),
-                  static_cast<std::streamsize>(entry.drafter_context.size() * sizeof(int32_t)));
-    }
-    if (!blob.empty()) {
-        out.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
-    }
-    out.flush();
-    out.close();
-    if (!out.good()) {
-        cleanup();
+bool sector_fits_direct_align(HANDLE h) noexcept {
+    FILE_STORAGE_INFO storage{};
+    if (::GetFileInformationByHandleEx(h, FileStorageInfo, &storage, sizeof(storage)) &&
+        storage.LogicalBytesPerSector > k_direct_align_bytes) {
         return false;
     }
+    return true;
+}
+
+class PlatformWriter {
+  public:
+    PlatformWriter() noexcept = default;
+    ~PlatformWriter() noexcept { close_noexcept(); }
+
+    PlatformWriter(const PlatformWriter&) = delete;
+    PlatformWriter& operator=(const PlatformWriter&) = delete;
+
+    bool open(const std::filesystem::path& path, uint64_t expected_bytes) noexcept {
+        path_ = path;
+        if (expected_bytes >= k_direct_align_bytes) {
+            HANDLE dh = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING, nullptr);
+            if (dh != INVALID_HANDLE_VALUE) {
+                if (sector_fits_direct_align(dh)) {
+                    handle_ = dh;
+                    direct_ = true;
+                    return true;
+                }
+                (void)::CloseHandle(dh);
+            }
+        }
+        handle_ = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+        direct_ = false;
+        return handle_ != INVALID_HANDLE_VALUE;
+    }
+
+    bool disable_direct() noexcept {
+        if (!direct_) return handle_ != INVALID_HANDLE_VALUE;
+        close_noexcept();
+        handle_ = ::CreateFileW(path_.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+        direct_ = false;
+        return handle_ != INVALID_HANDLE_VALUE;
+    }
+
+    bool write_at(const std::byte* src, std::size_t len, uint64_t off) noexcept {
+        if (handle_ == INVALID_HANDLE_VALUE) return false;
+        constexpr std::size_t k_max_io = std::size_t{64} << 20;
+        std::size_t done = 0;
+        while (done < len) {
+            LARGE_INTEGER pos{};
+            pos.QuadPart = static_cast<LONGLONG>(off + done);
+            if (!::SetFilePointerEx(handle_, pos, nullptr, FILE_BEGIN)) return false;
+            const auto req = static_cast<DWORD>(std::min(len - done, k_max_io));
+            DWORD wrote = 0;
+            if (!::WriteFile(handle_, src + done, req, &wrote, nullptr)) {
+                const DWORD err = ::GetLastError();
+                if (direct_ && err == ERROR_INVALID_PARAMETER && disable_direct()) continue;
+                return false;
+            }
+            if (wrote == 0) return false;
+            done += static_cast<std::size_t>(wrote);
+            if (direct_ && done < len && (done & (k_direct_align_bytes - 1)) != 0) {
+                if (!disable_direct()) return false;
+            }
+        }
+        return true;
+    }
+
+    void advise_chunk(uint64_t, std::size_t) noexcept {}
+
+    bool sync_and_close() noexcept {
+        if (handle_ == INVALID_HANDLE_VALUE) return false;
+        const BOOL flushed = ::FlushFileBuffers(handle_);
+        const BOOL closed = ::CloseHandle(handle_);
+        handle_ = INVALID_HANDLE_VALUE;
+        direct_ = false;
+        return flushed != 0 && closed != 0;
+    }
+
+    void close_noexcept() noexcept {
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            (void)::CloseHandle(handle_);
+            handle_ = INVALID_HANDLE_VALUE;
+        }
+        direct_ = false;
+    }
+
+  private:
+    std::filesystem::path path_;
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+    bool direct_ = false;
+};
+
+class PlatformReader {
+  public:
+    PlatformReader() noexcept = default;
+    ~PlatformReader() noexcept {
+        if (handle_ != INVALID_HANDLE_VALUE) (void)::CloseHandle(handle_);
+    }
+
+    PlatformReader(const PlatformReader&) = delete;
+    PlatformReader& operator=(const PlatformReader&) = delete;
+
+    ReadStatus open(const std::filesystem::path& path, bool want_direct,
+                    uint64_t expected_bytes) noexcept {
+        path_ = path;
+        if (want_direct) {
+            HANDLE dh = ::CreateFileW(path.c_str(), GENERIC_READ,
+                                      FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                      FILE_FLAG_NO_BUFFERING, nullptr);
+            if (dh != INVALID_HANDLE_VALUE) {
+                if (sector_fits_direct_align(dh)) {
+                    handle_ = dh;
+                    direct_ = true;
+                } else {
+                    (void)::CloseHandle(dh);
+                }
+            }
+        }
+        if (handle_ == INVALID_HANDLE_VALUE) {
+            handle_ = ::CreateFileW(path.c_str(), GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            if (handle_ == INVALID_HANDLE_VALUE) return ReadStatus::open_failed;
+        }
+        LARGE_INTEGER li{};
+        if (!::GetFileSizeEx(handle_, &li) || li.QuadPart < 0 ||
+            static_cast<uint64_t>(li.QuadPart) != expected_bytes) {
+            return ReadStatus::corrupt_or_io_error;
+        }
+        return ReadStatus::ok;
+    }
+
+    bool disable_direct() noexcept {
+        if (!direct_) return handle_ != INVALID_HANDLE_VALUE;
+        HANDLE nh = ::CreateFileW(path_.c_str(), GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (nh == INVALID_HANDLE_VALUE) return false;
+        (void)::CloseHandle(handle_);
+        handle_ = nh;
+        direct_ = false;
+        return true;
+    }
+
+    bool read_at(std::byte* dst, std::size_t len, uint64_t off) noexcept {
+        if (handle_ == INVALID_HANDLE_VALUE) return false;
+        constexpr std::size_t k_max_io = std::size_t{64} << 20;
+        std::size_t done = 0;
+        while (done < len) {
+            LARGE_INTEGER pos{};
+            pos.QuadPart = static_cast<LONGLONG>(off + done);
+            if (!::SetFilePointerEx(handle_, pos, nullptr, FILE_BEGIN)) return false;
+            const auto req = static_cast<DWORD>(std::min(len - done, k_max_io));
+            DWORD got = 0;
+            if (!::ReadFile(handle_, dst + done, req, &got, nullptr)) {
+                const DWORD err = ::GetLastError();
+                if (direct_ && err == ERROR_INVALID_PARAMETER && disable_direct()) continue;
+                return false;
+            }
+            if (got == 0) return false;
+            done += static_cast<std::size_t>(got);
+            if (direct_ && done < len && (done & (k_direct_align_bytes - 1)) != 0) {
+                if (!disable_direct()) return false;
+            }
+        }
+        return true;
+    }
+
+    void advise_chunk(uint64_t, std::size_t) noexcept {}
+    void advise_done(bool) noexcept {}
+
+  private:
+    std::filesystem::path path_;
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+    bool direct_ = false;
+};
+
+#else
+
+void advise_fd_dontneed(int fd, uint64_t off, uint64_t len) noexcept {
+#if defined(__linux__) || defined(POSIX_FADV_DONTNEED)
+    if (fd < 0) return;
+    constexpr auto k_max_off = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+    if (off <= k_max_off) {
+        const uint64_t clamped = len > k_max_off - off ? (k_max_off - off) : len;
+        (void)::posix_fadvise(fd, static_cast<off_t>(off), static_cast<off_t>(clamped),
+                              POSIX_FADV_DONTNEED);
+    }
+#else
+    (void)fd;
+    (void)off;
+    (void)len;
+#endif
+}
+
+class PlatformWriter {
+  public:
+    PlatformWriter() noexcept = default;
+    ~PlatformWriter() noexcept { close_noexcept(); }
+
+    PlatformWriter(const PlatformWriter&) = delete;
+    PlatformWriter& operator=(const PlatformWriter&) = delete;
+
+    bool open(const std::filesystem::path& path, uint64_t expected_bytes) noexcept {
+        path_ = path;
+#ifdef O_DIRECT
+        if (expected_bytes >= k_direct_align_bytes) {
+            fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_DIRECT, 0644);
+            if (fd_ >= 0) {
+                direct_ = true;
+                return true;
+            }
+            if (errno != EINVAL && errno != EOPNOTSUPP) return false;
+        }
+#else
+        (void)expected_bytes;
+#endif
+        fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        direct_ = false;
+        return fd_ >= 0;
+    }
+
+    bool disable_direct() noexcept {
+#ifdef O_DIRECT
+        if (!direct_) return fd_ >= 0;
+        const int fl = ::fcntl(fd_, F_GETFL);
+        if (fl >= 0 && ::fcntl(fd_, F_SETFL, fl & ~O_DIRECT) == 0) {
+            direct_ = false;
+            return true;
+        }
+        const int reopened = ::open(path_.c_str(), O_WRONLY | O_CLOEXEC);
+        if (reopened < 0) return false;
+        (void)::close(fd_);
+        fd_ = reopened;
+        direct_ = false;
+#endif
+        return fd_ >= 0;
+    }
+
+    bool write_at(const std::byte* src, std::size_t len, uint64_t off) noexcept {
+        if (fd_ < 0) return false;
+        constexpr std::size_t k_max_io =
+            std::size_t{0x7ffff000ULL} & ~(k_direct_align_bytes - 1);
+        std::size_t done = 0;
+        while (done < len) {
+            const std::size_t req = std::min(len - done, k_max_io);
+            const ssize_t n = ::pwrite(fd_, src + done, req, static_cast<off_t>(off + done));
+            if (n > 0) {
+                done += static_cast<std::size_t>(n);
+                if (direct_ && done < len && (done & (k_direct_align_bytes - 1)) != 0) {
+                    if (!disable_direct()) return false;
+                }
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && errno == EINVAL && direct_ && disable_direct()) continue;
+            return false;
+        }
+        return true;
+    }
+
+    void advise_chunk(uint64_t off, std::size_t aligned_len) noexcept {
+        if (!direct_) advise_fd_dontneed(fd_, off, aligned_len);
+    }
+
+    bool sync_and_close() noexcept {
+        if (fd_ < 0) return false;
+#ifdef __APPLE__
+        const int sync_rc = ::fsync(fd_);
+#else
+        const int sync_rc = ::fdatasync(fd_);
+#endif
+        advise_fd_dontneed(fd_, 0, 0);
+        const int close_rc = ::close(fd_);
+        fd_ = -1;
+        direct_ = false;
+        return sync_rc == 0 && close_rc == 0;
+    }
+
+    void close_noexcept() noexcept {
+        if (fd_ >= 0) {
+            (void)::close(fd_);
+            fd_ = -1;
+        }
+        direct_ = false;
+    }
+
+  private:
+    std::filesystem::path path_;
+    int fd_ = -1;
+    bool direct_ = false;
+};
+
+class PlatformReader {
+  public:
+    PlatformReader() noexcept = default;
+    ~PlatformReader() noexcept {
+        if (fd_ >= 0) (void)::close(fd_);
+    }
+
+    PlatformReader(const PlatformReader&) = delete;
+    PlatformReader& operator=(const PlatformReader&) = delete;
+
+    ReadStatus open(const std::filesystem::path& path, bool want_direct,
+                    uint64_t expected_bytes) noexcept {
+        path_ = path;
+#ifdef O_DIRECT
+        if (want_direct) {
+            fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+            if (fd_ >= 0) {
+                direct_ = true;
+            } else if (errno != EINVAL && errno != EOPNOTSUPP) {
+                return ReadStatus::open_failed;
+            }
+        }
+#else
+        (void)want_direct;
+#endif
+        if (fd_ < 0) {
+            fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd_ < 0) return ReadStatus::open_failed;
+        }
+        struct stat st{};
+        if (::fstat(fd_, &st) != 0 || st.st_size < 0 ||
+            static_cast<uint64_t>(st.st_size) != expected_bytes) {
+            return ReadStatus::corrupt_or_io_error;
+        }
+        return ReadStatus::ok;
+    }
+
+    bool disable_direct() noexcept {
+#ifdef O_DIRECT
+        if (!direct_) return fd_ >= 0;
+        const int fl = ::fcntl(fd_, F_GETFL);
+        if (fl >= 0 && ::fcntl(fd_, F_SETFL, fl & ~O_DIRECT) == 0) {
+            direct_ = false;
+            return true;
+        }
+        const int reopened = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+        if (reopened < 0) return false;
+        (void)::close(fd_);
+        fd_ = reopened;
+        direct_ = false;
+#endif
+        return fd_ >= 0;
+    }
+
+    bool read_at(std::byte* dst, std::size_t len, uint64_t off) noexcept {
+        if (fd_ < 0) return false;
+        constexpr std::size_t k_max_io =
+            std::size_t{0x7ffff000ULL} & ~(k_direct_align_bytes - 1);
+        std::size_t done = 0;
+        while (done < len) {
+            const std::size_t req = std::min(len - done, k_max_io);
+            const ssize_t n = ::pread(fd_, dst + done, req, static_cast<off_t>(off + done));
+            if (n > 0) {
+                done += static_cast<std::size_t>(n);
+                if (direct_ && done < len && (done & (k_direct_align_bytes - 1)) != 0) {
+                    if (!disable_direct()) return false;
+                }
+                continue;
+            }
+            if (n == 0) return false;
+            if (errno == EINTR) continue;
+            if (errno == EINVAL && direct_ && disable_direct()) continue;
+            return false;
+        }
+        return true;
+    }
+
+    void advise_chunk(uint64_t off, std::size_t aligned_len) noexcept {
+        if (!direct_) advise_fd_dontneed(fd_, off, aligned_len);
+    }
+
+    void advise_done(bool had_tail) noexcept {
+        if (!direct_ || had_tail) advise_fd_dontneed(fd_, 0, 0);
+    }
+
+  private:
+    std::filesystem::path path_;
+    int fd_ = -1;
+    bool direct_ = false;
+};
+
+#endif
+
+ReadStatus read_payload_stream(const std::filesystem::path& file_path, uint64_t payload_offset,
+                               std::size_t payload_bytes, os::AlignedBuffer& slab,
+                               const ConsumeChunkFn& consume) {
+    const uint64_t end_offset = payload_offset + payload_bytes;
+    const uint64_t aligned_start =
+        (payload_offset / k_direct_align_bytes) * k_direct_align_bytes;
+    const uint64_t aligned_end = (end_offset / k_direct_align_bytes) * k_direct_align_bytes;
+
+    PlatformReader reader;
+    const ReadStatus open_st = reader.open(file_path, aligned_end > aligned_start, end_offset);
+    if (open_st != ReadStatus::ok || payload_bytes == 0) return open_st;
+
+    for (uint64_t cur = aligned_start; cur < aligned_end;) {
+        const auto req =
+            static_cast<std::size_t>(std::min<uint64_t>(slab.size(), aligned_end - cur));
+        if (!reader.read_at(slab.data(), req, cur)) return ReadStatus::corrupt_or_io_error;
+        reader.advise_chunk(cur, req);
+        const std::size_t skip =
+            cur < payload_offset ? static_cast<std::size_t>(payload_offset - cur) : 0;
+        consume(std::span<const std::byte>(slab.data() + skip, req - skip));
+        cur += req;
+    }
+
+    const uint64_t tail_start = aligned_end > aligned_start ? aligned_end : payload_offset;
+    const bool has_tail = end_offset > tail_start;
+    if (has_tail) {
+        const auto tail_len = static_cast<std::size_t>(end_offset - tail_start);
+        if (!reader.disable_direct() || !reader.read_at(slab.data(), tail_len, tail_start)) {
+            return ReadStatus::corrupt_or_io_error;
+        }
+        consume(std::span<const std::byte>(slab.data(), tail_len));
+    }
+    reader.advise_done(has_tail);
+    return ReadStatus::ok;
+}
+
+bool flush_final_slab(PlatformWriter& writer, const os::AlignedBuffer& slab, std::size_t buffered,
+                      uint64_t& file_off) noexcept {
+    if (buffered == 0) return true;
+    const std::size_t aligned_len = (buffered / k_direct_align_bytes) * k_direct_align_bytes;
+    const std::size_t tail_len = buffered - aligned_len;
+    if (aligned_len > 0) {
+        if (!writer.write_at(slab.data(), aligned_len, file_off)) return false;
+        writer.advise_chunk(file_off, aligned_len);
+        file_off += aligned_len;
+    }
+    if (tail_len > 0) {
+        if (!writer.disable_direct() ||
+            !writer.write_at(slab.data() + aligned_len, tail_len, file_off)) {
+            return false;
+        }
+        file_off += tail_len;
+    }
+    return true;
+}
+
+bool write_atomic_stream(const std::filesystem::path& file_path, const FileHeader& hdr,
+                         const Entry& entry, std::size_t payload_bytes,
+                         const ProduceChunkFn& produce, os::AlignedBuffer& slab) {
+    const uint64_t payload_offset = k_header_bytes + entry.tokens.size() * sizeof(int32_t) +
+                                    entry.drafter_context.size() * sizeof(int32_t);
+    const uint64_t total_file_bytes = payload_offset + payload_bytes;
+    const std::filesystem::path tmp_path = os::unique_temp_path(file_path);
+
+    struct TmpGuard {
+        PlatformWriter writer;
+        std::filesystem::path path;
+        bool committed = false;
+        ~TmpGuard() noexcept {
+            writer.close_noexcept();
+            if (!committed && !path.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            }
+        }
+    } guard;
+    guard.path = tmp_path;
+
+    if (!guard.writer.open(tmp_path, total_file_bytes)) return false;
+
+    uint64_t file_off = 0;
+    std::size_t buffered = 0;
+
+    auto append_bytes = [&](const void* src, std::size_t len) noexcept -> bool {
+        const auto* p = static_cast<const std::byte*>(src);
+        while (len > 0) {
+            const std::size_t take = std::min(len, slab.size() - buffered);
+            os::copy_stream(slab.data() + buffered, p, take);
+            buffered += take;
+            p += take;
+            len -= take;
+            if (buffered == slab.size()) {
+                if (!guard.writer.write_at(slab.data(), slab.size(), file_off)) return false;
+                guard.writer.advise_chunk(file_off, slab.size());
+                file_off += slab.size();
+                buffered = 0;
+            }
+        }
+        return true;
+    };
+
+    const auto raw_hdr = encode_header(hdr);
+    if (!append_bytes(raw_hdr.data(), raw_hdr.size())) return false;
+    if (!entry.tokens.empty() &&
+        !append_bytes(entry.tokens.data(), entry.tokens.size() * sizeof(int32_t))) {
+        return false;
+    }
+    if (!entry.drafter_context.empty() &&
+        !append_bytes(entry.drafter_context.data(),
+                      entry.drafter_context.size() * sizeof(int32_t))) {
+        return false;
+    }
+
+    for (std::size_t remaining = payload_bytes; remaining > 0;) {
+        const std::span<const std::byte> chunk = produce();
+        if (chunk.empty()) return false;
+        if (chunk.size() > remaining) {
+            throw std::invalid_argument("tier::disk::put_stream: chunk exceeds payload_bytes");
+        }
+        if (!append_bytes(chunk.data(), chunk.size())) return false;
+        remaining -= chunk.size();
+    }
+
+    if (!flush_final_slab(guard.writer, slab, buffered, file_off)) return false;
+    if (file_off != total_file_bytes || !guard.writer.sync_and_close()) return false;
 
     try {
         os::atomic_replace(tmp_path, file_path, true);
     } catch (const std::exception&) {
-        cleanup();
         return false;
     }
+    guard.committed = true;
     return true;
+}
+
+template <class ByteT>
+std::size_t sum_span_bytes(std::span<const std::span<ByteT>> spans, const char* fn) {
+    std::size_t total = 0;
+    for (const auto& s : spans) {
+        if (s.size() > std::numeric_limits<std::size_t>::max() - total) {
+            throw std::invalid_argument(std::string(fn) + ": total span bytes overflow");
+        }
+        total += s.size();
+    }
+    return total;
 }
 
 class DiskStore final : public Store {
@@ -184,9 +706,14 @@ class DiskStore final : public Store {
         throw std::runtime_error("tier::disk::restore: CUDA device transfer requires CUDA tier wrapper");
     }
 
-    std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob) override {
+    std::optional<uint64_t> park_stream(Entry entry, std::size_t payload_bytes,
+                                        const ProduceChunkFn& produce) {
         std::lock_guard lock(mu_);
-        if (blob.size() > budget_bytes_) return std::nullopt;
+        if (entry.tokens.size() > k_max_tokens ||
+            entry.drafter_context.size() > k_max_drafter_context) {
+            return std::nullopt;
+        }
+        if (payload_bytes > budget_bytes_) return std::nullopt;
 
         const std::filesystem::path target = entry_path(entry.tokens);
         for (std::size_t i = slots_.size(); i > 0; --i) {
@@ -202,7 +729,7 @@ class DiskStore final : public Store {
             }
         }
 
-        while (used_bytes_ + blob.size() > budget_bytes_) {
+        while (payload_bytes > budget_bytes_ - used_bytes_) {
             if (!evict_lru_locked()) return std::nullopt;
         }
 
@@ -211,49 +738,54 @@ class DiskStore final : public Store {
         hdr.fingerprint = fingerprint_;
         hdr.token_count = static_cast<uint64_t>(entry.tokens.size());
         hdr.drafter_context_count = static_cast<uint64_t>(entry.drafter_context.size());
-        hdr.payload_bytes = static_cast<uint64_t>(blob.size());
+        hdr.payload_bytes = static_cast<uint64_t>(payload_bytes);
         hdr.last_used_tick = tick;
 
-        if (!write_atomic(target, hdr, entry, blob)) return std::nullopt;
+        if (!write_atomic_stream(target, hdr, entry, payload_bytes, produce,
+                                 ensure_io_buf_locked())) {
+            return std::nullopt;
+        }
 
-        const uint64_t payload_offset =
-            k_header_bytes + entry.tokens.size() * sizeof(int32_t) +
-            entry.drafter_context.size() * sizeof(int32_t);
+        const uint64_t payload_offset = k_header_bytes + entry.tokens.size() * sizeof(int32_t) +
+                                        entry.drafter_context.size() * sizeof(int32_t);
         const uint64_t id = next_id_++;
         auto m = std::make_shared<const Meta>(Meta{
             id,
             std::move(entry),
-            blob.size(),
+            payload_bytes,
             Location::disk,
         });
         slots_.push_back(Slot{id, target, payload_offset, tick, std::move(m)});
-        used_bytes_ += blob.size();
+        used_bytes_ += payload_bytes;
         return id;
     }
 
-    bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) override {
+    bool restore_stream(uint64_t id, std::size_t expected_bytes, const ConsumeChunkFn& consume) {
         std::lock_guard lock(mu_);
         const auto it = std::find_if(slots_.begin(), slots_.end(),
                                      [id](const Slot& s) { return s.id == id; });
         if (it == slots_.end()) return false;
-        if (out_blob.size() != it->meta->payload_bytes) {
+        if (expected_bytes != it->meta->payload_bytes) {
             throw std::invalid_argument(
                 "tier::disk::restore_bytes: out_blob size mismatch payload_bytes");
         }
 
-        if (!out_blob.empty()) {
-            std::ifstream in(it->file_path, std::ios::binary);
-            if (!in.is_open()) {
-                erase_at_locked(static_cast<std::size_t>(it - slots_.begin()), false);
-                return false;
-            }
-            in.seekg(static_cast<std::streamoff>(it->payload_offset_bytes), std::ios::beg);
-            in.read(reinterpret_cast<char*>(out_blob.data()),
-                    static_cast<std::streamsize>(out_blob.size()));
-            if (!in.good() || static_cast<std::size_t>(in.gcount()) != out_blob.size()) {
-                erase_at_locked(static_cast<std::size_t>(it - slots_.begin()), true);
-                return false;
-            }
+        std::size_t delivered = 0;
+        const ReadStatus st = read_payload_stream(
+            it->file_path, it->payload_offset_bytes, expected_bytes, ensure_io_buf_locked(),
+            [&](std::span<const std::byte> chunk) {
+                if (!chunk.empty()) {
+                    consume(chunk);
+                    delivered += chunk.size();
+                }
+            });
+        if (st == ReadStatus::open_failed) {
+            erase_at_locked(static_cast<std::size_t>(it - slots_.begin()), false);
+            return false;
+        }
+        if (st != ReadStatus::ok || delivered != expected_bytes) {
+            erase_at_locked(static_cast<std::size_t>(it - slots_.begin()), true);
+            return false;
         }
 
         it->last_used_tick = ++clock_;
@@ -261,6 +793,26 @@ class DiskStore final : public Store {
         std::filesystem::last_write_time(
             it->file_path, std::filesystem::file_time_type::clock::now(), ec);
         return true;
+    }
+
+    std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob) override {
+        bool sent = false;
+        return park_stream(std::move(entry), blob.size(), [&]() -> std::span<const std::byte> {
+            if (sent) return {};
+            sent = true;
+            return blob;
+        });
+    }
+
+    bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) override {
+        std::size_t off = 0;
+        return restore_stream(id, out_blob.size(), [&](std::span<const std::byte> chunk) {
+            if (chunk.size() > out_blob.size() - off) {
+                throw std::logic_error("tier::disk::restore_bytes: output buffer overrun");
+            }
+            os::copy_stream(out_blob.data() + off, chunk.data(), chunk.size());
+            off += chunk.size();
+        });
     }
 
     void remove(uint64_t id) override {
@@ -308,8 +860,14 @@ class DiskStore final : public Store {
         Entry entry;
     };
 
+    os::AlignedBuffer& ensure_io_buf_locked() {
+        if (!io_buf_) io_buf_ = os::AlignedBuffer(k_io_slab_bytes, k_direct_align_bytes);
+        return io_buf_;
+    }
+
     std::filesystem::path entry_path(std::span<const int32_t> tokens) const {
-        return dir_ / (os::hex_u64(fingerprint_.model_hash) + "_" + os::hex_u64(hash_tokens(tokens)) + ".kv");
+        return dir_ / (os::hex_u64(fingerprint_.model_hash) + "_" +
+                       os::hex_u64(hash_tokens(tokens)) + ".kv");
     }
 
     void erase_at_locked(std::size_t idx, bool unlink_file) {
@@ -343,12 +901,14 @@ class DiskStore final : public Store {
         if (!in.is_open()) return std::nullopt;
 
         std::array<std::byte, k_header_bytes> raw_hdr{};
-        in.read(reinterpret_cast<char*>(raw_hdr.data()), static_cast<std::streamsize>(raw_hdr.size()));
+        in.read(reinterpret_cast<char*>(raw_hdr.data()),
+                static_cast<std::streamsize>(raw_hdr.size()));
         if (!in.good()) return std::nullopt;
 
         const auto hdr = decode_header(raw_hdr);
         if (!hdr.has_value() || hdr->fingerprint != fingerprint_) return std::nullopt;
-        if (hdr->token_count > k_max_tokens || hdr->drafter_context_count > k_max_drafter_context) {
+        if (hdr->token_count > k_max_tokens ||
+            hdr->drafter_context_count > k_max_drafter_context) {
             return std::nullopt;
         }
 
@@ -358,11 +918,16 @@ class DiskStore final : public Store {
         if (payload_offset > file_bytes || hdr->payload_bytes != file_bytes - payload_offset) {
             return std::nullopt;
         }
+        if (hdr->payload_bytes >
+            static_cast<uint64_t>(std::numeric_limits<std::size_t>::max())) {
+            return std::nullopt;
+        }
 
         Entry entry{};
         entry.tokens.resize(static_cast<std::size_t>(hdr->token_count));
         if (tok_bytes > 0) {
-            in.read(reinterpret_cast<char*>(entry.tokens.data()), static_cast<std::streamsize>(tok_bytes));
+            in.read(reinterpret_cast<char*>(entry.tokens.data()),
+                    static_cast<std::streamsize>(tok_bytes));
             if (!in.good()) return std::nullopt;
         }
         entry.drafter_context.resize(static_cast<std::size_t>(hdr->drafter_context_count));
@@ -373,7 +938,8 @@ class DiskStore final : public Store {
         }
 
         const auto mtime = std::filesystem::last_write_time(p, ec);
-        const int64_t mtime_ticks = ec ? 0 : static_cast<int64_t>(mtime.time_since_epoch().count());
+        const int64_t mtime_ticks =
+            ec ? 0 : static_cast<int64_t>(mtime.time_since_epoch().count());
 
         return LoadedEntry{
             p,
@@ -433,9 +999,18 @@ class DiskStore final : public Store {
     uint64_t next_id_ = 1;
     uint64_t clock_ = 0;
     std::vector<Slot> slots_;
+    os::AlignedBuffer io_buf_;
 };
 
+DiskStore& require_disk_store(Store& store, const char* fn) {
+    auto* ds = dynamic_cast<DiskStore*>(&store);
+    if (!ds) {
+        throw std::invalid_argument(std::string(fn) + ": target store is not tier::disk::DiskStore");
+    }
+    return *ds;
 }
+
+}  // namespace
 
 std::unique_ptr<Store> open(const std::filesystem::path& dir, std::size_t budget_bytes,
                             const Fingerprint& fingerprint) {
@@ -446,12 +1021,60 @@ std::optional<uint64_t> put(Store& store, Entry entry, std::span<const std::byte
     return store.park_bytes(std::move(entry), blob);
 }
 
+std::optional<uint64_t> put_spans(Store& store, Entry entry,
+                                  std::span<const std::span<const std::byte>> spans) {
+    const std::size_t total = sum_span_bytes(spans, "tier::disk::put_spans");
+    std::size_t idx = 0;
+    return put_stream(store, std::move(entry), total, [&]() -> std::span<const std::byte> {
+        while (idx < spans.size() && spans[idx].empty()) ++idx;
+        if (idx >= spans.size()) return {};
+        return spans[idx++];
+    });
+}
+
+std::optional<uint64_t> put_stream(Store& store, Entry entry, std::size_t payload_bytes,
+                                   const ProduceChunkFn& produce) {
+    return require_disk_store(store, "tier::disk::put_stream")
+        .park_stream(std::move(entry), payload_bytes, produce);
+}
+
 bool get(Store& store, uint64_t id, std::span<std::byte> out_blob) {
     return store.restore_bytes(id, out_blob);
+}
+
+bool get_spans(Store& store, uint64_t id, std::span<const std::span<std::byte>> out_spans) {
+    const std::size_t total = sum_span_bytes(out_spans, "tier::disk::get_spans");
+    std::size_t span_idx = 0;
+    std::size_t span_off = 0;
+    return get_stream(store, id, total, [&](std::span<const std::byte> chunk) {
+        const std::byte* src = chunk.data();
+        std::size_t rem = chunk.size();
+        while (rem > 0) {
+            while (span_idx < out_spans.size() && span_off >= out_spans[span_idx].size()) {
+                ++span_idx;
+                span_off = 0;
+            }
+            if (span_idx >= out_spans.size()) {
+                throw std::logic_error("tier::disk::get_spans: output span cursor overrun");
+            }
+            std::span<std::byte> dst = out_spans[span_idx];
+            const std::size_t take = std::min(rem, dst.size() - span_off);
+            os::copy_stream(dst.data() + span_off, src, take);
+            src += take;
+            rem -= take;
+            span_off += take;
+        }
+    });
+}
+
+bool get_stream(Store& store, uint64_t id, std::size_t expected_bytes,
+                const ConsumeChunkFn& consume) {
+    return require_disk_store(store, "tier::disk::get_stream")
+        .restore_stream(id, expected_bytes, consume);
 }
 
 void evict(Store& store, uint64_t id) {
     store.remove(id);
 }
 
-}
+}  // namespace seppia::tier::disk

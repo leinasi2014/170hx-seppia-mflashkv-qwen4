@@ -8,6 +8,7 @@
 #include <initializer_list>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -48,6 +49,7 @@ class MappedFile {
     void advise_willneed(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
     void advise_dontneed(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
     void advise_dontneed_range(const std::byte* ptr, std::size_t bytes = 0) const noexcept;
+    void evict_cache(std::size_t offset = 0, std::size_t length = 0) const noexcept;
 
     std::optional<std::size_t> offset_of(const void* ptr, std::size_t bytes) const noexcept;
     bool is_cached(std::size_t offset_bytes, std::size_t bytes) const noexcept;
@@ -83,6 +85,34 @@ void* library_symbol(void* lib, const char* symbol) noexcept;
 
 void* alloc_aligned(std::size_t bytes, std::size_t align_bytes = 64);
 void free_aligned(void* ptr) noexcept;
+
+class AlignedBuffer {
+  public:
+    AlignedBuffer() noexcept = default;
+    explicit AlignedBuffer(std::size_t bytes, std::size_t align_bytes = 4096);
+    ~AlignedBuffer() noexcept;
+
+    AlignedBuffer(const AlignedBuffer&) = delete;
+    AlignedBuffer& operator=(const AlignedBuffer&) = delete;
+    AlignedBuffer(AlignedBuffer&& other) noexcept;
+    AlignedBuffer& operator=(AlignedBuffer&& other) noexcept;
+
+    std::byte* data() noexcept { return data_; }
+    const std::byte* data() const noexcept { return data_; }
+    std::size_t size() const noexcept { return bytes_; }
+    std::size_t bytes() const noexcept { return bytes_; }
+    std::size_t align_bytes() const noexcept { return align_bytes_; }
+    bool empty() const noexcept { return bytes_ == 0; }
+    explicit operator bool() const noexcept { return data_ != nullptr; }
+    std::span<std::byte> span() noexcept { return {data_, bytes_}; }
+    std::span<const std::byte> span() const noexcept { return {data_, bytes_}; }
+    void reset() noexcept;
+
+  private:
+    std::byte* data_ = nullptr;
+    std::size_t bytes_ = 0;
+    std::size_t align_bytes_ = 4096;
+};
 
 void* alloc_host(std::size_t bytes);
 void* alloc_host_huge(std::size_t bytes);

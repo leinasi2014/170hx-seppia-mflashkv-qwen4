@@ -149,7 +149,7 @@ int compute_qsa_block_bucket(int cur_pos, int m, int compress_ratio, int max_blo
     return std::min(b, max_blocks);
 }
 
-}  // namespace
+}
 
 nn::Linear Qwen4Runtime::make_linear(const weights::Dense& w) const noexcept {
     nn::Linear lin{};
@@ -1197,12 +1197,10 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const StageSta
         }
     } else {
         constexpr int k_min_sel_slice = 16;
-        constexpr std::size_t k_max_sel_scratch_bytes = std::size_t{32} << 20;
+        constexpr std::size_t k_max_sel_scratch_bytes = std::size_t{256} << 20;
         nn::Tensor<int32_t> sel_blocks{};
         if ((use_sparse || c.is_measuring()) && top_blocks > 0) {
             sel_blocks = c.alloc<int32_t>(tokens, top_blocks);
-        }
-        if ((use_sparse || c.is_measuring()) && top_blocks > 0) {
             auto sel_sc = c.scope();
             const int blocks_for_alloc =
                 c.is_measuring() ? state_->max_qsa_blocks
@@ -1250,30 +1248,41 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const StageSta
                 }
             }
         }
-        if (!c.is_measuring()) {
-            kernels::attn::GqaPrefill pre{};
-            pre.q = q.data;
-            pre.gate = gate_ptr;
-            pre.gate_head_stride = gate_hs;
-            pre.gate_row_stride = gate_rs;
-            pre.format = state_->kv_fmt;
-            pre.k_cache = st.kv_k[full_idx];
-            pre.v_cache = st.kv_v[full_idx];
-            pre.aux_cache = st.kv_aux[full_idx];
-            pre.k_sink = st.kv_k_sink[full_idx];
-            pre.v_sink = st.kv_v_sink[full_idx];
-            pre.k_win = st.kv_k_win[full_idx];
-            pre.v_win = st.kv_v_win[full_idx];
-            pre.tokens = tokens;
-            pre.pos0 = pos0;
-            pre.kv_len = pos0 + tokens;
-            pre.selected_blocks = use_sparse ? sel_blocks.data : nullptr;
-            pre.top_blocks = use_sparse ? top_blocks : 0;
-            pre.compress_ratio = idx_ratio;
-            pre.budget_tokens = idx_budget;
-            pre.out = attn_out.data;
-            pre.shape = shape;
-            kernels::attn::gqa_prefill(pre, c.stream);
+        {
+            auto pre_sc = c.scope();
+            const int kv_for_alloc =
+                c.is_measuring()
+                    ? std::min(state_->max_ctx, kernels::attn::k_gqa_prefill_unpack_max_kv)
+                    : (pos0 + tokens);
+            auto pre_ws = c.alloc_ws(kernels::attn::gqa_prefill_scratch_bytes(
+                state_->kv_fmt, kv_for_alloc, shape, tokens));
+            if (!c.is_measuring()) {
+                kernels::attn::GqaPrefill pre{};
+                pre.q = q.data;
+                pre.gate = gate_ptr;
+                pre.gate_head_stride = gate_hs;
+                pre.gate_row_stride = gate_rs;
+                pre.format = state_->kv_fmt;
+                pre.k_cache = st.kv_k[full_idx];
+                pre.v_cache = st.kv_v[full_idx];
+                pre.aux_cache = st.kv_aux[full_idx];
+                pre.k_sink = st.kv_k_sink[full_idx];
+                pre.v_sink = st.kv_v_sink[full_idx];
+                pre.k_win = st.kv_k_win[full_idx];
+                pre.v_win = st.kv_v_win[full_idx];
+                pre.tokens = tokens;
+                pre.pos0 = pos0;
+                pre.kv_len = pos0 + tokens;
+                pre.selected_blocks = use_sparse ? sel_blocks.data : nullptr;
+                pre.top_blocks = use_sparse ? top_blocks : 0;
+                pre.compress_ratio = idx_ratio;
+                pre.budget_tokens = idx_budget;
+                pre.out = attn_out.data;
+                pre.shape = shape;
+                pre.scratch = pre_ws.data;
+                pre.scratch_bytes = pre_ws.bytes;
+                kernels::attn::gqa_prefill(pre, c.stream);
+            }
         }
     }
 
@@ -2308,4 +2317,4 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     return PrefillResult{state_->dev_logits, done, false};
 }
 
-}  // namespace seppia::models::qwen4
+}

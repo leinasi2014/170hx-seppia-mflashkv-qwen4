@@ -18,6 +18,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -134,6 +135,122 @@ uint64_t fnv1a_bytes(uint64_t h, const void* data, std::size_t n) noexcept {
         h *= 1099511628211ULL;
     }
     return h;
+}
+
+struct ByteInterval {
+    std::size_t begin = 0;
+    std::size_t end = 0;
+};
+
+std::vector<const os::MappedFile*> collect_bundle_files(const checkpoint::Bundle& bundle) {
+    std::vector<const os::MappedFile*> out;
+    if (bundle.container() == weights::Container::gguf) {
+        for (const auto& gf : bundle.gguf_files()) {
+            if (gf && gf->mapped_file() && gf->mapped_file()->size() > 0) {
+                out.push_back(gf->mapped_file());
+            }
+        }
+    } else if (const safetensors::Bundle* st = bundle.safetensors(); st != nullptr) {
+        for (const auto& sf : st->files()) {
+            if (sf && sf->mapped_file() && sf->mapped_file()->size() > 0) {
+                out.push_back(sf->mapped_file());
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<const checkpoint::TensorInfo*> collect_ple_host_tensors(
+    const checkpoint::Bundle& bundle, const ModelConfig& model) {
+    std::vector<const checkpoint::TensorInfo*> out;
+    if (model.ple_layer_idx < 0) return out;
+    if (const checkpoint::TensorInfo* gg = bundle.find("per_layer_token_embd.weight");
+        gg != nullptr) {
+        out.push_back(gg);
+        return out;
+    }
+    const int lyr = model.ple_layer_idx;
+    const std::string prefixes[2] = {
+        "model.language_model.layers." + std::to_string(lyr) +
+            ".ple.ple_embedding.ngram_embedding.",
+        "model.layers." + std::to_string(lyr) + ".ple.ple_embedding.ngram_embedding.",
+    };
+    for (const std::string& pfx : prefixes) {
+        if (const checkpoint::TensorInfo* single = bundle.find(pfx + "weight");
+            single != nullptr) {
+            out.push_back(single);
+            return out;
+        }
+        if (!bundle.contains(pfx + "shard_0.weight")) continue;
+        for (int s = 0;; ++s) {
+            const checkpoint::TensorInfo* ti =
+                bundle.find(pfx + "shard_" + std::to_string(s) + ".weight");
+            if (ti == nullptr) break;
+            out.push_back(ti);
+        }
+        return out;
+    }
+    return out;
+}
+
+bool same_mapped_file(const checkpoint::TensorInfo& ti, const os::MappedFile& mf) noexcept {
+    if (ti.mapped == &mf) return true;
+    if (ti.file_path.empty() || mf.path().empty()) return false;
+    std::error_code ec;
+    return std::filesystem::equivalent(ti.file_path, mf.path(), ec) && !ec;
+}
+
+void evict_uploaded_bundle_cache(const checkpoint::Bundle& bundle, const ModelConfig& model,
+                                 bool preserve_ple_host_table) noexcept {
+    try {
+        const std::vector<const os::MappedFile*> files = collect_bundle_files(bundle);
+        const std::vector<const checkpoint::TensorInfo*> excluded =
+            preserve_ple_host_table ? collect_ple_host_tensors(bundle, model)
+                                    : std::vector<const checkpoint::TensorInfo*>{};
+        std::vector<ByteInterval> intervals;
+        for (const os::MappedFile* mf : files) {
+            if (mf == nullptr || mf->size() == 0) continue;
+            const std::size_t file_size = mf->size();
+            intervals.clear();
+            for (const checkpoint::TensorInfo* ti : excluded) {
+                if (ti == nullptr || ti->bytes == 0 || !same_mapped_file(*ti, *mf)) continue;
+                if (ti->file_offset >= file_size) continue;
+                const auto begin = static_cast<std::size_t>(ti->file_offset);
+                const std::size_t end =
+                    ti->bytes > file_size - begin ? file_size : (begin + ti->bytes);
+                if (begin < end) intervals.push_back(ByteInterval{begin, end});
+            }
+            if (intervals.empty()) {
+                mf->evict_cache(0, file_size);
+                continue;
+            }
+            std::sort(intervals.begin(), intervals.end(),
+                      [](const ByteInterval& a, const ByteInterval& b) {
+                          return a.begin != b.begin ? a.begin < b.begin : a.end < b.end;
+                      });
+            std::size_t merged_n = 0;
+            for (const ByteInterval& iv : intervals) {
+                if (merged_n == 0 || iv.begin > intervals[merged_n - 1].end) {
+                    intervals[merged_n++] = iv;
+                } else {
+                    intervals[merged_n - 1].end = std::max(intervals[merged_n - 1].end, iv.end);
+                }
+            }
+            intervals.resize(merged_n);
+
+            std::size_t cursor = 0;
+            for (const ByteInterval& iv : intervals) {
+                if (cursor < iv.begin) {
+                    mf->evict_cache(cursor, iv.begin - cursor);
+                }
+                cursor = std::max(cursor, iv.end);
+            }
+            if (cursor < file_size) {
+                mf->evict_cache(cursor, file_size - cursor);
+            }
+        }
+    } catch (...) {
+    }
 }
 
 class Loader {
@@ -1595,6 +1712,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                              bundle.contains("mtp.layers.0.self_attn.q_proj.weight");
     }
 
+    evict_uploaded_bundle_cache(bundle, model, w->has_ple_table);
+
     uint64_t h = 14695981039346656037ULL;
     h = fnv1a_bytes(h, &model, sizeof(model));
     const std::string path_s = cfg.model_path.string();
@@ -1707,6 +1826,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
     w->heap.trim();
     cuda::sync_setup(stream);
     ld.release_scratch();
+    evict_uploaded_bundle_cache(bundle, model, model.ple_layer_idx >= 0);
 
     uint64_t h = 14695981039346656037ULL;
     h = fnv1a_bytes(h, &model, sizeof(model));
