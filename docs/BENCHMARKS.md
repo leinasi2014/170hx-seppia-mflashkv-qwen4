@@ -82,67 +82,11 @@ cmake --preset sm80 && cmake --build --preset sm80 -j
 
 ---
 
-## 2. `SM80` 64 GB Multi-Thread Concurrency, Anti-Degradation & `O_DIRECT` NVMe Tiering (`106` Waves, `317` Requests, `100%` HTTP 200)
+## 2. Dynamic Multi-Request Continuous Batching (`--max-batch 1..8`), Shared-Prefix HBM2e Fork, SRPF Preemption & 5-Point NVMe SSD Endurance
 
-<p align="center">
-  <img src="assets/fig_cmp170hx_qwen4_concurrency.png" alt="NVIDIA CMP 170HX 64GB Multi-Thread Concurrency, Anti-Degradation, and O_DIRECT NVMe Tiering" width="100%">
-</p>
+![Dynamic Continuous Batching (Batch = 1..8) & Multi-Agent Concurrency Benchmark](assets/fig_cmp170hx_qwen4_concurrency.png)
 
-### 2.1 Scope & Methodology (`SM80-64G-1458` Standard VBIOS)
-
-- **Dataset**: **106 consecutive concurrency waves (`317 / 317` requests `HTTP 200 OK`, `0` timeouts, `0` `[seppia:perf:warn]` regressions)** executed against a single `CMP 170HX 64GB` instance (`1410 MHz` SM / `1458 MHz` HBM2e, `--max-batch 1` single-slot FIFO baseline so each request exercises a full `1M`-capable `seal42` KV pool and triggers real `O_DIRECT` NVMe KV tier swaps on cold multi-request waves).
-- **Per-Thread Anti-Degradation Ordering (`#1 → #8`)**: Within each concurrent wave of `C` client threads, requests are ordered by actual GPU dispatch sequence (`server.queued_s` ascending) to verify whether sustained continuous bursts or heavy NVMe `.kv` eviction degrade late-arriving threads (`#8`) relative to the first thread (`#1`) or `C = 1` cold baseline.
-
-### 2.2 `4K` Concurrency Granularity Sweep (`C = 1..8`) Across All 4 Domains
-
-*Each cell reports **`Mean Pure GPU Prefill tok/s` / `Mean Pure GPU Decode tok/s` (`accept/rnd`)** across all `C` threads in the wave (`128` generated tokens/request).*
-
-| Concurrency `C` | `Code` (Prefill / Decode [`accept`]) | `JSON / Doc` (Prefill / Decode [`accept`]) | `Reasoning` (Prefill / Decode [`accept`]) | `Prose (Chinese)` (Prefill / Decode [`accept`]) |
-| :---: | :---: | :---: | :---: | :---: |
-| **`C = 1`** | `6,954.3 / 360.8` (`3.380`) | `7,672.9 / 316.7` (`2.740`) | `7,767.5 / 265.1` (`2.630`) | `7,601.9 / 114.1` (`0.630`) |
-| **`C = 2`** | `7,703.2 / 411.8` (`3.620`) | `8,007.8 / 310.9` (`2.665`) | `7,824.8 / 293.0` (`2.570`) | `7,783.5 / 104.7` (`0.485`) |
-| **`C = 3`** | `7,705.2 / 388.4` (`3.497`) | `7,844.6 / 328.7` (`2.877`) | — *(not sampled)* | `7,714.5 / 109.6` (`0.473`) |
-| **`C = 4`** | `7,656.7 / 393.1` (`3.462`) | `7,736.3 / 352.4` (`3.243`) | `7,818.8 / 268.8` (`2.350`) | `7,698.6 / 116.7` (`0.552`) |
-| **`C = 5`** | `7,516.4 / 396.6` (`3.484`) | `7,895.5 / 341.2` (`3.050`) | — *(not sampled)* | `7,686.5 / 123.0` (`0.590`) |
-| **`C = 6`** | `7,715.4 / 408.7` (`3.585`) | `7,820.1 / 380.9` (`3.427`) | — *(not sampled)* | `7,706.6 / 121.7` (`0.572`) |
-| **`C = 7`** | `7,693.8 / 411.6` (`3.636`) | `7,698.6 / 343.3` (`3.214`) | — *(not sampled)* | `7,709.8 / 115.8` (`0.489`) |
-| **`C = 8`** | **`7,708.7 / 380.5`** (`3.260`) | **`7,764.0 / 360.4`** (`3.158`) | **`7,823.1 / 273.0`** (`2.196`) | **`7,719.7 / 119.6`** (`0.489`) |
-| **`C = 8` vs `C = 1` Decode Δ** | **`+5.5%`** (`#1 434.9 → #8 378.0`) | **`+13.8%`** (`#1 417.8 → #8 371.4`) | **`+3.0%`** (`#1 301.0 → #8 285.4`) | **`+4.8%`** (`#1 127.3 → #8 112.3`) |
-
-- **Domain-Invariant Prefill Speed**: At `4K C = 8`, mean GPU prefill spans `7,708.7 – 7,823.1 tok/s` across all 4 data types — a cross-domain spread of just **`1.48%`**.
-- **Zero Per-Thread Decay**: Every `C = 8` wave mean exceeds its `C = 1` cold baseline (`+3.0%` to `+13.8%`), confirming zero thermal throttling, zero CUDA Graph eviction, and zero memory-allocator fragmentation.
-
-### 2.3 `1K → 1M` Cold Mixed-Domain Waves & `O_DIRECT` NVMe KV Tiering Stress
-
-Across **21 cold mixed-domain waves** (`[Code, Prose, JSON/Doc, ...]`, `reused = 0`), single waves pushed up to **`2.12M` fresh tokens (`512K C = 4`)** and **`2.09M` fresh tokens (`1M C = 2`)** through the GPU while triggering **37 NVMe LRU `.kv` evictions** via `O_DIRECT`. Because `tier::DiskStore` bypasses the Linux page cache, **`0` page-fault stalls** occurred on the `20.5B` host-mapped `PleHostTable` inside the host's `30 GiB` DDR4 RAM:
-
-| Wave ID | Context | Concurrency `C` | Fresh Prompt Tokens | Batch Wall (`s`) | Mean GPU Prefill (`tok/s`) | Batch Wall Prefill (`tok/s`) | Mean GPU Decode (`tok/s`) | Mean `accept` (`/rnd`) | Client TTFT min / avg / max (`s`) |
-| :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `p3_1k_mixed_c8` | **`1K`** | `C = 8` | `8,256` | `6.451` | `6,968.1` | `1,279.9` | `237.2` | `1.655` | `0.147 / 2.610 / 5.421` |
-| `p3_16k_mixed_c8` | **`16K`** | `C = 8` | `131,142` | `21.691` | **`8,017.5`** | `6,046.0` | `236.0` | `1.779` | `2.060 / 11.014 / 20.637` |
-| `p3_32k_mixed_c8` | **`32K`** | `C = 8` | `262,307` | `38.386` | `7,988.0` | `6,833.4` | `230.9` | `1.751` | `4.151 / 20.740 / 37.216` |
-| `p3_64k_mixed_c8` | **`64K`** | `C = 8` | `524,419` | `72.005` | `7,909.7` | `7,283.1` | `221.8` | `1.629` | `8.243 / 39.236 / 70.927` |
-| `p3_128k_mixed_c8` | **`128K`** | `C = 8` | `1,045,064` | `140.996` | `7,717.5` | **`7,412.0`** | `220.2` | `1.690` | `16.857 / 78.014 / 139.892` |
-| `p3_256k_mixed_c8` | **`256K`** | `C = 8` | `2,097,665` | `302.394` | `7,079.7` | `6,936.9` | `210.7` | `1.644` | `37.057 / 168.586 / 301.236` |
-| `p3_512k_mixed_cold_c4` | **`512K`** | `C = 4` | **`2,120,045`** | `350.123` | `6,105.6` | `6,055.1` | **`236.2`** *(Code #3: `390.8`)* | `2.127` | `86.639 / 217.559 / 348.887` |
-| `p3_1m_mixed_cold_c2` | **`1M`** | `C = 2` | **`2,085,870`** | `439.460` | **`4,766.4`** | `4,746.4` | **`211.7`** *(Code #1: `316.7`)* | `1.975` | `217.418 / 327.843 / 438.267` |
-
-### 2.4 `512K` & `1M` Shared Hot-Checkpoint Concurrency (`C = 1, 2, 4, 8` — Up to `8.34M` Shared Context Tokens)
-
-When concurrent agent requests share a `530,016`-token (`512K`) or `1,042,969`-token (`1M`) prefix in VRAM (`reuse=checkpoint`, `prefilled = 0`, `1 ms` device checkpoint restore), **`201 s` of `1M` prefill collapses to `27–54 ms` first-request `TTFT`**, serving `8 × 1,042,969 = 8,343,752` total context tokens + `1,024` generated tokens in **`3.332 s` total batch wall time**:
-
-| Concurrency `C` | `512K` Shared (`reused = 530,016`) Mean Decode (`tok/s` [`accept`]) | `512K` Batch Wall Decode (`tok/s`) | `512K` Client TTFT min / avg / max (`s`) | `1M` Shared (`reused = 1,042,969`) Mean Decode (`tok/s` [`accept`]) | `1M` Batch Wall Decode (`tok/s`) | `1M` Client TTFT min / avg / max (`s`) |
-| :---: | ---: | ---: | :---: | ---: | ---: | :---: |
-| **`C = 1`** | `230.49` (`2.170`) | `216.11` | `0.040 / 0.040 / 0.040` | `293.30` (`3.100`) | `262.37` | `0.054 / 0.054 / 0.054` |
-| **`C = 2`** | `264.20` (`2.400`) | `256.85` | `0.031 / 0.260 / 0.489` | `286.03` (`2.975`) | `269.97` | `0.055 / 0.289 / 0.523` |
-| **`C = 4`** | `308.23` (`2.970`) | `298.44` | `0.031 / 0.665 / 1.331` | **`310.15`** (`3.258`) | `299.93` | `0.055 / 0.686 / 1.331` |
-| **`C = 8`** | **`319.22`** (`3.101`) | **`313.56`** | `0.020 / 1.393 / 2.822` | **`309.94`** (`3.309`, `+5.7%` vs `C=1`) | **`307.31`** | `0.027 / 1.468 / 2.905` |
-
----
-
-## 3. Dynamic Multi-Request Continuous Batching (`--max-batch 1..8`), `2 ms` HBM2e Shared-Prefix Fork, SRPF Preemption & 5-Point NVMe SSD Endurance
-
-### 3.1 Exact `64 GiB SM80` Multi-Slot VRAM Accounting (`0` Runtime `cudaMalloc`)
+### 2.1 Exact `64 GiB SM80` Multi-Slot VRAM Accounting (`0` Runtime `cudaMalloc`)
 
 In `--max-batch 1..8` mode ([`src/engine/cuda/slot_pool.cpp`](../src/engine/cuda/slot_pool.cpp) + [`src/models/qwen4/qwen4_batch.cpp`](../src/models/qwen4/qwen4_batch.cpp)), `seppia` pre-allocates `N = max_batch` isolated resident sequence slots (`KV` + `QSA FP8 index` + `30`-layer `GDN` live/snap/ckpt + `PLE` + `DFlash2::SlotState`) alongside `1×` shared `35.05 GiB` model weights and `M_max = 64` batched execution arenas:
 
@@ -155,13 +99,13 @@ In `--max-batch 1..8` mode ([`src/engine/cuda/slot_pool.cpp`](../src/engine/cuda
 | **Total Resident Footprint (`N = 4 × 1M`)** | **4 Concurrent `1M` Slots** | **`55.31 GiB` / `64.00 GiB`** | **`> 8.5 GiB` free HBM2e headroom** (`4 × 1,048,576` tokens simultaneously resident!) |
 | **Total Resident Footprint (`N = 8 × 512K`)** | **8 Concurrent `512K` Slots** | **`56.00 GiB` / `64.00 GiB`** | **`~8.0 GiB` free HBM2e headroom** (`8 × 524,288` tokens simultaneously resident!) |
 
-### 3.2 Reproduction Commands (`Batch = 1..8`, HBM2e Fork, SRPF & SSD Endurance)
+### 2.2 Reproduction Commands (`Batch = 1..8`, HBM2e Fork, SRPF & SSD Endurance)
 
 ```bash
 # Start dynamic continuous-batching server (B_bucket in {1, 2, 4, 8}, SRPF slice = 4096):
 ./build/sm80/seppia serve ./Qwen4-35B-A3B-Q8_0/Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf \
   --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2 \
-  --quant kv=seal42 --ctx 524288 \
+  --quant kv=seal42 --ctx 65536 \
   --max-batch 8 --max-queue 16 --prefill-slice 4096 \
   --kv-host-budget auto --kv-disk-dir /mnt/nvme-kv/gpu0 --kv-disk-budget 80G \
   --min-park-tokens 4096 --min-park-delta-tokens 4096 \
@@ -171,11 +115,11 @@ In `--max-batch 1..8` mode ([`src/engine/cuda/slot_pool.cpp`](../src/engine/cuda
 curl -s http://127.0.0.1:18090/v1/stats | jq '{queue, parking}'
 ```
 
-### 3.3 Real-Hardware Dataset 5: Dynamic Continuous Batching (`--max-batch 1..8`), Shared-Prefix HBM2e Fork, SRPF Preemption & 5-Point NVMe SSD Endurance
+### 2.3 Real-Hardware Measurements: Dynamic Continuous Batching (`--max-batch 1..8`), Shared-Prefix HBM2e Fork, SRPF Preemption & 5-Point NVMe SSD Endurance
 
 All five continuous-batching acceptance gates below were measured end-to-end on a single isolated **`NVIDIA CMP 170HX 64 GiB`** (`GA100 SM80`, `74` SMs, `250 W` cap, `64,918 MiB` ECC-usable HBM2e) serving **`Qwen4-35B-A3B-Uncensored-Q8_0.gguf` + `DFlash2` (`block=8`, `max_tokens=7`, `int8`) + `--quant kv=seal42 --ctx 65536`**. Across every configuration and request, `100%` of `[seppia:perf]` lines reported `decode_graph=ON spec_graph=ON l2_hints=ON prefill_gemm_pin=ON moe_mma=ON kv_format=seal42` with **`0` `[seppia:perf:warn]`**.
 
-#### 3.3.1 Measured Multi-Slot VRAM Scaling (`--max-batch 1, 2, 4, 8` @ `--ctx 65536`)
+#### 2.3.1 Measured Multi-Slot VRAM Scaling (`--max-batch 1, 2, 4, 8` @ `--ctx 65536`)
 
 Scaling from `1` slot to **`8` full `64K` `seal42` + `DFlash2` + `30`-layer `GDN` recurrent/checkpoint slots (`512K` aggregate context)** adds only **`+3,596 MiB` (`+3.51 GiB`)** boot VRAM (**`~514 MiB` per additional `64K` slot**), leaving **`~23.6 GiB` free HBM2e** on a single `64 GiB CMP 170HX`:
 
@@ -189,7 +133,7 @@ Scaling from `1` slot to **`8` full `64K` `seal42` + `DFlash2` + `30`-layer `GDN
 
 - **Heterogeneous & `--embed-host` Verification (`Gate 1`)**: Co-batching a `938`-token short stream with a `6,475`-token long stream (`crossing` the `2,048`-token QSA dense/sparse boundary, `256` output tokens each, `batch=1.98/2` & `2.00/2`) delivered `126.45 ms` short-stream `TTFT` and `116.42 tok/s` aggregate wall throughput; `--max-batch 2 --embed-host` (`C = 2 × 128` output tokens, `batch=1.96/2`) delivered **`162.23 tok/s`** aggregate wall throughput with **`0` `pageable_h2d`** and **`0` `dequant_fallback`**.
 
-#### 3.3.2 Apples-to-Apples `Batch = 1, 2, 4, 8` × `Concurrency = 1, 2, 4, 8` Matrix (`Gate 2`)
+#### 2.3.2 Apples-to-Apples `Batch = 1, 2, 4, 8` × `Concurrency = 1, 2, 4, 8` Matrix (`Gate 2`)
 
 - **Workload**: Real C++20/CUDA production source prompts (`~1,300 – 1,415` prompt tokens/request, unique nonces forcing `reused = 0` cold prefill on every request, `128` generated tokens/request, `temperature = 0.0`, `stream = true`, simultaneous barrier dispatch across `C` threads).
 
@@ -215,7 +159,7 @@ Scaling from `1` slot to **`8` full `64K` `seal42` + `DFlash2` + `30`-layer `GDN
 - **Zero Single-Stream Regression (`C = 1`)**: `b_bucket = 1` runs at **`239.7 – 247.2 tok/s`** decode (`TTFT = 172 – 174 ms`) across `B = 2, 4, 8`.
 - **Multi-Agent `TTFT` & Throughput Gains (`B = 8` vs `B = 1`)**: At `C = 4`, average `TTFT` drops **`1,787 ms → 445 ms` (`4.02×` faster)** with **`238.7 tok/s`** wall / **`254.7 tok/s`** decode-window throughput; at `C = 8`, average `TTFT` drops **`2,893 ms` (`3,841 ms` first-boot) `→ 876 ms` (`3.30× – 4.38×` faster)** and aggregate wall throughput rises **`+40.3%` (`+78.1%` vs first-boot)** to **`234.5 tok/s`** on a single `CMP 170HX` (`~704 – 764 tok/s` across a 3-GPU node).
 
-#### 3.3.3 Intra-GPU HBM2e Shared-Prefix Fork (`clone_slot_checkpoint`, `Gate 3`)
+#### 2.3.3 Intra-GPU HBM2e Shared-Prefix Fork (`clone_slot_checkpoint`, `Gate 3`)
 
 After pre-warming `1` shared repository prefix checkpoint in VRAM, **`4` concurrent agent branches (`QA || QB || QC || QD`, `128` output tokens each)** forked simultaneously via intra-GPU HBM2e D2D `clone_slot_checkpoint` (`0` PCIe / NVMe I/O) and decoded together in a `4`-lane verify graph:
 
@@ -230,7 +174,7 @@ After pre-warming `1` shared repository prefix checkpoint in VRAM, **`4` concurr
 [seppia:perf] decode_graph=ON spec_graph=ON l2_hints=ON prefill_gemm_pin=ON sliding_l2_split=N/A moe_mma=ON kv_format=seal42 reuse=checkpoint reused=22748 prefilled=45 generated=128 accept=1.59/rnd prefill=0.094s decode=1.947s ttft=0.094s total=2.040s batch=3.33/8
 ```
 
-#### 3.3.4 SRPF Slice-Reentrant Long-Prefill Preemption (`Gate 4`)
+#### 2.3.4 SRPF Slice-Reentrant Long-Prefill Preemption (`Gate 4`)
 
 A cold long-document prefill (`R_long`, `27.8K` or `55.7K` tokens) was launched, and `180 ms` later an interactive foreground request (`R_short`, `470` or `1,002` tokens) arrived:
 
@@ -243,7 +187,7 @@ A cold long-document prefill (`R_long`, `27.8K` or `55.7K` tokens) was launched,
 | **`~55K` bg + `1,002` fg** | `--max-batch 2 --prefill-slice 2048` | `55,665` | `7,323.9 ms` | `1,002` | **`432.6 ms`** | **`Yes` (`first_tok @ 614 ms`)** | **`16.25×`** |
 | **`~55K` bg + `1,002` fg** | `--max-batch 4 --prefill-slice 4096` | `55,665` | `7,335.2 ms` | `1,002` | **`435.6 ms`** | **`Yes` (`first_tok @ 617 ms`)** | **`16.14×`** |
 
-#### 3.3.5 5-Point NVMe SSD Write-Endurance Verification (`GET /v1/stats`, `Gate 5`)
+#### 2.3.5 5-Point NVMe SSD Write-Endurance Verification (`GET /v1/stats`, `Gate 5`)
 
 Verified on physical NVMe storage (`--min-park-tokens 4096 --min-park-delta-tokens 4096`) across both negative write-suppression guards and positive `O_DIRECT` L2→L3 spill/restore paths:
 
@@ -255,6 +199,63 @@ Verified on physical NVMe storage (`--min-park-tokens 4096 --min-park-delta-toke
 | **4a. Positive `HostRam` L2 → `DiskStore` L3 `O_DIRECT` Spill (`152M` L2 overflow)** | `2 / 0` | `230,642,176 B` | `0` | **`1 / 0`** | **`115,346,596 B`** (`110.0 MiB`) | `0` | **`PASS`** |
 | **4b. `min_park_delta_tokens = 4096` Dirty-Delta SSD Intercept (`D1` `+260` tok → L3 spill)** | `5 / 0` | `578,557,440 B` | `0` | `3 / 1` | **`346,265,904 B` (`+0 B` Δ!)** | **`1` (`0 → 1`)** | **`PASS`** |
 | **5. `300 s` Lazy Read-`mtime` Throttle (`D1` 2nd NVMe restore after `2.2 s`)** | `6 / 0` | `694,254,208 B` | `0` | **`4 / 2`** | `461,838,624 B` (`read = 230.6 MB`) | `1` | **`PASS`** (`mtime_ns` unchanged) |
+
+---
+
+## 3. `O_DIRECT` NVMe Cold-Tier Stress & Sequential Multi-Client Stability (`--max-batch 1` Disk KV Baseline — `106` Waves, `317` Requests, `100%` HTTP 200)
+
+> [!NOTE]
+> **Baseline Distinction**: Whereas **§2 above** measures true multi-slot GPU continuous batching (`--max-batch 1..8`), the `106`-wave stress suite below intentionally constrains the server to **`--max-batch 1` single-slot FIFO serialization** at `--ctx 1048576` so that every incoming client request claims the full `1M`-token `seal42` VRAM arena and forces heavy `O_DIRECT` NVMe `.kv` eviction/restore cycles across `1K → 1M` cold bursts without disturbing the host's `30 GiB` DDR4 `20.5B` PLE `mmap`.
+
+### 3.1 Scope & Methodology (`SM80-64G-1458` Standard VBIOS, `--max-batch 1` FIFO Baseline)
+
+- **Dataset**: **106 consecutive multi-client waves (`317 / 317` requests `HTTP 200 OK`, `0` timeouts, `0` `[seppia:perf:warn]` regressions)** executed against a single `CMP 170HX 64GB` instance (`1410 MHz` SM / `1458 MHz` HBM2e, `--max-batch 1` single-slot FIFO queue).
+- **Sequential Dispatch Anti-Degradation Ordering (`#1 → #8`)**: Within each wave of `C` queued client threads, requests are ordered by FIFO GPU admission sequence (`server.queued_s` ascending) to verify zero kernel/thermal/allocator decay from `#1` through `#8` under continuous NVMe `.kv` tier swapping.
+
+### 3.2 `4K` Sequential Queue Stability Sweep (`C = 1..8` Queued Clients, `--max-batch 1`)
+
+*Each cell reports **`Mean Pure GPU Prefill tok/s` / `Mean Pure GPU Decode tok/s` (`accept/rnd`)** across all `C` sequentially executed requests in the wave (`128` generated tokens/request).*
+
+| Queued Clients `C` | `Code` (Prefill / Decode [`accept`]) | `JSON / Doc` (Prefill / Decode [`accept`]) | `Reasoning` (Prefill / Decode [`accept`]) | `Prose (Chinese)` (Prefill / Decode [`accept`]) |
+| :---: | :---: | :---: | :---: | :---: |
+| **`C = 1`** | `6,954.3 / 360.8` (`3.380`) | `7,672.9 / 316.7` (`2.740`) | `7,767.5 / 265.1` (`2.630`) | `7,601.9 / 114.1` (`0.630`) |
+| **`C = 2`** | `7,703.2 / 411.8` (`3.620`) | `8,007.8 / 310.9` (`2.665`) | `7,824.8 / 293.0` (`2.570`) | `7,783.5 / 104.7` (`0.485`) |
+| **`C = 3`** | `7,705.2 / 388.4` (`3.497`) | `7,844.6 / 328.7` (`2.877`) | — *(not sampled)* | `7,714.5 / 109.6` (`0.473`) |
+| **`C = 4`** | `7,656.7 / 393.1` (`3.462`) | `7,736.3 / 352.4` (`3.243`) | `7,818.8 / 268.8` (`2.350`) | `7,698.6 / 116.7` (`0.552`) |
+| **`C = 5`** | `7,516.4 / 396.6` (`3.484`) | `7,895.5 / 341.2` (`3.050`) | — *(not sampled)* | `7,686.5 / 123.0` (`0.590`) |
+| **`C = 6`** | `7,715.4 / 408.7` (`3.585`) | `7,820.1 / 380.9` (`3.427`) | — *(not sampled)* | `7,706.6 / 121.7` (`0.572`) |
+| **`C = 7`** | `7,693.8 / 411.6` (`3.636`) | `7,698.6 / 343.3` (`3.214`) | — *(not sampled)* | `7,709.8 / 115.8` (`0.489`) |
+| **`C = 8`** | **`7,708.7 / 380.5`** (`3.260`) | **`7,764.0 / 360.4`** (`3.158`) | **`7,823.1 / 273.0`** (`2.196`) | **`7,719.7 / 119.6`** (`0.489`) |
+| **`C = 8` vs `C = 1` Decode Δ** | **`+5.5%`** (`#1 434.9 → #8 378.0`) | **`+13.8%`** (`#1 417.8 → #8 371.4`) | **`+3.0%`** (`#1 301.0 → #8 285.4`) | **`+4.8%`** (`#1 127.3 → #8 112.3`) |
+
+- **Domain-Invariant Prefill Speed**: At `4K C = 8`, mean GPU prefill spans `7,708.7 – 7,823.1 tok/s` across all 4 data types — a cross-domain spread of just **`1.48%`**.
+- **Zero Per-Request Decay**: Every `C = 8` wave mean exceeds its `C = 1` cold baseline (`+3.0%` to `+13.8%`), confirming zero thermal throttling, zero CUDA Graph eviction, and zero memory-allocator fragmentation.
+
+### 3.3 `1K → 1M` Cold Mixed-Domain Waves & `O_DIRECT` NVMe KV Eviction Stress (`--max-batch 1`)
+
+Across **21 cold mixed-domain waves** (`[Code, Prose, JSON/Doc, ...]`, `reused = 0`), single waves pushed up to **`2.12M` fresh tokens (`512K C = 4`)** and **`2.09M` fresh tokens (`1M C = 2`)** through the GPU while triggering **37 NVMe LRU `.kv` evictions** via `O_DIRECT`. Because `tier::DiskStore` bypasses the Linux page cache, **`0` page-fault stalls** occurred on the `20.5B` host-mapped `PleHostTable` inside the host's `30 GiB` DDR4 RAM:
+
+| Wave ID | Context | Queued Clients `C` | Fresh Prompt Tokens | Batch Wall (`s`) | Mean GPU Prefill (`tok/s`) | Batch Wall Prefill (`tok/s`) | Mean GPU Decode (`tok/s`) | Mean `accept` (`/rnd`) | Client TTFT min / avg / max (`s`) |
+| :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `p3_1k_mixed_c8` | **`1K`** | `C = 8` | `8,256` | `6.451` | `6,968.1` | `1,279.9` | `237.2` | `1.655` | `0.147 / 2.610 / 5.421` |
+| `p3_16k_mixed_c8` | **`16K`** | `C = 8` | `131,142` | `21.691` | **`8,017.5`** | `6,046.0` | `236.0` | `1.779` | `2.060 / 11.014 / 20.637` |
+| `p3_32k_mixed_c8` | **`32K`** | `C = 8` | `262,307` | `38.386` | `7,988.0` | `6,833.4` | `230.9` | `1.751` | `4.151 / 20.740 / 37.216` |
+| `p3_64k_mixed_c8` | **`64K`** | `C = 8` | `524,419` | `72.005` | `7,909.7` | `7,283.1` | `221.8` | `1.629` | `8.243 / 39.236 / 70.927` |
+| `p3_128k_mixed_c8` | **`128K`** | `C = 8` | `1,045,064` | `140.996` | `7,717.5` | **`7,412.0`** | `220.2` | `1.690` | `16.857 / 78.014 / 139.892` |
+| `p3_256k_mixed_c8` | **`256K`** | `C = 8` | `2,097,665` | `302.394` | `7,079.7` | `6,936.9` | `210.7` | `1.644` | `37.057 / 168.586 / 301.236` |
+| `p3_512k_mixed_cold_c4` | **`512K`** | `C = 4` | **`2,120,045`** | `350.123` | `6,105.6` | `6,055.1` | **`236.2`** *(Code #3: `390.8`)* | `2.127` | `86.639 / 217.559 / 348.887` |
+| `p3_1m_mixed_cold_c2` | **`1M`** | `C = 2` | **`2,085,870`** | `439.460` | **`4,766.4`** | `4,746.4` | **`211.7`** *(Code #1: `316.7`)* | `1.975` | `217.418 / 327.843 / 438.267` |
+
+### 3.4 `512K` & `1M` Single-Slot Hot-Checkpoint Reuse (`--max-batch 1`, `C = 1, 2, 4, 8` — Up to `8.34M` Reused Context Tokens)
+
+When sequential requests hit a `530,016`-token (`512K`) or `1,042,969`-token (`1M`) prefix checkpoint already resident in VRAM (`reuse=checkpoint`, `prefilled = 0`, `1 ms` device checkpoint restore), **`201 s` of `1M` prefill collapses to `27–54 ms` first-request `TTFT`**, serving `8 × 1,042,969 = 8,343,752` reused context tokens + `1,024` generated tokens in **`3.332 s` total batch wall time**:
+
+| Queued Clients `C` | `512K` Shared (`reused = 530,016`) Mean Decode (`tok/s` [`accept`]) | `512K` Batch Wall Decode (`tok/s`) | `512K` Client TTFT min / avg / max (`s`) | `1M` Shared (`reused = 1,042,969`) Mean Decode (`tok/s` [`accept`]) | `1M` Batch Wall Decode (`tok/s`) | `1M` Client TTFT min / avg / max (`s`) |
+| :---: | ---: | ---: | :---: | ---: | ---: | :---: |
+| **`C = 1`** | `230.49` (`2.170`) | `216.11` | `0.040 / 0.040 / 0.040` | `293.30` (`3.100`) | `262.37` | `0.054 / 0.054 / 0.054` |
+| **`C = 2`** | `264.20` (`2.400`) | `256.85` | `0.031 / 0.260 / 0.489` | `286.03` (`2.975`) | `269.97` | `0.055 / 0.289 / 0.523` |
+| **`C = 4`** | `308.23` (`2.970`) | `298.44` | `0.031 / 0.665 / 1.331` | **`310.15`** (`3.258`) | `299.93` | `0.055 / 0.686 / 1.331` |
+| **`C = 8`** | **`319.22`** (`3.101`) | **`313.56`** | `0.020 / 1.393 / 2.822` | **`309.94`** (`3.309`, `+5.7%` vs `C=1`) | **`307.31`** | `0.027 / 1.468 / 2.905` |
 
 ---
 

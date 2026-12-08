@@ -54,10 +54,14 @@ Pure C++20 / CUDA 12.8 Million-Token LLM Inference Engine<br>
 
 <p align="center">
   <img src="docs/assets/fig_cmp170hx_qwen4_1m_4domain.png" alt="NVIDIA CMP 170HX 64GB SM80 x Qwen4-35B-A3B-Q8_0 1K to 1M 4-Domain Benchmark" width="100%">
+  <br>
+  <sub><b>Single-Card 1K → 1M Context (`1,043,726` tokens) on `CMP 170HX 64GB` (`SM80`)</b>: `333.3 tok/s` decode at `1,042,969` tokens (`79.5%` speed retention vs `4K`), `430.5 tok/s` peak `16K` Code decode, `8,783.9 → 5,213.0 tok/s` cold prefill, flat `40.88 GiB` VRAM.</sub>
 </p>
 
 <p align="center">
-  <img src="docs/assets/fig_cmp170hx_qwen4_concurrency.png" alt="NVIDIA CMP 170HX 64GB Multi-Thread Concurrency, Anti-Degradation, and O_DIRECT NVMe Tiering" width="100%">
+  <img src="docs/assets/fig_cmp170hx_qwen4_concurrency.png" alt="Dynamic Continuous Batching (Batch = 1..8) x Concurrency (C = 1..8), SRPF Preemption, 40 ms HBM2e Fork, and NVMe SSD Endurance on CMP 170HX 64GB" width="100%">
+  <br>
+  <sub><b>Real GPU Dynamic Continuous Batching (`Batch = 1..8` × `Concurrency = 1..8`) on `CMP 170HX 64GB` (`SM80`)</b>: `4.38×` faster `C=8` `TTFT` (`3,841 → 876 ms`), `254.7 tok/s` peak decode-window / `238.7 tok/s` wall throughput, `16.25×` faster interactive `TTFT` via SRPF (`7,028.6 → 432.6 ms`), `40 ms` first-branch / `190.9 ms` avg 4-way `22.7K`-token HBM2e fork, `+514 MiB`/slot VRAM scaling, and `0 B/tok` 5-Point NVMe SSD endurance.</sub>
 </p>
 
 <p align="center">
@@ -180,7 +184,7 @@ All runtime environment reads are centralized once at startup in [`src/engine/ho
 
 ## Benchmarks Overview
 
-Complete hardware testbed configurations, exact reproduction commands, 106-wave multi-thread concurrency matrices, `Batch = 1..8` continuous batching & SSD endurance telemetry, `SealKV` KL-divergence tables, and the `16,884`-kernel SASS register audit are maintained in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
+Complete hardware testbed configurations, exact CLI reproduction commands, `Batch = 1..8 × Concurrency = 1..8` continuous-batching & SRPF/fork/SSD endurance receipts, `1K → 1M` `O_DIRECT` NVMe cold-tier stress logs, `SealKV` KL-divergence tables, and the `16,884`-kernel SASS register audit are maintained in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
 
 ### 1. Single `64 GB NVIDIA CMP 170HX` (`GA100 SM80`, 74 SMs) × `Qwen4-35B-A3B-Q8_0` (`1K → 1M`)
 
@@ -225,7 +229,7 @@ Measured cold (`reused = 0`, `kv=seal42`, `DFlash2`, `--ctx 1048576`, `CUDA Grap
 ## Documentation Map
 
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — End-to-end 6-layer architecture, `SM80` 64 GB kernels, `Batch = 1..8` weight-stationary execution, `2 ms` HBM2e fork, SRPF, 3-tier Direct-I/O KV, `PP=2`/`TP=2`, and TITO `DriftMap`.
-- **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — Full hardware benchmark dossier (`[Real-Hardware Measurements]` vs `[Static / Unit / Kernel Gate Audits]`), `SM80` `1K→1M` 4-domain & 106-wave concurrency tables, `RTX 4090/3090` suites, and `16,884`-kernel SASS zero-spill register audit.
+- **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — Full hardware benchmark dossier (`[Real-Hardware Measurements]` vs `[Static / Unit / Kernel Gate Audits]`), `SM80` `1K→1M` 4-domain matrix, `Batch = 1..8 × C = 1..8` dynamic continuous batching / SRPF / HBM2e fork / SSD endurance tables, `O_DIRECT` NVMe cold-tier stress baseline, `RTX 4090/3090` suites, and `16,884`-kernel SASS zero-spill register audit.
 - **[DESIGN.md](DESIGN.md)** & **[docs/MODULES.md](docs/MODULES.md)** — Core subsystem invariants, memory arenas, and module dependency DAG.
 - **[tools/seppia-router/README.md](tools/seppia-router/README.md)** — Zero-dependency Go prefix-affinity multi-GPU HTTP/SSE cluster router.
 - **[docs/sealkv.md](docs/sealkv.md)** & **[docs/ceilings.md](docs/ceilings.md)** — `SealKV` CPTC `L=10` Viterbi trellis algorithm and first-principles GDDR6X / L2 / Tensor Core roofline analysis.
