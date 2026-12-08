@@ -48,6 +48,21 @@ Pure C++20 / CUDA 12.8 Million-Token LLM Inference Engine<br>
 3. **三级零页缓存污染 KV 存储与 5 重 NVMe 寿命保护（真机验证 `0 B/tok` 解码写盘）**：`L1 VRAM ↔ L2 DDR4 HostRam ↔ L3 O_DIRECT / NO_BUFFERING NVMe SSD` 彻底保护主机 `30 GiB` 内存中的 `20.5B` PLE 表不被页缓存挤出；实测验证解码期 **`0 B/tok`** SSD I/O、`HostRam` L2 脏页合并 `0 B` 落盘、`< 4096` token 增量写盘精准拦截（`disk.skipped_parks`）与 `300s` 惰性 `mtime` 节流（热恢复零 inode 元数据写）。
 4. **多卡与生态全兼容**：支持单进程 PCIe P2P `--parallel tp` / `--parallel pp`，附带零外部依赖的 Go 前缀亲和集群路由器 [`tools/seppia-router`](tools/seppia-router/README.md)，原生支持 OpenAI `/v1/chat/completions`、`/v1/responses`、Anthropic `/v1/messages` 与 TITO `DriftMap`。详尽硬件实测与算子寄存器审计见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)，系统架构见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
+### `seal42` vs 无损 `bf16` KV 缓存精度与显存对比
+
+**一句话结论**：`seal42`（`4-bit K / 2-bit V` `L = 10` 维特比格型量化 CPTC）将 `Qwen4-35B-A3B` 的 **`1M`（百万 token）KV 缓存压缩 `4.69×`（立省 `15.73 GiB` / `-78.65%`：`20.00 GiB → 4.27 GiB`；计入 `0.31 GiB` FP8 QSA 索引为 `20.31 GiB → 4.58 GiB` 即 `-77.45%`；再计入 `62.81 MiB` FP32 GDN 全序列状态为 `20.37 GiB → 4.64 GiB` 即 `-77.22%`）**，同时端到端输出 Logit 偏移控制在 **`0.024%–0.35%`** 以内，贪婪解码 **Top-1 一致率 `100.00%`**，`32K–128K` 32 项高熵多针精确召回 **`32 / 32`（`100.00%`）**。
+
+| 评估维度 | `seal42` (`4-bit K / 2-bit V` CPTC) | 无损 `bf16` (`16-bit K / 16-bit V`) | 精度差异 / 显存收益 |
+| :--- | :---: | :---: | :--- |
+| **`1M` Token KV 显存占用** *(含 `0.31 GiB` FP8 QSA)* | **`4.27 GiB`** *(`4.58 GiB`；纯压缩池 `4.26 GiB`)* | `20.00 GiB` *(`20.31 GiB`)* | **缩小 `4.69×`（直省 `15.73 GiB` / KV `-78.65%`；含 QSA `-77.45%`）** |
+| **贪婪解码一致率 (`4K` Top-1 Match)** | **`100.00%`** | `100.00%` | **`0.00%` 差距** *(优于标量 6-bit `k8v4` 的 `94.12%`)* |
+| **输出 Logit 余弦相似度 (Cosine)** | **`0.999761`** | `1.000000` | **仅 `0.024%` 偏差** *(单层注意力余弦 `> 0.9999`)* |
+| **输出概率分布偏移 (Mean KL 散度)** | **`0.003492` nats** | `0.000000` | **`< 0.01` 人类无感无损区** *(约 `0.35%` 概率偏移，`0` 投机违例)* |
+| **长上下文高熵多针精确召回 (`32K–128K`, 32 针)** | **`32 / 32` (`100.00%`)** | `100.00%` | **`0%` 掉点** *(16 位十六进制/IPv6:端口/9 位小数/中文编号/状态覆盖与算术，纯 `reuse=extend` 关闭思考)* |
+| **`4K → 1M` 投机解码附加接受率 (`DFlash2`)** | **`1.58 → 2.08` bonus tok/rnd** | 无损基准流形 | **`1,043,726` token 全程零分布漂移** |
+
+> **为什么 `Qwen4 + seal42` 几乎等效无损？** ① 全模型 **`30 / 40`（`75%`）层 GDN 线性记忆层**保持 **`FP32` 无压缩（固定 `62.81 MiB`）**；② 每层注意力首部 **`128` token Prefix Sink + 最近 `240` token 滑动窗口**保持 **`BF16` 无损（`7.50 MiB`）**；③ `1M` 全局粗检索由独立的 **`FP8` QSA 索引池（`0.31 GiB`）**完成；④ 仅 `10` 层 QSA 中段历史在 `128` 维沃尔什-阿达玛旋转消峰与 `16`-token 均值剥离后执行 `4b K / 2b V` 维特比编码（详见 [docs/sealkv.md](docs/sealkv.md)）。若业务需对超长不可压缩随机 Base64 / 密文做逐字符原样复读，可切换 `--quant kv=seal4`（`4b K / 4b V`，`1M` 仅 `5.52 GiB` KV［纯压缩池 `5.51 GiB`］/ 含 `0.31 GiB` QSA `5.83 GiB`，`Mean KL` 进一步降至 `0.001062`）。
+
 ---
 
 ## Visual Showcase
@@ -213,7 +228,25 @@ Measured cold (`reused = 0`, `kv=seal42`, `DFlash2`, `--ctx 1048576`, `CUDA Grap
 | **SRPF Long-Prefill Preemption (`55,665`-tok bg + `1,002`-tok fg)** | `7,028.6 ms` fg TTFT (HoL blocked) | **`432.6 ms` fg TTFT** (`--prefill-slice 2048`) | **`16.25×` faster interactive `TTFT`** (`9.39×` @ `27.9K`) |
 | **5-Point NVMe SSD Endurance (`/v1/stats` `parking.disk`)** | Unthrottled `.kv` rewrites | **`0 B/tok` decode I/O · `+0 B` on `< 4K` Δ · `mtime_ns` static** | **`100%` guarded** (`L2` coalescing + `O_DIRECT` `110 MiB` spill verified) |
 
-### 3. Consumer `24 GB RTX 4090 / RTX 3090` × `Qwen4-35B-A3B` (`UD-IQ4_XS`, `--embed-host`, `llm-serving-bench v3.3`)
+### 3. KV Cache Precision: `seal42` vs. Lossless `BF16`
+
+**Bottom-line takeaway**: `seal42` (`4-bit K / 2-bit V` `L = 10` tail-biting Viterbi CPTC) shrinks `Qwen4-35B-A3B`'s `1M`-token KV cache by **`4.69×` (`20.00 GiB → 4.27 GiB` incl. `7.50 MiB` BF16 sink/ring, saving `-15.73 GiB` / `-78.65%`; `20.31 GiB → 4.58 GiB` / `-77.45%` incl. `0.31 GiB` FP8 QSA index; `20.37 GiB → 4.64 GiB` / `-77.22%` across full sequence state incl. `62.81 MiB` FP32 GDN)** while holding end-to-end logit divergence within **`0.024%–0.35%`**, achieving **`100.00%` greedy Top-1 match**, and passing **`100.00%` (`32 / 32`) exact high-entropy multi-needle recall**:
+
+| Metric | `seal42` (`4-bit K / 2-bit V` CPTC) | Lossless `bf16` (`16-bit K / 16-bit V`) | Precision Delta / Memory Gain |
+| :--- | :---: | :---: | :--- |
+| **1M-Token KV Footprint** *(+ `0.31 GiB` FP8 QSA)* | **`4.27 GiB`** *(`4.58 GiB`; `4.26 GiB` sealed pool)* | `20.00 GiB` *(`20.31 GiB`)* | **`4.69×` smaller KV (`-15.73 GiB` / `-78.65%`; `-77.45%` incl. QSA)** |
+| **Greedy Token Match (`4K` Top-1 Fidelity)** | **`100.00%`** | `100.00%` | **`0.00%` gap** *(exceeds scalar 6-bit `k8v4` at `94.12%`)* |
+| **Output Logit Cosine Similarity** | **`0.999761`** | `1.000000` | **`0.024%` delta** *(single-layer attention cosine `> 0.9999`)* |
+| **Distribution Shift (Mean KL Divergence)** | **`0.003492` nats** | `0.000000` | **`< 0.01` lossless perceptual zone** *(~`0.35%` prob shift; `0` spec violations)* |
+| **Long-Context Exact Needle Recall (`32K–128K`, 32 High-Entropy Probes)** | **`32 / 32` (`100.00%`)** | `100.00%` | **`0%` recall drop** *(16-char hex, IPv6:port, 9-dec float, CJK ID, state override & math via pure `reuse=extend` KV, thinking OFF)* |
+| **Speculative Acceptance Across `4K → 1M` (`DFlash2`)** | **`1.58 → 2.08` bonus tok/rnd** | Baseline manifold | **Zero long-context drift** across `1,043,726` tokens |
+
+<sub>*Logit-level CPTC `L = 10` oracle rows (`4K` Top-1, Cosine, Mean KL, `0` speculative verify violations) are measured via `seppia validate` against unquantized `BF16` ([docs/sealkv.md](docs/sealkv.md)); `1M` footprint, `32/32` high-entropy needle recall, and `4K → 1M` `DFlash2` acceptance are measured on `Qwen4-35B-A3B`.*</sub>
+
+- **Why `Qwen4-35B-A3B + seal42` stays virtually lossless**: **`30 / 40` (`75%`) Gated DeltaNet (`GDN`) layers** remain in uncompressed `FP32` (`62.81 MiB` fixed); every full-attention head keeps an uncompressed **`128`-token `BF16` prefix sink + `240`-token effective `BF16` recent ring** (`7.50 MiB`); `1M`-token coarse retrieval runs on an independent **`FP8` `QSA` indexer (`0.31 GiB`)**; and only the `10` interior QSA layers seal `4-bit K / 2-bit V` residuals after `128`-dim Walsh-Hadamard outlier rotation and `16`-token `FP32` block-mean subtraction.
+- **When to use `--quant kv=seal4`**: For verbatim copying of huge incompressible random Base64 or ciphertext blobs, pass `--quant kv=seal4` (`4-bit K / 4-bit V`, `5.52 GiB` KV [`5.51 GiB` sealed pool] / **`5.83 GiB` incl. `0.31 GiB` FP8 QSA** at `1M` tokens, reducing `Mean KL` `3.3×` further to **`0.001062` nats**).
+
+### 4. Consumer `24 GB RTX 4090 / RTX 3090` × `Qwen4-35B-A3B` (`UD-IQ4_XS`, `--embed-host`, `llm-serving-bench v3.3`)
 
 | GPU (`24 GiB`) | Mode (`--drafter`) | KV Format | Peak VRAM | `mt_bench` | `translation` | `code` (HumanEval) | `math_reasoning` |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
