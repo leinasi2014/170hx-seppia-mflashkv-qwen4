@@ -1,54 +1,399 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/seppia-banner-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/seppia-banner-light.png">
-    <img alt="170hx-seppia-mflashkv-qwen4: Pure C++20/CUDA 12.8 Million-Token LLM Inference Engine" src="docs/assets/seppia-banner-dark.png" width="100%">
-  </picture>
-</p>
-
-<h1 align="center">170hx-seppia-mflashkv-qwen4</h1>
+<h1 align="center">170HX-Seppia-MFlashKV-Qwen4</h1>
 
 <h4 align="center">
-Pure C++20 / CUDA 12.8 Million-Token LLM Inference Engine<br>
-<code>SM80</code> 64 GB <code>CMP 170HX</code> / <code>A100</code> &amp; <code>SM86/89/120</code> · <code>MFlashKV</code> / <code>SealKV</code> Sub-Byte KV Tiering · Dynamic Continuous Batching <code>1..8</code> · Multi-GPU <code>PP=2</code> / <code>TP=2</code> · <code>Qwen4-35B-A3B</code> Speculative Serving
+面向 <code>NVIDIA CMP 170HX 64GB</code> / <code>A100</code> (<code>SM80</code>) 的纯 C++20 / CUDA 12.8 百万上下文 <code>Qwen4-35B-A3B</code> 生产推理引擎<br>
+<code>SealKV (seal42)</code> + <code>MFlashKV (QSA)</code> 亚字节 KV 压缩 · <code>O_DIRECT</code> <code>2 × 8 MiB</code> 锁页双缓冲 NVMe 三级 KV 存储 · <code>DFlash2</code> <code>BF16</code> 投机解码 · <code>1..8</code> 动态连续批处理 · <code>seppia-router</code> 多卡前缀亲和集群
 </h4>
 
 <p align="center">
-  <a href="#flagship-capabilities"><b>Capabilities</b></a> ·
-  <a href="#中文速览-chinese-quick-overview"><b>中文速览</b></a> ·
-  <a href="#quickstart"><b>Quickstart</b></a> ·
-  <a href="#cli-flags--environment-reference"><b>CLI Flags</b></a> ·
-  <a href="#benchmarks-overview"><b>Benchmarks</b></a> ·
-  <a href="docs/ARCHITECTURE.md"><b>Architecture</b></a> ·
-  <a href="docs/BENCHMARKS.md"><b>Full Dossier</b></a> ·
-  <a href="#dual-license--provenance"><b>License</b></a>
+  <a href="#核心架构与生产实测亮点"><b>架构亮点</b></a> ·
+  <a href="#1-精确模型与权重清单防乱码黄金组合--sha-256-校验"><b>黄金模型清单</b></a> ·
+  <a href="#2-编译安装说明seppia-cuda-引擎--seppia-router-前缀亲和路由"><b>编译安装</b></a> ·
+  <a href="#3-完整启动参数与认知补丁配置单卡直跑--3-卡集群-systemd-生产模板"><b>启动与集群配置</b></a> ·
+  <a href="#4-官方双模采样参数与客户端接入codex-desktop--openai-sdk"><b>采样与客户端接入</b></a> ·
+  <a href="#5-seal42-精度对比与-3--cmp-170hx-64gb-实测性能基准"><b>精度与性能基准</b></a> ·
+  <a href="docs/ARCHITECTURE.md"><b>架构白皮书</b></a> ·
+  <a href="docs/BENCHMARKS.md"><b>完整评测档案</b></a>
 </p>
 
 ---
 
-## Flagship Capabilities
+## 核心架构与生产实测亮点
 
-`170hx-seppia-mflashkv-qwen4` extends the bare-metal `seppia` C++20/CUDA engine (`#include <seppia/...>`, CLI binary `seppia`) into a production-grade million-token and multi-agent serving stack spanning **64 GB Ampere `SM80` (`NVIDIA CMP 170HX` / `A100`)**, **24 GB consumer GPUs (`RTX 3090` `sm_86`, `RTX 4090` `sm_89`)**, and **Blackwell (`RTX 5090` / `RTX PRO 6000` `sm_120a`)**:
+**`170HX-Seppia-MFlashKV-Qwen4`** 是纯 C++20 / CUDA 12.8 原生零 Python 依赖的百万上下文推理与多 Agent 并发服务栈（单二进制 `seppia` + 零外部依赖 Go 前缀亲和路由器 `seppia-router`），专为 **`NVIDIA CMP 170HX 64GB` (`GA100 SM80`)** 多卡无 NVLink 服务器打造：
 
-- **Pure C++20 / CUDA 12.8, Zero Python**: Single native binary (`seppia`) with zero external runtime dependencies, strict 6-layer acyclic DAG (`core → kernels → nn → models → engine → serve → cli`), zero hot-loop `cudaMalloc`/`cudaDeviceSynchronize` enforced in CI by `scripts/perf_lint.py --strict`, and **`0` register spills (`0 B` stack frame, `0` `STL`, `0` `LDL`)** audited across **`16,884` kernel instantiations** (`14.1M` SASS instructions) on `sm_80`, `sm_86`, `sm_89`, and `sm_120`.
-- **`1M–2M` Context on a Single `64 GB CMP 170HX` (`SM80`) or `24 GB RTX 4090 / 3090`**: Clean-room `MFlashKV`-inspired 1-bit QSA block-union multi-wave unpack + trellis-coded [SealKV](docs/sealkv.md) (`seal42` 4-bit K / 2-bit V CPTC `L=10` Viterbi trellis) packs **`1M` KV tokens into `4.26 GiB`** (`4.57 GiB` including FP8 QSA index). On a single `64 GB CMP 170HX` running **`Qwen4-35B-A3B-Q8_0` + `DFlash2`**, `seppia` sustains **`333.3 tok/s` decode at `1,042,969` tokens** (`79.5%` retention from `4K → 1M` across a `256×` context jump!) and peaks at **`430.5 tok/s` (`16K` Code)** / **`8,783.9 tok/s` cold prefill** inside **`40.88 GiB` (`41,860 MiB`) flat peak VRAM** — while a `24 GB RTX 4090` (`UD-IQ4_XS`, `kv=seal2`, `--embed-host`) reaches **`704.1 tok/s`** (`math_reasoning`) / **`700.3 tok/s`** (`code`) and holds `1M` context in `23.0 GiB` VRAM.
-- **Dynamic Continuous Batching (`--max-batch 1..8`) for Multi-Agent Swarms**: Hybrid execution pairs weight-stationary INT8 `m16n8k32` batched Dense/HC/MoE/LmHead (`M_total <= 64`, streaming `35 GiB` weights **`1.0×` per verify step**) with per-lane isolated QSA/GQA/GDN/PLE sequence kernels and `{1, 2, 4, 8}` CUDA Graph bucketing (`0.0%` `B = 1` single-stream regression; `100%` token-exact across all 12 `L1` batch parity suites). On a single `CMP 170HX 64GB`, scaling `1 → 8` `64K` slots adds only **`+3.51 GiB` VRAM** (`~514 MiB/slot`), reaches **`238.7 tok/s` wall / `254.7 tok/s` decode** while cutting multi-agent `TTFT` **`4.02×–4.38×`** (`1,787 → 445 ms` at `C=4`; `3,841 → 876 ms` at `C=8`), forks a **`22,748`-token shared prefix in `40 ms` first-branch `TTFT`** (`14.76×` faster than cold via intra-GPU HBM2e `clone_slot_checkpoint`), and slashes interactive `TTFT` under a concurrent `55.7K`-token cold prefill by **`16.25×` (`7,028.6 ms → 432.6 ms`)** via **SRPF slice-reentrant prefill preemption** (`--prefill-slice`).
-- **3-Tier Direct-I/O KV Hierarchy & 5-Point NVMe SSD Write-Endurance Guardrails**: `L1 GPU VRAM ↔ L2 Pinned DDR4 HostRam ↔ L3 O_DIRECT / FILE_FLAG_NO_BUFFERING NVMe SSD` bypasses OS page caches so `200+ GB` NVMe KV swaps never evict Qwen4's host-mapped `20.5B` PLE n-gram table (`0.00 GiB` GPU VRAM). Verified on hardware at **`0 B/tok` runtime decode SSD I/O**, backed by per-slot `checkpoint_dirty` tracking, `HostRam` L2 dirty coalescing (`0 B` disk write on L2 hits), `--min-park-tokens 4096`, `--min-park-delta-tokens 4096` (`+0 B` disk write on `< 4,096`-token extensions via `disk.skipped_parks`), a `300 s` lazy read-`mtime` throttle (`0` inode journal writes on hot NVMe restores), and live `/v1/stats` byte/op counters.
-- **Multi-GPU (`PP=2` & `TP=2` PCIe P2P) + `tools/seppia-router` Go Prefix-Affinity Cluster Router**: Built for multi-card `CMP 170HX` / `A100` / `RTX 3090/4090` servers without NVLink (including PCIe Gen2/Gen3/Gen4 switches), pairing single-process `--devices 0,1 --parallel tp|pp` with a standalone zero-dependency Go 1.21+ prefix-affinity HTTP/SSE cluster router ([tools/seppia-router/README.md](tools/seppia-router/README.md)).
-- **Full Agentic API Compatibility**: Native OpenAI `/v1/chat/completions`, stateful `/v1/responses` (`previous_response_id`), Anthropic `/v1/messages` & `/v1/messages/count_tokens`, on-policy Token-In-Token-Out (`TITO`) `DriftMap`, Qwen4 dual-mode thinking/non-thinking sampling defaults, `--append-system-file`, and an embedded offline Web UI.
+- **纯 C++20 / CUDA 12.8 零寄存器溢出底座**：严格遵循 6 层无环依赖（`core → kernels → nn → models → engine → serve → cli`），热路径 **0** `cudaMalloc` / **0** `cudaDeviceSynchronize`（由 `scripts/perf_lint.py --strict` CI 门禁强制拦截），跨 **`16,884` 个编译算子实例**（`14.1M` 条 SASS 指令）完成 `cuobjdump` 静态审计，达成 **`0 B` 栈帧、`0` `STL`、`0` `LDL` 零寄存器溢出**。
+- **单卡 `64GB CMP 170HX` 跑满 `1M` (`1,048,576`) 上下文 (`4.64 GiB` 全序列状态)**：融合 **`SealKV` (`seal42` 4-bit K / 2-bit V `L=10` 维特比格型量化，10 层主 KV 仅 `4.26 GiB`)** 与 **`MFlashKV` (`QSA` 4:1 `FP8` 稀疏块检索 + `256 MiB` 8 波次 `1`-bit 稀疏并集按需解包)**，加上 30 层 `FP32` GDN 线性状态（恒定 `62.81 MiB`）与 `7.50 MiB` `BF16` Sink/滑窗，**`1M` 完整序列状态仅占 `4.64 GiB`（纯 KV + QSA 索引 `4.58 GiB`）**。单卡运行 `Qwen4-35B-A3B-Uncensored-Q8_0` + `DFlash2`（`20.5B` PLE 词表宿主机 `mmap` `0.00 GiB` 显存），`16K` 代码解码峰值 **`430.5 tok/s`**（冷预填充 **`8,783.9 tok/s`**），在 **`1,042,969` token** 百万深度下仍稳定输出 **`333.3 tok/s`**（相比 `4K` 保持 **`79.5%`** 速度），峰值显存恒定 **`40.88 GiB` (`41,860 MiB`)**，留有 **`23.12 GiB`** HBM2e 空闲余量。
+- **`O_DIRECT` `2 × 8 MiB` 锁页双缓冲 NVMe SSD 三级 KV 存储（`1.94–2.76 GB/s` 恢复 + 5 重 SSD 寿命保护）**：`L1 GPU VRAM ↔ L2 Pinned DDR4 HostRam ↔ L3 O_DIRECT NVMe SSD` 通过 `2 × 8 MiB` 锁页双缓冲流式异步 DMA 换入换出，实测 NVMe 冷会话恢复吞吐达 **`1.94–2.76 GB/s`**（完全绕过 Linux 页缓存，`200+ GB` KV 换入换出绝不挤出宿主机 `30 GiB` DDR4 中 `mmap` 驻留的 `20.5B` PLE 词表）。配合 `checkpoint_dirty` 脏位追踪、`HostRam` L2 脏页合并、`--min-park-tokens 4096`、`--min-park-delta-tokens 4096` 与 `300 s` 惰性 `mtime` 节流，真机实测解码期 **`0 B/tok`** SSD 写入。
+- **动态连续批处理 (`--max-batch 1..8`) + `40 ms` HBM2e 前缀分叉 + `16.25×` SRPF 切片抢占 + 3 卡前缀亲和集群**：权重驻留 INT8 `m16n8k32` 批算子每步仅流式读取 `1.0×` 权重，`{1, 2, 4, 8}` CUDA Graph 分桶在 `B=1` 单流下 **0.0% 性能回退**；单卡扩至 `8 × 64K` 并发槽仅增 **`+3.51 GiB`** 显存（`~514 MiB/槽`），`C=8` 多 Agent `TTFT` 缩短 **`4.38×`**（`3,841 → 876 ms`）；`22.7K` 共享仓库前缀 4 路显存内 `clone_slot_checkpoint` 首分支 **`TTFT` 仅 `40 ms`**（提速 `14.76×`）；SRPF 切片可重入预填充（`--prefill-slice`）在后台 `55.7K` 冷预填充期间将前台交互请求 `TTFT` 从 `7,028.6 ms` 压至 **`432.6 ms`（提速 `16.25×`）**。在 **`3 × CMP 170HX 64GB`** 线上集群（`seppia-router` `:8099`）上，多轮 `vram_hot` 命中 **`TTFT` 仅 `0.035 s` (`35 ms`)**，`ssd_parked` 恢复后解码峰值达 **`465.6 tok/s`**。
+- **全协议 Agent 原生兼容**：单端口同时支持 OpenAI `/v1/chat/completions`、有状态 `/v1/responses`（`previous_response_id` 会话链）、Anthropic `/v1/messages` & `/v1/messages/count_tokens`、零重分词漂移的 TITO `DriftMap`、Qwen4 双模自动采样以及内置离线 Web UI。
+
+<p align="center">
+  <img src="docs/assets/fig_cmp170hx_qwen4_1m_4domain.png" alt="NVIDIA CMP 170HX 64GB SM80 x Qwen4-35B-A3B-Q8_0 1K to 1M 4-Domain Benchmark" width="100%">
+  <br>
+  <sub><b>单张 <code>CMP 170HX 64GB</code> (<code>SM80</code>) <code>1K → 1M</code> (<code>1,043,726</code> tokens) 四领域实测</b>：<code>1,042,969</code> token 深度下保持 <code>333.3 tok/s</code> 代码解码（相比 <code>4K</code> 速度保持率 <code>79.5%</code>），<code>16K</code> 峰值解码 <code>430.5 tok/s</code>、冷预填充 <code>8,783.9 → 5,213.0 tok/s</code>，全程峰值显存恒定 <code>40.88 GiB</code>。</sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/fig_cmp170hx_qwen4_concurrency.png" alt="Dynamic Continuous Batching (Batch = 1..8) x Concurrency (C = 1..8), SRPF Preemption, 40 ms HBM2e Fork, and NVMe SSD Endurance on CMP 170HX 64GB" width="100%">
+  <br>
+  <sub><b>单张 <code>CMP 170HX 64GB</code> (<code>SM80</code>) 动态连续批处理 (<code>Batch = 1..8</code> × <code>Concurrency = 1..8</code>) 实测</b>：<code>C=8</code> 平均 <code>TTFT</code> 加速 <code>4.38×</code>（<code>3,841 → 876 ms</code>），单卡聚合解码窗口吞吐 <code>254.7 tok/s</code>（墙钟 <code>238.7 tok/s</code>），SRPF 长预填充抢占交互 <code>TTFT</code> 加速 <code>16.25×</code>（<code>7,028.6 → 432.6 ms</code>），<code>22.7K</code> 4 路 HBM2e 分叉首分支 <code>40 ms</code>，以及解码期 <code>0 B/tok</code> 5 重 NVMe 寿命保护。</sub>
+</p>
 
 ---
 
-## 中文速览 (Chinese Quick Overview)
+## 1. 精确模型与权重清单（防乱码黄金组合 + SHA-256 校验）
 
-**`170hx-seppia-mflashkv-qwen4`** 是纯 C++20 / CUDA 12.8 原生零 Python 依赖的百万上下文大模型推理引擎（单二进制 `seppia`，C++ 命名空间 `seppia`），专为 **`64 GB NVIDIA CMP 170HX` / `A100` (`SM80`)** 多卡无 NVLink 矿机/服务器与 **`24 GB RTX 3090 / 4090 / 5090` (`SM86/89/120`)** 消费级显卡打造：
+### 为什么这套权重组合在 `10,972+` 次生产请求中实现 `0` 乱码？
 
-1. **单卡 `64 GB CMP 170HX` 跑满 `1M` (`1,048,576`) `Qwen4-35B-A3B-Q8_0`**：净室融合 `MFlashKV` 1-bit QSA 稀疏并集多波次按需解包与 `SealKV` (`seal42` 4b K / 2b V 维特比格型量化，**`1M` 主 KV 仅占 `4.26 GiB`**），配合 `20.5B` PLE n-gram 词表主机 `mmap` 零显存驻留与 `DFlash2` 投机解码，`16K` 代码峰值达 **`430.5 tok/s`**（冷预填充 **`8,783.9 tok/s`**），在 **`1,042,969` token** 百万深度下仍保持 **`333.3 tok/s`** 解码（相比 `4K` 保持 **`79.5%`** 速度，峰值显存恒定 **`40.88 GiB`**，留有 `23.12 GiB` 余量）。
-2. **`1..8` 动态连续批处理 (`--max-batch 1..8`) + `40 ms` 显存内前缀分叉 + `16.25×` SRPF 切片抢占**：权重驻留 INT8 `m16n8k32` 批算子每步仅读 `1.0×` 权重，序列状态（QSA/GQA/30 层 GDN/PLE/`DFlash2`）严格按槽位隔离（`32/32` CPU 与 `38/38` GPU `L0/L1` 单测全绿，`B=2,4,8` 12 组批等价性 `100%` 逐 token 精确一致）。单张 `CMP 170HX 64GB` 从 `1` 槽扩至 `8 × 64K` 槽仅增 **`+3.51 GiB` 显存**（`~514 MiB/槽`），多 Agent 并发聚合吞吐达 **`238.7 tok/s`（解码窗口 `254.7 tok/s`）** 且 `TTFT` 缩短 **`4.02×–4.38×`**；`22.7K` 共享仓库前缀 4 路并发 HBM2e 分叉首分支 **`TTFT` 仅 `40 ms`**（比冷填充快 **`14.76×`**）；后台 `55.7K` 长文冷预填充期间插入交互短请求，通过 SRPF 切片抢占将 `TTFT` 从 `7,028.6 ms` 压至 **`432.6 ms`（提速 `16.25×`）**。
-3. **三级零页缓存污染 KV 存储与 5 重 NVMe 寿命保护（真机验证 `0 B/tok` 解码写盘）**：`L1 VRAM ↔ L2 DDR4 HostRam ↔ L3 O_DIRECT / NO_BUFFERING NVMe SSD` 彻底保护主机 `30 GiB` 内存中的 `20.5B` PLE 表不被页缓存挤出；实测验证解码期 **`0 B/tok`** SSD I/O、`HostRam` L2 脏页合并 `0 B` 落盘、`< 4096` token 增量写盘精准拦截（`disk.skipped_parks`）与 `300s` 惰性 `mtime` 节流（热恢复零 inode 元数据写）。
-4. **多卡与生态全兼容**：支持单进程 PCIe P2P `--parallel tp` / `--parallel pp`，附带零外部依赖的 Go 前缀亲和集群路由器 [`tools/seppia-router`](tools/seppia-router/README.md)，原生支持 OpenAI `/v1/chat/completions`、`/v1/responses`、Anthropic `/v1/messages` 与 TITO `DriftMap`。详尽硬件实测与算子寄存器审计见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)，系统架构见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+`Qwen4-35B-A3B` 采用 **4 流超连接 (`mHC`) + 30 层门控线性注意力 (`GDN`) + 10 层稀疏全注意力 (`QSA`) + 20.5B 3-gram 词表层 (`PLE`)** 的高动态混合架构。社区早期通用量化包与内置单层 MTP 头在长上下文或高并发多轮工具调用下极易因敏感门控截断而产生中英文夹杂、代码块崩坏或无限复读。本仓库锁定的生产黄金组合从根源上消除了所有精度退化点：
 
-### `seal42` vs 无损 `bf16` KV 缓存精度与显存对比
+1. **主干遵循 `ggml-org` 敏感张量全精度保护配方 (`OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF`)**：编译导出时剥离不稳定的内置 MTP 头（`--no-mtp` 纯净主干），将数值最敏感的 **4 流超连接混合矩阵 (`hc_*`)**、**门控 DeltaNet 衰减与更新门 (`ssm_alpha`、`ssm_beta`)** 以及 **Layer 1 空洞卷积 (`ple_conv1d`)** 全部保留为 **`BF16` 全精度**；同时将占参数大头但仅走宿主机只读 `mmap` 查表的 **`20.5B` N-gram `PLE` 表保持在 `Q8_0`**（`0.00 GiB` 显存占用）。
+2. **外挂独立 5 层 `BF16` 块扩散投机草稿模型 (`RadixArk/Qwen4-35B-A3B-Dflash2`)**：彻底弃用内置 MTP，改用独立训练的 5 层 **`BF16`** 非自回归块草稿器（`--drafter dflash2`，每轮单次前向并行生成 `7` 个候选 token，由主模型 `8`-wide CUDA Graph 严格按目标分布一次性校验接受），保证输出分布与非投机主模型 `100%` 数学等价，长程 `1M` 上下文零漂移、零乱码。
+
+### 标准生产权重清单与 SHA-256 校验表
+
+| 组件角色 | HuggingFace 仓库 | 精确文件名 | 体积 | 精度 / 适用显卡 | SHA-256 完整校验值 |
+| :--- | :--- | :--- | ---: | :--- | :--- |
+| **主模型（`64GB` 显卡主力）** | [`OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF) | `Qwen4-35B-A3B-Uncensored-Q8_0.gguf` | `59.4 GB` | `Q8_0` 主干+PLE / `BF16` 敏感层<br>(`CMP 170HX 64GB` / `A100 80GB`) | `5bfd1e957ebb901c1737ba6253f1fa1aa4bf1047355a06c4903d48028eb3580f` |
+| **多模态视觉投影 (`--mmproj`)** | [`OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF) | `mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf` | `903 MB` | `BF16` 原生 ViT + 3D M-RoPE | `b655d0bee61dd8c7832840d775fc184bf264d606412f1bf19967b5fd2416fead` |
+| **投机草稿模型 (`--drafter dflash2`)** | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | `model.safetensors` *(含同目录 `config.json`)* | `790 MB` | `BF16` 5 层块扩散草稿器 | `50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d` |
+
+> **同源低显存显卡备选（同一 `OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF` 仓库、同样保留 `hc_*` / `ssm_*` / `ple_conv1d` `BF16` 保护）**：
+> - **`48GB` 显卡（如 `RTX 6000 Ada` / `A40` / `L40S`）**：选用同仓库 **`Q6_K`**（约 `51.0 GB`，其中 `20.5B` PLE 仍走宿主机 `mmap` 零显存驻留）；
+> - **`32GB` 显卡（如 `RTX 5090 32GB` / `V100 32GB`）**：选用同仓库带 `imatrix` 重要性矩阵校准的 **`Q4_K_M`**（约 `36.0 GB`），或搭配 `--embed-host` 进一步释放约 `970 MiB` 词嵌入显存。
+
+### 一键下载与 SHA-256 完整性核验命令
+
+```bash
+mkdir -p /data/models/qwen4 && cd /data/models/qwen4
+
+# 1. 下载 Q8_0 主模型 + BF16 视觉投影器
+hf download OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF \
+  Qwen4-35B-A3B-Uncensored-Q8_0.gguf \
+  mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf \
+  --local-dir /data/models/qwen4
+
+# 2. 下载 BF16 独立 5 层 DFlash2 投机草稿器（含 model.safetensors 与 config.json）
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 \
+  --local-dir /data/models/qwen4/Qwen4-35B-A3B-Dflash2
+
+# 3. 强校验全部三个核心权重文件的 SHA-256（必须全部输出 OK）
+sha256sum -c <<'EOF'
+5bfd1e957ebb901c1737ba6253f1fa1aa4bf1047355a06c4903d48028eb3580f  /data/models/qwen4/Qwen4-35B-A3B-Uncensored-Q8_0.gguf
+b655d0bee61dd8c7832840d775fc184bf264d606412f1bf19967b5fd2416fead  /data/models/qwen4/mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf
+50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d  /data/models/qwen4/Qwen4-35B-A3B-Dflash2/model.safetensors
+EOF
+```
+
+---
+
+## 2. 编译安装说明（Seppia CUDA 引擎 + `seppia-router` 前缀亲和路由）
+
+### 环境依赖
+
+- **构建工具与编译器**：`CMake >= 3.28`、`Ninja`、支持 C++20 的编译器（Linux `GCC 13+`，Windows `MSVC 2022`）
+- **CUDA 工具链**：**`CUDA Toolkit 12.8+`**（`sm_80` / `sm_86` / `sm_89` 兼容 `12.4+`；Blackwell `sm_120a` 需 `12.8+`）
+- **集群路由器（多卡可选）**：**`Go >= 1.21`**（仅使用 Go 标准库，零第三方依赖）
+
+### 编译 `seppia` CUDA 推理引擎与 `seppia-router`
+
+所有编译架构预设均已固化在 [`CMakePresets.json`](CMakePresets.json) 中：
+
+```bash
+git clone https://github.com/leinasi2014/170hx-seppia-mflashkv-qwen4.git
+cd 170hx-seppia-mflashkv-qwen4
+
+# [主力推荐] NVIDIA CMP 170HX 64GB / A100 专属单架构极速编译 (CMAKE_CUDA_ARCHITECTURES=80)
+cmake --preset sm80 && cmake --build --preset sm80 -j
+# 产物路径: ./build/sm80/seppia
+
+# [其他显卡架构可选预设]
+# RTX 30 / 40 / 50 组合构建 (sm_86;89;120):
+#   cmake --preset dev && cmake --build --preset dev -j
+# 单架构构建: sm86 (RTX 30系) / sm89 (RTX 40系) / sm120 (RTX 50系 Blackwell)
+# 全架构便携发行版 fatbin (sm_80;86;89;120，关闭测试目标):
+#   cmake --preset release && cmake --build --preset release -j
+
+# 编译零依赖 Go 多卡前缀亲和路由器 (位于 tools/seppia-router)
+(cd tools/seppia-router && go test ./... && go build -trimpath -ldflags="-s -w" -o ../../build/seppia-router .)
+
+# 可选：静态热路径性能门禁与零 GPU 主机单元测试校验
+python3 scripts/perf_lint.py --strict
+cmake --workflow --preset cpu-tests
+
+# 安装二进制与认知协议补丁到系统标准生产目录
+sudo install -m 0755 ./build/sm80/seppia /usr/local/bin/seppia
+sudo install -m 0755 ./build/seppia-router /usr/local/bin/seppia-router
+sudo install -d -m 0755 /etc/seppia
+sudo install -m 0644 ./configs/qwen4-cognitive-patch.txt /etc/seppia/qwen4-cognitive-patch.txt
+```
+
+---
+
+## 3. 完整启动参数与认知补丁配置（单卡直跑 & 3 卡集群 `systemd` 生产模板）
+
+### 3.1 服务端认知协议补丁（[`configs/qwen4-cognitive-patch.txt`](configs/qwen4-cognitive-patch.txt)）
+
+仓库已在 [`configs/qwen4-cognitive-patch.txt`](configs/qwen4-cognitive-patch.txt) 内置线上验证的精简认知协议补丁。通过 `--append-system-file` 在服务端统一挂载至 `messages[0]` 尾部，可在彻底抑制 `<think>` 内“逐行默写全文草稿”与大日志反刍膨胀的同时，保证同一会话跨轮次拥有 **`100%` 恒定的前缀哈希**（稳命 `reuse=extend` `35 ms` TTFT；客户端请勿重复注入同类协议，单次请求如需临时跳过可携带请求头 `X-Seppia-No-System-Patch: 1`）：
+
+```xml
+<cognitive_protocol>
+- Think decisively, never ghost-draft: Use internal reasoning strictly for key decisions, edge cases, and root causes. Once a next step is clear, act or respond immediately—never draft full files line-by-line or loop over minor wording choices in thought.
+- Triage large inputs: When given long logs, files, or context, extract only task-relevant signals and anomalies instead of mentally summarizing the whole dump.
+- Parallelize & pivot fast: Batch independent read/search tool calls in one turn. If an approach or command fails twice consecutively, stop retrying it—verify assumptions, switch strategy, or report the blocker.
+- Ground contracts & fail closed: Never guess unseen APIs, fields, or return types. Enforce fail-closed handling on missing/invalid/unauthorized states and verify upstream caller contracts.
+- Direct clarity: Keep your direct, zero-fluff tone, surface critical ambiguities explicitly, and always reply in the user's language.
+</cognitive_protocol>
+```
+
+### 3.2 单卡 `64GB CMP 170HX` 直跑生产命令
+
+以下命令的所有标志均与 [`src/cli/args.cpp`](src/cli/args.cpp) 和 [`src/cli/serve.cpp`](src/cli/serve.cpp) 逐行严格对齐：
+
+```bash
+mkdir -p /data/seppia-kv/gpu0
+
+/usr/local/bin/seppia serve /data/models/qwen4/Qwen4-35B-A3B-Uncensored-Q8_0.gguf \
+  --model-id qwen4-35b-a3b \
+  --mmproj /data/models/qwen4/mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf \
+  --max-image-tokens 262144 \
+  --max-images 64 \
+  --drafter dflash2 \
+  --drafter-path /data/models/qwen4/Qwen4-35B-A3B-Dflash2 \
+  --draft-tokens 7 \
+  --min-confidence 0.80 \
+  --quant kv=seal42 \
+  --ctx 1048576 \
+  --prefill-chunk 2048 \
+  --prefill-slice 4096 \
+  --kv-host-budget auto \
+  --kv-disk-dir /data/seppia-kv/gpu0 \
+  --kv-disk-budget 50G \
+  --min-park-tokens 4096 \
+  --min-park-delta-tokens 4096 \
+  --append-system-file ./configs/qwen4-cognitive-patch.txt \
+  --max-batch 4 \
+  --max-queue 7 \
+  --request-timeout 600 \
+  --host 0.0.0.0 \
+  --port 18090
+```
+
+> **单卡与小内存多卡调优提示**：
+> - **单卡多 Agent 并发 vs 多卡单流极致低延迟**：单卡独立对外服务时推荐 `--max-batch 4`（`64GB` 显存可同时驻留 **`4 × 1M` 满配百万上下文槽位**，总显存约 `55.3 GiB`；若 `--ctx 65536` 则可开满 `--max-batch 8`，总显存仅 `40.7 GiB`）。在下方 3 卡 `seppia-router` 集群模式下，推荐每卡设为 `--max-batch 1` 跑满单流极致速度，由路由器按会话前缀在 3 张物理 GPU 间零锁并发分发。
+> - **宿主机内存保护 (`--kv-host-budget`)**：若宿主机物理内存为 `30–32 GiB` 且同时运行 3 卡实例，由于 `20.5B` `Q8_0` PLE 词表需占用约 `21.8 GiB` 共享只读 `mmap` 页缓存，请将每卡设为 **`--kv-host-budget off`**，直接由 `O_DIRECT` `2 × 8 MiB` 锁页双缓冲 NVMe SSD 层接管 KV 换出，可确保宿主机常驻空闲内存 `>= 18 GiB`、PLE 零缺页抖动；若宿主机内存 `>= 64 GiB`，保持 `--kv-host-budget auto`（或显式如 `8G`）即可启用 L2 DDR4 脏页合并。
+
+### 3.3 3 卡 `CMP 170HX 64GB` 前缀亲和集群 `systemd` 生产模板
+
+在无 NVLink（甚至 PCIe Gen2/Gen3 矿机底板）的 3 卡 `CMP 170HX 64GB` 服务器上，每张 GPU 独立绑定回环端口 `127.0.0.1:18090..18092` 与独立 NVMe KV 目录，前端由 `seppia-router` 统一监听 `0.0.0.0:8099`。
+
+#### (1) 单卡 Worker 模板单元：`/etc/systemd/system/seppia-qwen4-gpu@.service`
+
+```ini
+[Unit]
+Description=Seppia Qwen4-35B-A3B 1M Worker on GPU %i
+After=network.target
+
+[Service]
+Type=simple
+User=root
+Environment="CUDA_VISIBLE_DEVICES=%i"
+ExecStartPre=/usr/bin/install -d -m 0755 /data/seppia-kv/gpu%i
+ExecStart=/usr/local/bin/seppia serve /data/models/qwen4/Qwen4-35B-A3B-Uncensored-Q8_0.gguf \
+  --device 0 \
+  --model-id qwen4-35b-a3b \
+  --mmproj /data/models/qwen4/mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf \
+  --max-image-tokens 262144 \
+  --max-images 64 \
+  --drafter dflash2 \
+  --drafter-path /data/models/qwen4/Qwen4-35B-A3B-Dflash2 \
+  --draft-tokens 7 \
+  --min-confidence 0.80 \
+  --quant kv=seal42 \
+  --ctx 1048576 \
+  --prefill-chunk 2048 \
+  --prefill-slice 4096 \
+  --kv-host-budget off \
+  --kv-disk-dir /data/seppia-kv/gpu%i \
+  --kv-disk-budget 50G \
+  --min-park-tokens 4096 \
+  --min-park-delta-tokens 4096 \
+  --append-system-file /etc/seppia/qwen4-cognitive-patch.txt \
+  --max-batch 1 \
+  --max-queue 7 \
+  --request-timeout 600 \
+  --host 127.0.0.1 \
+  --port 1809%i
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target
+```
+
+#### (2) 前缀亲和集群路由单元：`/etc/systemd/system/seppia-router.service`
+
+所有参数均与 [`tools/seppia-router/main.go`](tools/seppia-router/main.go) 严格对齐（注意 `--backends` 采用 `name=url` 键值格式）：
+
+```ini
+[Unit]
+Description=Seppia Multi-GPU Prefix-Affinity HTTP/SSE Router (:8099)
+After=network.target seppia-qwen4-gpu@0.service seppia-qwen4-gpu@1.service seppia-qwen4-gpu@2.service
+Wants=seppia-qwen4-gpu@0.service seppia-qwen4-gpu@1.service seppia-qwen4-gpu@2.service
+
+[Service]
+Type=simple
+User=root
+ExecStartPre=/usr/bin/install -d -m 0755 /var/lib/seppia-router
+ExecStart=/usr/local/bin/seppia-router \
+  --listen 0.0.0.0:8099 \
+  --backends gpu0=http://127.0.0.1:18090,gpu1=http://127.0.0.1:18091,gpu2=http://127.0.0.1:18092 \
+  --state-file /var/lib/seppia-router/affinity.json \
+  --short-spill-tokens 8192 \
+  --long-affinity-tokens 16384 \
+  --max-affinity-queue 2 \
+  --max-concurrent-ssd-restores 2 \
+  --max-body-mb 256 \
+  --health-interval 1s \
+  --request-timeout 0
+Restart=always
+RestartSec=2
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+```
+
+#### (3) 启动集群与健康巡检
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now seppia-qwen4-gpu@0 seppia-qwen4-gpu@1 seppia-qwen4-gpu@2 seppia-router
+
+# 核验 3 卡健康状态、路由命中率与 NVMe 写入寿命计数器
+curl -s http://127.0.0.1:8099/health | jq .
+curl -s http://127.0.0.1:8099/v1/stats | jq '{router: .router, gpu0_parking: .workers.gpu0.parking}'
+```
+
+> **单进程双卡并行补充**：若需将超大单请求跨两张 PCIe 显卡协同切分计算，`seppia` 亦原生支持无 NCCL 的 PCIe P2P 张量并行或流水线并行：`seppia serve ... --devices 0,1 --parallel tp`（或 `--parallel pp`）。
+
+### 3.4 完整 CLI 参数与引擎内部精度保护参考表
+
+#### A. `seppia serve` 核心命令行参数参考（[`src/cli/args.cpp`](src/cli/args.cpp) / [`src/cli/serve.cpp`](src/cli/serve.cpp)）
+
+| CLI 参数 | 对应环境变量 | 代码默认值 | 黄金生产设定与作用说明 |
+| :--- | :--- | :--- | :--- |
+| `MODEL` *(位置参数)* | `SEPPIA_MODEL` | *(必填)* | 主模型 `.gguf` 文件路径（或 Safetensors 目录） |
+| `--ctx N\|auto[:CAP]` | `SEPPIA_CTX` | `auto` (`512000`) | **`1048576`**（单槽位 `1M` 百万上下文上限；亦支持 `2097152` 即 `2M`） |
+| `--quant kv=FMT[,...]` | `SEPPIA_KV` / `SEPPIA_DENSE` | profile `auto` | **`kv=seal42`**（4-bit K / 2-bit V `L=10` 维特比格型量化；密文逐字复读场景可选 `kv=seal4`） |
+| `--drafter KIND` | `SEPPIA_DRAFTER` | profile `auto` | **`dflash2`**（启用外挂 5 层 `BF16` 块扩散投机草稿器；支持 `none,dflash2,mtp,dspark,suffix,hybrid`） |
+| `--drafter-path PATH` | `SEPPIA_DRAFTER_PATH` | — | 指向 `RadixArk/Qwen4-35B-A3B-Dflash2` 目录 |
+| `--draft-tokens N` | `SEPPIA_DRAFT_TOKENS` | `7` | **`7`**（每轮投机提议 token 数 `[1..16]`，匹配 `m_stride = 8` 宽度的主模型校验 CUDA Graph） |
+| `--min-confidence F` | `SEPPIA_MIN_CONFIDENCE` | `0.80` | **`0.80`**（草稿 token 最小置信度截断阈值 `[0, 1]`） |
+| `--prefill-chunk N` | `SEPPIA_PREFILL_CHUNK` | `2048` (`auto`) | **`2048`**（内部 FlashAttention / cuBLASLt 预填充分块大小） |
+| `--prefill-slice N` | `SEPPIA_PREFILL_SLICE` | `4096` | **`4096`**（SRPF 可重入预填充时间片 `>= 256`，长文预填充期间自动穿插活跃解码轮次与短请求） |
+| `--mmproj PATH` | `SEPPIA_VISION_PATH` | — | 指向 `mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf`（`--vision-path` 的等价别名） |
+| `--image-max-tokens N` | — | `4096` | 单张输入图像最大视觉 tile token 上限（范围 `[1..10609]`，`40×40` 像素/tile） |
+| `--max-image-tokens N` | — | `32768` | **`262144`**（单次多图请求跨所有图像允许的总视觉 token 上限） |
+| `--max-images N` | — | `16` | **`64`**（单次请求最大附图张数，超出部分自动附注裁剪而不报错中断） |
+| `--kv-host-budget SPEC` | `SEPPIA_KV_HOST_BUDGET` | `auto` | **`off`（`30G` 内存 3 卡主机保 PLE）或 `auto` / `8G`（大内存主机）**：L2 锁页 DDR4 KV 缓存池预算 |
+| `--kv-disk-dir DIR` | `SEPPIA_KV_DISK_DIR` | disabled | **`/data/seppia-kv/gpuN`**：L3 `O_DIRECT` NVMe SSD `.kv` 快照持久化目录（每卡独立目录） |
+| `--kv-disk-budget SIZE` | `SEPPIA_KV_DISK_BUDGET` | 无上限 | **`50G`–`80G`**：单卡 NVMe KV 快照池容量上限，超限按 LRU 自动淘汰旧 `.kv` |
+| `--min-park-tokens N` | `SEPPIA_MIN_PARK_TOKENS` | `4096` | **`4096`**：触发 L2/L3 KV 换出驻留的最小序列长度（短于 4K 直接重算比刷盘更快且零写盘） |
+| `--min-park-delta-tokens N` | `SEPPIA_MIN_PARK_DELTA_TOKENS` | `4096` | **`4096`**：覆盖磁盘已有前缀快照所需的最小新增 token 数（拦截短对话增量重复刷盘，保护 SSD 寿命） |
+| `--append-system-file PATH` | `SEPPIA_APPEND_SYSTEM_FILE` | — | **`configs/qwen4-cognitive-patch.txt`**：服务端统一注入 UTF-8 系统认知补丁（上限 `1 MiB`） |
+| `--model-id NAME` | — | 自动推导 | **`qwen4-35b-a3b`**：`/v1/models` 与响应体对外暴露的标准模型 ID |
+| `--max-batch N` | `SEPPIA_MAX_BATCH` | `1` | **`1`（多卡路由每卡单流）或 `4..8`（单卡多 Agent 批处理）**：并发驻留 GPU 槽位数 `[1..8]` |
+| `--max-queue N` | — | `4` | **`7`**：GPU 活跃槽位满载后允许排队的等待 HTTP 请求数（3 卡集群合计 `3 × 7 = 21` 队列深度） |
+| `--request-timeout SEC` | — | `0` (无限制) | **`600`**：含排队等待在内的单请求超时秒数（`0` 表示不限时） |
+| `--embed-host` / `--ple-path` | `SEPPIA_EMBED_HOST` / `SEPPIA_PLE_PATH` | 自动按需 | `24GB/32GB` 小显存卡可用 `--embed-host` 将 `BF16` Embedding 放主机内存；分片 PLE 可显式指定 `--ple-path` |
+
+#### B. 引擎内部自动生效的精度保护与零显存/零页缓存污染机制（无需额外传参）
+
+| 内部子系统 | 硬编码精度与架构不变量 | 工程收益 |
+| :--- | :--- | :--- |
+| **`30` 层 `GDN` 线性记忆层** | 全程 **`FP32` 递归状态 `[32, 128, 128]`** + `conv1d` 状态（30 层固定 **`62.81 MiB`**），GGUF 内 `hc_*`、`ssm_alpha`、`ssm_beta` 保持 **`BF16`** | 全模型 `75%` 层无任何 KV 量化误差，随上下文增长显存严格 $O(1)$ 恒定 |
+| **`10` 层全注意力 (`SealKV` + `QSA`)** | ① `SealKV` 首部 **`128` token Prefix Sink + 最近 `240` token 环形尾窗**（`256` 槽）保持 **`BF16` 无损（固定 `7.50 MiB`）**，中段采用 `128` 维沃尔什-阿达玛旋转消峰 + `16`-token `FP32` 均值剥离 + `seal42` 编码；<br>② `QSA` `4:1` `FP8` 稀疏索引器（`1M` 仅 `0.31 GiB`）常驻保护首部 **4 个 Sink 块**与尾部 **32..63 token 动态滑窗**，中段精准召回 Top-512 块（`2,048` 活跃 token） | `1M` 主 KV 从 `20.00 GiB` 压至 **`4.26 GiB`**（全序列总状态 **`4.64 GiB`**），贪婪 Top-1 一致率 `100.00%` |
+| **`DFlash2` 5 层草稿器** | `draft::Settings::weight_format` 默认 **`BF16` 全精度加载**（`790 MB`），多槽位独立 `SlotState` 隔离 | 彻底告别内置 MTP 退化，代码与数学推理投机接受率稳定高企 |
+| **`20.5B` N-gram `PLE` 词表** | 宿主机只读 **`mmap` 零显存驻留 (`0.00 GiB` VRAM)**；GPU 权重上传完毕后自动对非 PLE 页调用 `MADV_DONTNEED` 释放内存，后台预触线程 + 双缓冲锁页环与 Layer 0 计算异步重叠 | 单张 `64GB` 卡在 `1M` 满上下文下仍余 `23.12 GiB` 空闲显存 |
+| **`O_DIRECT` 双缓冲 NVMe KV** | `tier::CudaDisk` 采用 **`2 × 8 MiB` 锁页双缓冲 (`PinnedHost`)** + Linux `O_DIRECT` / `POSIX_FADV_DONTNEED`（Windows `FILE_FLAG_NO_BUFFERING`）流式传输 | `1M` 快照（`4.63–4.64 GiB`）实测恢复速度 **`1.94–2.76 GB/s`**，宿主机页缓存零污染 |
+
+---
+
+## 4. 官方双模采样参数与客户端接入（Codex Desktop / OpenAI SDK）
+
+### 4.1 Qwen4 官方双模自动采样参数（引擎已内置自动切换）
+
+`seppia serve`（[`src/serve/openai.cpp`](src/serve/openai.cpp) `sampling_defaults_for_model`）在识别到 `Qwen4` 架构后，会根据请求是否开启思考模式（默认开启思考；传 `enable_thinking: false` 或 `reasoning_effort: "none"` 切换非思考模式），在客户端未显式覆盖采样参数时**自动套用对应的官方最佳双模采样超参**：
+
+| 采样模式 | 触发条件 | `temperature` | `top_p` | `top_k` | `min_p` | `presence_penalty` | `repetition_penalty` | 适用场景 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Thinking ON（思考模式）** | 默认启用，或 `reasoning_effort: "low"\|"medium"\|"high"` | **`1.0`** | **`0.95`** | **`20`** | **`0.0`** | **`0.0`** | **`1.0`** | 复杂代码工程、架构推演、多步工具调用与根因排障 |
+| **Thinking OFF（非思考直答）** | `reasoning_effort: "none"` 或 `chat_template_kwargs.enable_thinking: false` | **`0.7`** | **`0.80`** | **`20`** | **`0.0`** | **`1.5`** | **`1.0`** | 低延迟直接问答、高吞吐结构化 JSON 提取、长文精确检索 |
+
+> **重要提示**：客户端接入 Thinking 模式时，**请勿盲目照搬旧模型的 `temperature = 0.0` 或 `0.2`**（低温会导致 Qwen4 长链 `<think>` 推理多样性坍缩或陷入局部循环），保持服务端默认或显式传 `temperature = 1.0, top_p = 0.95, top_k = 20` 即可获得最佳代码与推理质量。
+
+### 4.2 Codex Desktop / Codex CLI 标准接入配置 (`~/.codex/config.toml`)
+
+`seppia` 与 `seppia-router` 原生实现了有状态 OpenAI **`/v1/responses`** 协议（`seppia-router` 自动通过 `resp_pin` 将携带 `previous_response_id` 的续接请求硬钉死到持有对应内存会话链与热 KV 的物理 GPU 上）：
+
+```toml
+model_provider = "seppia-qwen4"
+model = "qwen4-35b-a3b"
+model_reasoning_effort = "high"
+
+[model_providers.seppia-qwen4]
+name = "Seppia Qwen4-35B-A3B 1M Cluster"
+base_url = "http://192.168.3.206:8099/v1"   # 单机本地直连可填 http://127.0.0.1:8099/v1 或 :18090/v1
+wire_api = "responses"
+env_key = "SEPPIA_API_KEY"                  # 本地免鉴权可导出任意非空值: export SEPPIA_API_KEY="local"
+```
+
+### 4.3 OpenAI Python SDK / `curl` 标准调用示例
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://127.0.0.1:8099/v1",
+    api_key="local",
+)
+
+# 1. Thinking ON（深度思考模式 + Responses API 有状态多轮续接，自动命中 vram_hot 35ms TTFT）
+resp1 = client.responses.create(
+    model="qwen4-35b-a3b",
+    reasoning={"effort": "high"},
+    input="审查高并发连接池的锁粒度边界，并给出无死锁重构方案。",
+)
+print(resp1.output_text)
+
+resp2 = client.responses.create(
+    model="qwen4-35b-a3b",
+    previous_response_id=resp1.id,
+    reasoning={"effort": "high"},
+    input="将上述方案实现为现代 C++20 RAII 类并附上边界单元测试。",
+)
+print(resp2.output_text)
+
+# 2. Thinking OFF（非思考直答模式，引擎自动切换至 temp=0.7, top_p=0.80, top_k=20, presence_penalty=1.5）
+fast = client.chat.completions.create(
+    model="qwen4-35b-a3b",
+    messages=[{"role": "user", "content": "将以下日志提取为包含 timestamp、level、error_code 的严格 JSON 数组。"}],
+    extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+)
+print(fast.choices[0].message.content)
+```
+
+---
+
+## 5. `seal42` 精度对比与 `3 × CMP 170HX 64GB` 实测性能基准
+
+完整测试平台硬件参数、复现脚本、`106` 波次 `O_DIRECT` NVMe 冷换出压力日志及 `16,884` 算子 SASS 零溢出寄存器审计清单详见 **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**。
+
+### 5.1 `seal42` vs 无损 `bf16` KV 缓存精度与显存对比
 
 **一句话结论**：`seal42`（`4-bit K / 2-bit V` `L = 10` 维特比格型量化 CPTC）将 `Qwen4-35B-A3B` 的 **`1M`（百万 token）KV 缓存压缩 `4.69×`（立省 `15.73 GiB` / `-78.65%`：`20.00 GiB → 4.27 GiB`；计入 `0.31 GiB` FP8 QSA 索引为 `20.31 GiB → 4.58 GiB` 即 `-77.45%`；再计入 `62.81 MiB` FP32 GDN 全序列状态为 `20.37 GiB → 4.64 GiB` 即 `-77.22%`）**，同时端到端输出 Logit 偏移控制在 **`0.024%–0.35%`** 以内，贪婪解码 **Top-1 一致率 `100.00%`**，`32K–128K` 32 项高熵多针精确召回 **`32 / 32`（`100.00%`）**。
 
@@ -61,151 +406,11 @@ Pure C++20 / CUDA 12.8 Million-Token LLM Inference Engine<br>
 | **长上下文高熵多针精确召回 (`32K–128K`, 32 针)** | **`32 / 32` (`100.00%`)** | `100.00%` | **`0%` 掉点** *(16 位十六进制/IPv6:端口/9 位小数/中文编号/状态覆盖与算术，纯 `reuse=extend` 关闭思考)* |
 | **`4K → 1M` 投机解码附加接受率 (`DFlash2`)** | **`1.58 → 2.08` bonus tok/rnd** | 无损基准流形 | **`1,043,726` token 全程零分布漂移** |
 
-> **为什么 `Qwen4 + seal42` 几乎等效无损？** ① 全模型 **`30 / 40`（`75%`）层 GDN 线性记忆层**保持 **`FP32` 无压缩（固定 `62.81 MiB`）**；② 每层注意力首部 **`128` token Prefix Sink + 最近 `240` token 滑动窗口**保持 **`BF16` 无损（`7.50 MiB`）**；③ `1M` 全局粗检索由独立的 **`FP8` QSA 索引池（`0.31 GiB`）**完成；④ 仅 `10` 层 QSA 中段历史在 `128` 维沃尔什-阿达玛旋转消峰与 `16`-token 均值剥离后执行 `4b K / 2b V` 维特比编码（详见 [docs/sealkv.md](docs/sealkv.md)）。若业务需对超长不可压缩随机 Base64 / 密文做逐字符原样复读，可切换 `--quant kv=seal4`（`4b K / 4b V`，`1M` 仅 `5.52 GiB` KV［纯压缩池 `5.51 GiB`］/ 含 `0.31 GiB` QSA `5.83 GiB`，`Mean KL` 进一步降至 `0.001062`）。
+### 5.2 单张 `64GB NVIDIA CMP 170HX` (`GA100 SM80`, 74 SMs) × `Qwen4-35B-A3B-Q8_0` (`1K → 1M`) 实测矩阵
 
----
+全冷态测量（`reused = 0`，`kv=seal42`，`DFlash2`，`--ctx 1048576`，`CUDA Graph = ON`，全程峰值显存恒定 **`41,860 MiB` / `40.88 GiB`**）。单元格格式为 **`1728 MHz HBM2e`（高频 VBIOS）/ `1458 MHz HBM2e`（标准 VBIOS）**：
 
-## Visual Showcase
-
-<p align="center">
-  <img src="docs/assets/fig_cmp170hx_qwen4_1m_4domain.png" alt="NVIDIA CMP 170HX 64GB SM80 x Qwen4-35B-A3B-Q8_0 1K to 1M 4-Domain Benchmark" width="100%">
-  <br>
-  <sub><b>Single-Card 1K → 1M Context (`1,043,726` tokens) on `CMP 170HX 64GB` (`SM80`)</b>: `333.3 tok/s` decode at `1,042,969` tokens (`79.5%` speed retention vs `4K`), `430.5 tok/s` peak `16K` Code decode, `8,783.9 → 5,213.0 tok/s` cold prefill, flat `40.88 GiB` VRAM.</sub>
-</p>
-
-<p align="center">
-  <img src="docs/assets/fig_cmp170hx_qwen4_concurrency.png" alt="Dynamic Continuous Batching (Batch = 1..8) x Concurrency (C = 1..8), SRPF Preemption, 40 ms HBM2e Fork, and NVMe SSD Endurance on CMP 170HX 64GB" width="100%">
-  <br>
-  <sub><b>Real GPU Dynamic Continuous Batching (`Batch = 1..8` × `Concurrency = 1..8`) on `CMP 170HX 64GB` (`SM80`)</b>: `4.38×` faster `C=8` `TTFT` (`3,841 → 876 ms`), `254.7 tok/s` peak decode-window / `238.7 tok/s` wall throughput, `16.25×` faster interactive `TTFT` via SRPF (`7,028.6 → 432.6 ms`), `40 ms` first-branch / `190.9 ms` avg 4-way `22.7K`-token HBM2e fork, `+514 MiB`/slot VRAM scaling, and `0 B/tok` 5-Point NVMe SSD endurance.</sub>
-</p>
-
-<p align="center">
-  <img src="docs/assets/fig_seppia_vs_sglang.png" alt="seppia on 1x RTX 4090 vs SGLang on 1x H200 and Qwen4 1M Native Context" width="100%">
-</p>
-
-<p align="center">
-  <img alt="seppia streaming Qwen4-35B-A3B with 1M context, DFlash2, and live telemetry HUD in 1x real-time on one 24 GiB RTX 4090" src="docs/assets/seppia-demo-qwen4-1m-470tps.gif" width="100%">
-</p>
-
----
-
-## Quickstart
-
-### 1. Build from Source or Download a [Release Binary](https://github.com/leinasi2014/170hx-seppia-mflashkv-qwen4/releases)
-
-Requires **CMake 3.28+**, **Ninja**, a **C++20 compiler** (`GCC 13+` on Linux or `MSVC 2022` on Windows), and **CUDA Toolkit 12.8+** (`12.4+` supported for `sm_80/86/89`; `12.8+` required for Blackwell `sm_120a`).
-
-```bash
-git clone https://github.com/leinasi2014/170hx-seppia-mflashkv-qwen4.git
-cd 170hx-seppia-mflashkv-qwen4
-
-# Target-specific single-arch builds (fastest compile):
-cmake --preset sm80  && cmake --build --preset sm80 -j     # NVIDIA CMP 170HX 64GB / A100 (sm_80)
-cmake --preset sm86  && cmake --build --preset sm86 -j     # RTX 3090 (sm_86)
-cmake --preset sm89  && cmake --build --preset sm89 -j     # RTX 4090 (sm_89)
-cmake --preset sm120 && cmake --build --preset sm120 -j    # RTX 5090 / RTX PRO 6000 (sm_120a)
-
-# Multi-arch portable release fatbin (sm_80 + sm_86 + sm_89 + sm_120):
-cmake --preset release && cmake --build --preset release -j
-
-# Zero-GPU CPU unit test suite + static hot-path perf-lint gate:
-python3 scripts/perf_lint.py --strict
-cmake --workflow --preset cpu-tests
-```
-
-### 2. Serve `1M` Context + Dynamic Batching on `64 GB CMP 170HX` / `A100` (`SM80`)
-
-On `64 GB` HBM2e cards, `Qwen4-35B-A3B` runs in full **`Q8_0`** precision (`35.05 GiB` weights) with `seal42` KV (`4.26 GiB @ 1M`), host-mapped `20.5B` PLE shard (`0.00 GiB` VRAM), `DFlash2` speculation, dynamic continuous batching (`--max-batch 4` fits **`4 × 1M` full slots simultaneously** in `55.3 GiB` VRAM!), SRPF slice preemption, and 3-tier `O_DIRECT` NVMe parking:
-
-```bash
-./build/sm80/seppia serve ./Qwen4-35B-A3B-Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
-  --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2 \
-  --quant kv=seal42 --ctx 1048576 \
-  --max-batch 4 --max-queue 16 --prefill-slice 4096 \
-  --kv-host-budget auto --kv-disk-dir /mnt/nvme-kv/gpu0 --kv-disk-budget 80G \
-  --min-park-tokens 4096 --min-park-delta-tokens 4096 \
-  --host 0.0.0.0 --port 18090
-```
-
-### 3. Serve `1M` Context on One `24 GB RTX 4090 / RTX 3090` (`SM89 / SM86`)
-
-Pull `UD-IQ4_XS` from [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) and the 754 MB drafter from [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2):
-
-```bash
-hf download unsloth/Qwen4-35B-A3B-GGUF --include "*UD-IQ4_XS*" --local-dir ./Qwen4-35B-A3B/UD-IQ4_XS
-hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./Qwen4-35B-A3B/DFlash2
-
-# 1M context + DFlash2 speculative decoding in 23.0 GiB VRAM (swap sm89 -> sm86 on RTX 3090)
-./build/sm89/seppia serve ./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2 \
-  --quant kv=seal2 --embed-host --ctx 1048576 --port 8003
-```
-
-### 4. Multi-GPU (`TP=2` / `PP=2`) & Multi-Worker Prefix-Affinity Cluster (`seppia-router`)
-
-```bash
-# Single-instance 2-GPU Tensor Parallelism (TP=2) or Pipeline Parallelism (PP=2) over PCIe P2P:
-./build/sm80/seppia serve ./Qwen4-35B-A3B-Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
-  --devices 0,1 --parallel tp --drafter dflash2 --drafter-path ./Qwen4-35B-A3B/DFlash2 \
-  --quant kv=seal42 --ctx 1048576 --port 18090
-
-# Multi-worker cluster aggregation via zero-dependency Go prefix-affinity router:
-cd tools/seppia-router && go build -o seppia-router .
-./seppia-router -listen 0.0.0.0:8099 \
-  -backends http://127.0.0.1:18090,http://127.0.0.1:18091,http://127.0.0.1:18092
-```
-
-Open `http://127.0.0.1:8003` (or `:8099`) for the embedded Web UI, or point OpenAI (`/v1/chat/completions`, `/v1/responses`) and Anthropic (`/v1/messages`) SDKs directly at the server.
-
-### 5. Run `Inkling-2-Mini` (`NVFP4 + MXFP8` Looped MoE + Vision)
-
-```bash
-hf download thinkingmachines/Inkling-2-Mini --local-dir ./Inkling-2-Mini
-
-./build/sm89/seppia serve ./Inkling-2-Mini \
-  --drafter hybrid --quant kv=seal2,dense=int8,vision=int8 --ctx 1048576 --port 8003
-```
-
----
-
-## CLI Flags & Environment Reference
-
-All runtime environment reads are centralized once at startup in [`src/engine/host/options.cpp`](src/engine/host/options.cpp) and [`src/cli/args.cpp`](src/cli/args.cpp) (`0` hot-path `getenv()` calls). Run `seppia serve --help` or `seppia bench --help` for full subcommand usage.
-
-| CLI Flag | Environment Variable | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `--ctx N\|auto[:CAP]` | `SEPPIA_CTX` | `auto` (`512000`) | Maximum context tokens per slot (e.g., `1048576` for `1M`, `2097152` for `2M`, or `auto:1048576`) |
-| `--quant kv=FMT[,dense=FMT,...]` | `SEPPIA_KV` / `SEPPIA_DENSE` | profile `auto` | KV cache & weight formats: `kv={bf16,fp8,int8,k8v4,tq4,tq3,seal4,seal42,seal3,seal2}`, `dense={bf16,fp8,int8,int4}`, `vision={bf16,int8}` |
-| `--max-batch N` | `SEPPIA_MAX_BATCH` | `1` | Dynamic continuous batching concurrency slots `[1..8]` (`{1,2,4,8}` CUDA Graph buckets; `1` = zero-overhead single-stream path) |
-| `--prefill-slice N` | `SEPPIA_PREFILL_SLICE` | `4096` | Prompt tokens per slice-reentrant prefill step (`>= 256`; interleaves short-request `TTFT` with active decode rounds) |
-| `--prefill-chunk N` | `SEPPIA_PREFILL_CHUNK` | profile `auto` | Internal FlashAttention / GEMM tile chunk size (`2048` default) |
-| `--drafter KIND` | `SEPPIA_DRAFTER` | profile `auto` | Speculative drafter: `none`, `dflash2`, `mtp`, `dspark`, `suffix`, or `hybrid` |
-| `--drafter-path PATH` | `SEPPIA_DRAFTER_PATH` | — | Path to external `DFlash2` / `DSpark` drafter checkpoint |
-| `--draft-tokens N` | `SEPPIA_DRAFT_TOKENS` | `7` | Maximum speculative draft tokens per verify round `[1..16]` (`m_stride = N + 1 <= 8` in `8`-wide verify graphs) |
-| `--embed-host` / `--no-embed-host` | `SEPPIA_EMBED_HOST` | model `auto` | Stream BF16 token embedding table from pinned host RAM (`0.00 GiB` VRAM; Qwen4 `20.5B` PLE shard always `mmap`-streams at `0.00 GiB` VRAM) |
-| `--ple-path PATH` | `SEPPIA_PLE_PATH` | sibling shard 2 | Optional explicit path to Qwen4 shard-2 `20.5B` PLE n-gram GGUF |
-| `--kv-host-budget SIZE\|auto\|off` | `SEPPIA_KV_HOST_BUDGET` | `auto` | Tier-2 pinned DDR4 host-RAM KV parking & write-back coalescing pool (e.g., `16G`, `auto`, `off`) |
-| `--kv-disk-dir DIR` | `SEPPIA_KV_DISK_DIR` | disabled | Tier-3 Direct-I/O (`O_DIRECT` / `FILE_FLAG_NO_BUFFERING`) NVMe SSD KV snapshot directory |
-| `--kv-disk-budget SIZE` | `SEPPIA_KV_DISK_BUDGET` | unbounded | Maximum NVMe disk KV pool capacity before LRU eviction (e.g., `80G`) |
-| `--min-park-tokens N` | `SEPPIA_MIN_PARK_TOKENS` | `4096` | Minimum sequence length eligible for host/NVMe KV parking |
-| `--min-park-delta-tokens N` | `SEPPIA_MIN_PARK_DELTA_TOKENS` | `4096` | Minimum newly appended tokens required before superseding an existing NVMe `.kv` prefix snapshot (SSD endurance guard) |
-| `--device N` | `SEPPIA_DEVICE` | `0` | Single-GPU CUDA device index |
-| `--devices LIST` | `SEPPIA_DEVICES` | — | Comma-separated multi-GPU device indices (e.g., `0,1`; requires `--parallel`) |
-| `--parallel none\|pp\|tp` | `SEPPIA_PARALLEL` | `none` | Multi-GPU execution strategy: `pp` (`PP=2` 2-stage pipeline over P2P) or `tp` (`TP=2` tensor parallelism with `AllReduce2`) |
-| `--append-system-file PATH` | `SEPPIA_APPEND_SYSTEM_FILE` | — | Append a UTF-8 system prompt file to incoming HTTP requests (bypassable per request via `X-Seppia-No-System-Patch: 1`) |
-| `--max-queue N` | — | `4` | Waiting HTTP requests permitted behind `max_batch` active GPU slots |
-
----
-
-## Benchmarks Overview
-
-Complete hardware testbed configurations, exact CLI reproduction commands, `Batch = 1..8 × Concurrency = 1..8` continuous-batching & SRPF/fork/SSD endurance receipts, `1K → 1M` `O_DIRECT` NVMe cold-tier stress logs, `SealKV` KL-divergence tables, and the `16,884`-kernel SASS register audit are maintained in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
-
-### 1. Single `64 GB NVIDIA CMP 170HX` (`GA100 SM80`, 74 SMs) × `Qwen4-35B-A3B-Q8_0` (`1K → 1M`)
-
-Measured cold (`reused = 0`, `kv=seal42`, `DFlash2`, `--ctx 1048576`, `CUDA Graph = ON`, flat **`41,860 MiB` / `40.88 GiB`** peak VRAM out of `64 GiB`). Values show **`1728 MHz HBM2e` (High-Clock VBIOS) / `1458 MHz HBM2e` (Standard VBIOS)**:
-
-| Context Tier | Code Decode (`tok/s`) | Code Cold Prefill (`tok/s`) | Reasoning Decode (`tok/s`) | JSON/Doc Decode (`tok/s`) | JSON/Doc Cold Prefill (`tok/s`) | Prose Decode (`tok/s`) |
+| 上下文深度 | 代码解码 (`tok/s`) | 代码冷预填充 (`tok/s`) | 逻辑推理解码 (`tok/s`) | JSON/文档解码 (`tok/s`) | JSON/文档冷预填充 (`tok/s`) | 中文长文解码 (`tok/s`) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **`1K`** (`~1,030`) | `388.4 / 356.7` | `6,860.0 / 5,959.5` | `300.9 / 327.3` | `388.4 / 335.1` | `7,518.2 / 6,535.0` | `128.4 / 118.4` |
 | **`4K`** (`~4,108`) | `419.1 / 370.3` | `8,416.0 / 7,828.6` | `319.9 / 292.6` | `408.4 / 416.4` | `8,446.5 / 7,864.0` | `139.2 / 121.2` |
@@ -216,72 +421,36 @@ Measured cold (`reused = 0`, `kv=seal42`, `DFlash2`, `--ctx 1048576`, `CUDA Grap
 | **`512K`** (`~530,000`) | `386.0 / 300.2` | `6,623.3 / 6,141.2` | `291.3 / 253.5` | `269.6 / 234.8` | `6,601.5 / 6,117.3` | `125.7 / 104.1` |
 | **`1M`** (`1,042,969–1,043,726`) | **`333.3 / 331.6`** | **`5,185.0 / 4,800.8`** | **`295.4 / 186.2`** | **`258.7 / 203.8`** | **`5,213.0 / 4,826.6`** | `112.5 / 96.8` |
 
-### 2. Dynamic Continuous Batching (`--max-batch 1..8`), HBM2e Fork, SRPF & SSD Endurance (`CMP 170HX 64GB`, `Qwen4-35B-A3B-Q8_0 + DFlash2 + seal42`)
+### 5.3 动态连续批处理 (`--max-batch 1..8`)、HBM2e 分叉、SRPF 抢占与 3 卡集群实测
 
-| Capability / Real-Hardware Gate (`--ctx 65536`, `decode_graph=ON spec_graph=ON`, `0` warns) | Baseline (`--max-batch 1`) | Dynamic Batch (`--max-batch 2..8`) | Measured Gain / Receipt |
+| 验收维度 / 真机门禁 (`CMP 170HX 64GB`, `Qwen4-35B-A3B-Q8_0 + DFlash2 + seal42`) | 单流基线 (`--max-batch 1`) | 动态批处理 / 3 卡集群表现 | 实测收益与遥测回执 |
 | :--- | :--- | :--- | :--- |
-| **8-Slot VRAM Footprint (`8 × 64K = 512K` total ctx)** | `37,086 MiB` (`1 × 64K`) | **`40,682 MiB`** (`24,140 MiB` free HBM2e) | **`+3.51 GiB` total** (`~514 MiB` per extra `64K` slot) |
-| **Single-Stream Fast Path (`C = 1`)** | `192.7 tok/s` (`373 ms` TTFT) | **`240.7 – 247.2 tok/s`** (`172 ms` TTFT) | **`0.0%` regression** (`b_bucket = 1` fast path) |
-| **4-Agent Concurrent Burst (`C = 4`, cold unique prompts)** | `137.9 tok/s` wall · `1,787 ms` TTFT | **`238.7 tok/s` wall (`254.7` dec) · `445 ms` TTFT** | **`4.02×` faster `TTFT`**, `+73.1%` wall throughput |
-| **8-Agent Concurrent Burst (`C = 8`, cold unique prompts)** | `167.1` *(131.7 cold)* `tok/s` · `2,893–3,841 ms` TTFT | **`234.5 tok/s` wall (`240.4` dec) · `876 ms` TTFT** | **`3.30×–4.38×` faster `TTFT`**, `+40.3% / +78.1%` throughput |
-| **4-Way Shared-Prefix HBM2e Fork (`22,748` tok `clone_slot_checkpoint`)** | `2,818.0 ms` single cold TTFT | **`40 ms` first-branch / `190.9 ms` avg TTFT · `230.7 tok/s`** | **`14.76×` faster** vs 1× cold (**`59.0×`** vs 4× cold) |
-| **SRPF Long-Prefill Preemption (`55,665`-tok bg + `1,002`-tok fg)** | `7,028.6 ms` fg TTFT (HoL blocked) | **`432.6 ms` fg TTFT** (`--prefill-slice 2048`) | **`16.25×` faster interactive `TTFT`** (`9.39×` @ `27.9K`) |
-| **5-Point NVMe SSD Endurance (`/v1/stats` `parking.disk`)** | Unthrottled `.kv` rewrites | **`0 B/tok` decode I/O · `+0 B` on `< 4K` Δ · `mtime_ns` static** | **`100%` guarded** (`L2` coalescing + `O_DIRECT` `110 MiB` spill verified) |
-
-### 3. KV Cache Precision: `seal42` vs. Lossless `BF16`
-
-**Bottom-line takeaway**: `seal42` (`4-bit K / 2-bit V` `L = 10` tail-biting Viterbi CPTC) shrinks `Qwen4-35B-A3B`'s `1M`-token KV cache by **`4.69×` (`20.00 GiB → 4.27 GiB` incl. `7.50 MiB` BF16 sink/ring, saving `-15.73 GiB` / `-78.65%`; `20.31 GiB → 4.58 GiB` / `-77.45%` incl. `0.31 GiB` FP8 QSA index; `20.37 GiB → 4.64 GiB` / `-77.22%` across full sequence state incl. `62.81 MiB` FP32 GDN)** while holding end-to-end logit divergence within **`0.024%–0.35%`**, achieving **`100.00%` greedy Top-1 match**, and passing **`100.00%` (`32 / 32`) exact high-entropy multi-needle recall**:
-
-| Metric | `seal42` (`4-bit K / 2-bit V` CPTC) | Lossless `bf16` (`16-bit K / 16-bit V`) | Precision Delta / Memory Gain |
-| :--- | :---: | :---: | :--- |
-| **1M-Token KV Footprint** *(+ `0.31 GiB` FP8 QSA)* | **`4.27 GiB`** *(`4.58 GiB`; `4.26 GiB` sealed pool)* | `20.00 GiB` *(`20.31 GiB`)* | **`4.69×` smaller KV (`-15.73 GiB` / `-78.65%`; `-77.45%` incl. QSA)** |
-| **Greedy Token Match (`4K` Top-1 Fidelity)** | **`100.00%`** | `100.00%` | **`0.00%` gap** *(exceeds scalar 6-bit `k8v4` at `94.12%`)* |
-| **Output Logit Cosine Similarity** | **`0.999761`** | `1.000000` | **`0.024%` delta** *(single-layer attention cosine `> 0.9999`)* |
-| **Distribution Shift (Mean KL Divergence)** | **`0.003492` nats** | `0.000000` | **`< 0.01` lossless perceptual zone** *(~`0.35%` prob shift; `0` spec violations)* |
-| **Long-Context Exact Needle Recall (`32K–128K`, 32 High-Entropy Probes)** | **`32 / 32` (`100.00%`)** | `100.00%` | **`0%` recall drop** *(16-char hex, IPv6:port, 9-dec float, CJK ID, state override & math via pure `reuse=extend` KV, thinking OFF)* |
-| **Speculative Acceptance Across `4K → 1M` (`DFlash2`)** | **`1.58 → 2.08` bonus tok/rnd** | Baseline manifold | **Zero long-context drift** across `1,043,726` tokens |
-
-<sub>*Logit-level CPTC `L = 10` oracle rows (`4K` Top-1, Cosine, Mean KL, `0` speculative verify violations) are measured via `seppia validate` against unquantized `BF16` ([docs/sealkv.md](docs/sealkv.md)); `1M` footprint, `32/32` high-entropy needle recall, and `4K → 1M` `DFlash2` acceptance are measured on `Qwen4-35B-A3B`.*</sub>
-
-- **Why `Qwen4-35B-A3B + seal42` stays virtually lossless**: **`30 / 40` (`75%`) Gated DeltaNet (`GDN`) layers** remain in uncompressed `FP32` (`62.81 MiB` fixed); every full-attention head keeps an uncompressed **`128`-token `BF16` prefix sink + `240`-token effective `BF16` recent ring** (`7.50 MiB`); `1M`-token coarse retrieval runs on an independent **`FP8` `QSA` indexer (`0.31 GiB`)**; and only the `10` interior QSA layers seal `4-bit K / 2-bit V` residuals after `128`-dim Walsh-Hadamard outlier rotation and `16`-token `FP32` block-mean subtraction.
-- **When to use `--quant kv=seal4`**: For verbatim copying of huge incompressible random Base64 or ciphertext blobs, pass `--quant kv=seal4` (`4-bit K / 4-bit V`, `5.52 GiB` KV [`5.51 GiB` sealed pool] / **`5.83 GiB` incl. `0.31 GiB` FP8 QSA** at `1M` tokens, reducing `Mean KL` `3.3×` further to **`0.001062` nats**).
-
-### 4. Consumer `24 GB RTX 4090 / RTX 3090` × `Qwen4-35B-A3B` (`UD-IQ4_XS`, `--embed-host`, `llm-serving-bench v3.3`)
-
-| GPU (`24 GiB`) | Mode (`--drafter`) | KV Format | Peak VRAM | `mt_bench` | `translation` | `code` (HumanEval) | `math_reasoning` |
-| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **RTX 4090** (`sm_89`) | Plain (`none`) | `seal2` | `19.5 GiB` | — | — | `222.4 tok/s` | — |
-| **RTX 4090** (`sm_89`) | Hybrid MTP (`hybrid`) | `seal2` | `20.8 GiB` | — | — | `556.8 tok/s` (`3.88`) | — |
-| **RTX 4090** (`sm_89`) | `DFlash2` (`dflash2`) | `seal2` (1M-ready) | `21.3 GiB` | `296.3 tok/s` (`2.63`) | **`478.2 tok/s`** (`4.30`) | `672.6 tok/s` (`6.11`) | **`704.1 tok/s`** (`6.29`) |
-| **RTX 4090** (`sm_89`) | `DFlash2` (`dflash2`) | `bf16` (16-bit) | `21.9 GiB` | **`309.3 tok/s`** (`2.75`) | `459.1 tok/s` (`4.11`) | **`700.3 tok/s`** (`6.32`) | `690.7 tok/s` (`6.17`) |
-| **RTX 3090** (`sm_86`) | `DFlash2` (`dflash2`) | `seal2` (1M-ready) | `21.2 GiB` | `190.5 tok/s` (`2.68`) | **`298.0 tok/s`** (`4.30`) | `402.9 tok/s` (`5.91`) | `416.0 tok/s` (`6.03`) |
-| **RTX 3090** (`sm_86`) | `DFlash2` (`dflash2`) | `bf16` (16-bit) | `21.5 GiB` | **`191.4 tok/s`** (`2.71`) | `277.5 tok/s` (`4.00`) | **`416.2 tok/s`** (`5.98`) | **`430.6 tok/s`** (`6.25`) |
+| **8 槽并发显存占用 (`8 × 64K = 512K` 总上下文)** | `37,086 MiB` (`1 × 64K`) | **`40,682 MiB`**（余 `24,140 MiB` 空闲 HBM2e） | **仅增 `+3.51 GiB`**（每新增 `64K` 槽位 `~514 MiB`） |
+| **单流快路径零回退 (`C = 1`)** | `192.7 tok/s` (`373 ms` TTFT) | **`240.7 – 247.2 tok/s`** (`172 ms` TTFT) | **`0.0%` 回退**（`b_bucket = 1` 原生单流图重放） |
+| **4 Agent 并发冷突发 (`C = 4`)** | `137.9 tok/s` 墙钟 · `1,787 ms` TTFT | **`238.7 tok/s` 墙钟 (`254.7` 解码) · `445 ms` TTFT** | **`TTFT` 提速 `4.02×`**，墙钟吞吐 `+73.1%` |
+| **8 Agent 并发冷突发 (`C = 8`)** | `167.1` *(131.7 冷)* `tok/s` · `2,893–3,841 ms` TTFT | **`234.5 tok/s` 墙钟 (`240.4` 解码) · `876 ms` TTFT** | **`TTFT` 提速 `3.30×–4.38×`**，单卡墙钟吞吐 `+40.3% / +78.1%` |
+| **4 路共享前缀 HBM2e 分叉 (`22,748` tok `clone_slot_checkpoint`)** | `2,818.0 ms` 单路冷 TTFT | **首分支 `40 ms` / 均值 `190.9 ms` TTFT · `230.7 tok/s`** | **比单路冷填充快 `14.76×`**（比 4 路串行冷填充快 **`59.0×`**） |
+| **SRPF 长预填充抢占 (`55,665` tok 后台 + `1,002` tok 前台)** | `7,028.6 ms` 前台队头阻塞 | **`432.6 ms` 前台 TTFT** (`--prefill-slice 2048`) | **交互 `TTFT` 提速 `16.25×`**（`27.9K` 后台下提速 `9.39×`） |
+| **3 卡 `seppia-router` 前缀亲和集群 (`:8099` → `:18090..18092`)** | 单卡串行排队 | **`vram_hot` `0.035 s` TTFT · `ssd_parked` `465.6 tok/s`** | **3 卡聚合吞吐 `~704–764 tok/s`**，`kill -9` 故障 `0.2 s` 透明切换 |
+| **5 重 NVMe SSD 寿命与 `O_DIRECT` 带宽 (`/v1/stats`)** | 每轮全量重写 `.kv` | **`1.94–2.76 GB/s` 恢复 · `0 B/tok` 解码 I/O · `<4K` 增量 `+0 B`** | **`100%` 硬件写保护**（`30 GiB` 主机内存常驻 `18 GiB` 可用，PLE 零驱逐） |
 
 ---
 
-## Documentation Map
+## 6. 仓库技术文档导航
 
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — End-to-end 6-layer architecture, `SM80` 64 GB kernels, `Batch = 1..8` weight-stationary execution, `2 ms` HBM2e fork, SRPF, 3-tier Direct-I/O KV, `PP=2`/`TP=2`, and TITO `DriftMap`.
-- **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — Full hardware benchmark dossier (`[Real-Hardware Measurements]` vs `[Static / Unit / Kernel Gate Audits]`), `SM80` `1K→1M` 4-domain matrix, `Batch = 1..8 × C = 1..8` dynamic continuous batching / SRPF / HBM2e fork / SSD endurance tables, `O_DIRECT` NVMe cold-tier stress baseline, `RTX 4090/3090` suites, and `16,884`-kernel SASS zero-spill register audit.
-- **[DESIGN.md](DESIGN.md)** & **[docs/MODULES.md](docs/MODULES.md)** — Core subsystem invariants, memory arenas, and module dependency DAG.
-- **[tools/seppia-router/README.md](tools/seppia-router/README.md)** — Zero-dependency Go prefix-affinity multi-GPU HTTP/SSE cluster router.
-- **[docs/sealkv.md](docs/sealkv.md)** & **[docs/ceilings.md](docs/ceilings.md)** — `SealKV` CPTC `L=10` Viterbi trellis algorithm and first-principles GDDR6X / L2 / Tensor Core roofline analysis.
-- **[docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md)** & **[docs/CODING_STYLE.md](docs/CODING_STYLE.md)** — `[seppia:perf]` runtime telemetry contract, `perf_lint.py --strict` rules, Nsight Systems profiling, and C++20/CUDA style guide.
-
----
-
-## References & Credits
-
-- **Models & Speculative Drafters**: [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF) · [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) · [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) · [DFlash & DFlash2 (arXiv:2602.06036)](https://arxiv.org/abs/2602.06036) · [DSpark (arXiv:2607.05147)](https://arxiv.org/abs/2607.05147) · [SuffixDecoding (arXiv:2411.04975)](https://arxiv.org/abs/2411.04975).
-- **Attention, KV Compression & Tiering**: [SealKV (arXiv:2612.02036)](https://arxiv.org/abs/2612.02036) · [TurboQuant (arXiv:2504.19874)](https://arxiv.org/abs/2504.19874) · [MiniMax MFlashKV / MSA](https://github.com/MiniMax-AI/MFlashKV) · [FlashAttention-2 (arXiv:2307.08691)](https://arxiv.org/abs/2307.08691) · [Gated DeltaNet (arXiv:2412.06464)](https://arxiv.org/abs/2412.06464) · [Hyper-Connections (arXiv:2409.19606)](https://arxiv.org/abs/2409.19606) · [Native Sparse Attention (arXiv:2502.11089)](https://arxiv.org/abs/2502.11089).
-- **Upstream Foundation & Systems Inspiration**: Upstream [`sfumato-ai/seppia`](https://github.com/sfumato-ai/seppia) & [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) · [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) · [`sgl-project/sglang`](https://github.com/sgl-project/sglang) · [`vllm-project/vllm`](https://github.com/vllm-project/vllm) · [`flashinfer-ai/flashinfer`](https://github.com/flashinfer-ai/flashinfer) · [`NVIDIA/cutlass`](https://github.com/NVIDIA/cutlass) · [`Francesco/llm-serving-bench`](https://huggingface.co/datasets/Francesco/llm-serving-bench).
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — 六层无环架构、`Qwen4-35B-A3B` 混合 `GDN + QSA + mHC + 20.5B PLE` 执行流、`Batch = 1..8` 权重驻留批处理、`~2 ms` HBM2e 分叉、SRPF 抢占、三级 Direct-I/O KV 存储与 TITO `DriftMap` 详解。
+- **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — 完整真机评测档案（`[Real-Hardware Measurements]` 与 `[Static / Unit / Kernel Gate Audits]` 严格分栏）、`SM80` `1K→1M` 四领域矩阵、`Batch = 1..8` 并发矩阵、`O_DIRECT` NVMe 106 波次压力实测与 `16,884` 算子零寄存器溢出审计。
+- **[tools/seppia-router/README.md](tools/seppia-router/README.md)** — 零外部依赖 Go 多卡前缀亲和 HTTP/SSE 集群路由器设计、5 级亲和分流策略与 `/v1/stats` 聚合指标说明。
+- **[configs/qwen4-cognitive-patch.txt](configs/qwen4-cognitive-patch.txt)** — 服务端 `--append-system-file` 标准 `<cognitive_protocol>` 认知补丁原文。
+- **[docs/sealkv.md](docs/sealkv.md)** — `SealKV` CPTC `L=10` 尾咬合维特比格型量化算法与 `256 MiB` 多波次稀疏并集解包规格。
+- **[docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md)** & **[docs/CODING_STYLE.md](docs/CODING_STYLE.md)** — `[seppia:perf]` 运行时遥测契约、`scripts/perf_lint.py --strict` 静态门禁规则、Nsight Systems 剖析与 C++20/CUDA 编码规范。
 
 ---
 
-## Dual-License & Provenance
+## 双许可证与开源溯源 (Dual-License & Provenance)
 
-This repository maintains an unambiguous two-category provenance boundary (see **[NOTICE.md](NOTICE.md)** for the complete component matrix):
+本仓库严格维护清晰的两类版权与许可证边界（完整组件矩阵详见 **[NOTICE.md](NOTICE.md)**）：
 
-- **Upstream Base & Modified / Derivative C++20/CUDA Engine, Kernels & Tests ([LICENSE](LICENSE))**: All C++20/CUDA engine, kernel, model, tier, CLI, web, and C++/CUDA test sources under `include/`, `src/`, `tests/`, and `web/` — including `src/engine/cuda/slot_pool.{h,cpp}`, `src/models/qwen4/qwen4_batch.cpp`, `tests/l1/model_batch_parity.cpp`, `SM80` 64 GB multi-GPU `PP=2`/`TP=2`, Dynamic Continuous Batching (`1..8`), and `MFlashKV`/`SealKV` Direct-I/O NVMe write-endurance extensions — are modifications or derivative works of upstream [`sfumato-ai/seppia`](https://github.com/sfumato-ai/seppia) (`Copyright © 2026 ScrapeGraphAI Inc. (d/b/a Sfumato AI)`). They are governed as a combined work by the **Business Source License 1.1 (BSL-1.1)** in [LICENSE](LICENSE) (permitting free production use for individuals, academic/non-profit research, and commercial entities with `< USD $1,000,000` Total Finances, excluding competing standalone hosted inference APIs, and **converting automatically to Apache-2.0 on `2030-12-07`**), while `leinasi2014` additionally grants a permissive **MIT ([LICENSE-MIT](LICENSE-MIT))** license over `leinasi2014`'s own separable copyrightable author contributions without overriding upstream BSL-1.1 terms.
-- **Standalone Original Tools, Benchmark Dossiers, Figures & Governance ([LICENSE-MIT](LICENSE-MIT))**: `tools/seppia-router/` (100% standalone zero-dependency Go HTTP/SSE prefix-affinity router), standalone architecture & benchmark dossiers and figures (`docs/ARCHITECTURE.md`, `docs/BENCHMARKS.md`, `docs/assets/fig_cmp170hx_*`, `docs/HOUSE/FIRST_TRY_BUILDER.md`), and repository governance/CI files (`CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `CHANGELOG.md`, `.github/`) are standalone original works by `leinasi2014` licensed purely under the OSI-approved **MIT License**.
-- **Vendored Third-Party Libraries ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md))**: `nlohmann/json`, `cpp-httplib`, `utf8proc`, `spdlog`, `llama-jinja`, `stb_image`, and `libwebp` under permissive MIT / BSD-3-Clause / Public Domain licenses.
+- **上游基础引擎与衍生 C++20/CUDA 核心代码 ([LICENSE](LICENSE))**：`include/`、`src/`、`tests/` 与 `web/` 下的全部 C++20/CUDA 引擎、算子、模型运行时、三级存储、CLI 与测试代码（含 `SM80` 64 GB 多卡 `PP=2`/`TP=2`、`1..8` 动态连续批处理、`MFlashKV`/`SealKV` Direct-I/O NVMe 寿命保护扩展）均衍生自上游 [`sfumato-ai/seppia`](https://github.com/sfumato-ai/seppia)（`Copyright © 2026 ScrapeGraphAI Inc. (d/b/a Sfumato AI)`），整体受 **[LICENSE](LICENSE)** 中的 **Business Source License 1.1 (BSL-1.1)** 约束（允许个人、学术/非营利研究及总融资额 `< USD $1,000,000` 且非竞争性独立托管推理 API 的商业实体免费用于生产环境，并于 **`2030-12-07` 自动转换为 Apache-2.0**）；同时 `leinasi2014` 对自身可分离的原创作者贡献在不抵触上游 BSL-1.1 条款的前提下额外授予宽松的 **MIT ([LICENSE-MIT](LICENSE-MIT))** 许可。
+- **独立原创工具、配置、评测档案与图表 ([LICENSE-MIT](LICENSE-MIT))**：`tools/seppia-router/`（100% 独立零外部依赖 Go 前缀亲和路由器）、`configs/qwen4-cognitive-patch.txt`、独立架构与真机评测档案及图表（`docs/ARCHITECTURE.md`、`docs/BENCHMARKS.md`、`docs/assets/fig_cmp170hx_*`、`docs/HOUSE/FIRST_TRY_BUILDER.md`）以及仓库治理/CI 配置（`CONTRIBUTING.md`、`SECURITY.md`、`CODE_OF_CONDUCT.md`、`CHANGELOG.md`、`.github/`）均为 `leinasi2014` 的独立原创作品，纯按 OSI 认证的 **MIT License** 授权。
+- **内置第三方开源库 ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md))**：`nlohmann/json`、`cpp-httplib`、`utf8proc`、`spdlog`、`llama-jinja`、`stb_image` 与 `libwebp` 均遵循其各自的 MIT / BSD-3-Clause / Public Domain 宽松许可。
