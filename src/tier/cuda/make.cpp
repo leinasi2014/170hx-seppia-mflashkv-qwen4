@@ -291,6 +291,7 @@ class CudaDisk final : public Store {
         return inner_->restore_bytes(id, out_blob);
     }
 
+    void note_skipped_park() noexcept override { inner_->note_skipped_park(); }
     void remove(uint64_t id) override { inner_->remove(id); }
     void clear() override { inner_->clear(); }
     Stats stats() const override { return inner_->stats(); }
@@ -381,8 +382,11 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
 
     auto make_disk_tier = [&]() -> std::unique_ptr<Store> {
         if (!has_disk) return nullptr;
-        return std::make_unique<CudaDisk>(
-            disk::open(*settings.disk_dir, *settings.disk_budget_bytes, fingerprint));
+        const std::size_t min_park_tokens =
+            settings.min_park_tokens > 0 ? static_cast<std::size_t>(settings.min_park_tokens) : 0;
+        return std::make_unique<CudaDisk>(disk::open(*settings.disk_dir, *settings.disk_budget_bytes,
+                                                     fingerprint, settings.min_park_delta_tokens,
+                                                     min_park_tokens));
     };
 
     std::size_t host_budget_bytes = 0;

@@ -138,8 +138,9 @@ constexpr std::size_t router_logits_bytes(int max_m, int experts = 128) noexcept
 }
 
 constexpr std::size_t dense_scratch_bytes(int max_m, int experts = 128) noexcept {
+    const int gate_m = max_m < k_max_decode_m ? max_m : k_max_decode_m;
     const std::size_t g_bytes =
-        gates_down_bytes(max_m) + gates_ss_bytes(max_m) + gates_gated_bytes(max_m);
+        gates_down_bytes(gate_m) + gates_ss_bytes(gate_m) + gates_gated_bytes(gate_m);
     const std::size_t r_bytes = router_logits_bytes(max_m, experts);
     return g_bytes > r_bytes ? g_bytes : r_bytes;
 }

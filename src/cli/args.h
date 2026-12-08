@@ -89,7 +89,9 @@ struct EngineFlags {
     std::string profile = "auto";
     std::vector<std::string> quant;
     std::string ctx;
+    int max_batch = 1;
     int prefill_chunk = 0;
+    int prefill_slice = 4096;
     std::string drafter;
     bool spec = false;
     std::string drafter_path;
@@ -112,7 +114,8 @@ struct EngineFlags {
     std::string kv_host_budget;
     std::string kv_disk_dir;
     std::string kv_disk_budget;
-    int min_park_tokens = 256;
+    int min_park_tokens = 4096;
+    int min_park_delta_tokens = 4096;
     std::string qcache_dir;
     bool no_qcache = false;
     bool no_cuda_graphs = false;

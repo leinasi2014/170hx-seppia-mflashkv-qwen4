@@ -221,7 +221,7 @@ void log_disconnect(const Exchange& x) {
     log::emit("cancel", fields);
 }
 
-}  // namespace
+}
 
 bool should_skip_system_patch(const httplib::Request& req) {
     if (!req.has_header("X-Seppia-No-System-Patch")) return false;
@@ -279,6 +279,8 @@ Json ChatService::health_json() const {
         {"model", model_id_},
         {"waiting", st.waiting},
         {"running", st.running},
+        {"running_slots", st.running_slots},
+        {"max_batch", st.max_batch},
         {"max_queue", st.max_queue},
     };
 }
@@ -287,7 +289,42 @@ Json ChatService::live_stats_json() const {
     LiveStats live = engine_.live_stats();
     if (!model_id_.empty()) live.model_id = model_id_;
     if (live.max_ctx_tokens <= 0) live.max_ctx_tokens = max_model_len_;
-    return stats_json(live, scheduler_.stats());
+    if (live.max_batch <= 0) live.max_batch = std::max(1, engine_.max_batch());
+    const SchedulerStats st = scheduler_.stats();
+    Json out = stats_json(live, st);
+    out["active_slots"] = live.active_slots;
+    out["max_batch"] = live.max_batch;
+    if (!out.contains("queue") || !out["queue"].is_object()) {
+        out["queue"] = Json::object();
+    }
+    out["queue"]["waiting"] = st.waiting;
+    out["queue"]["running"] = st.running;
+    out["queue"]["running_slots"] = st.running_slots;
+    out["queue"]["max_batch"] = st.max_batch;
+    out["queue"]["max_queue"] = st.max_queue;
+    if (out.contains("last_request") && out["last_request"].is_object()) {
+        out["last_request"]["max_batch"] = live.last_request.max_batch;
+        out["last_request"]["avg_active_batch"] = live.last_request.avg_active_batch;
+    }
+    const auto enrich_tier = [](Json& tier_obj, const tier::Usage& u) {
+        tier_obj["bytes_written"] = u.bytes_written;
+        tier_obj["bytes_read"] = u.bytes_read;
+        tier_obj["park_ops"] = u.park_ops;
+        tier_obj["restore_ops"] = u.restore_ops;
+        tier_obj["skipped_parks"] = u.skipped_parks;
+    };
+    if (out.contains("parking") && out["parking"].is_object()) {
+        Json& parking = out["parking"];
+        if (live.parking.host.has_value() && parking.contains("host") &&
+            parking["host"].is_object()) {
+            enrich_tier(parking["host"], *live.parking.host);
+        }
+        if (live.parking.disk.has_value() && parking.contains("disk") &&
+            parking["disk"].is_object()) {
+            enrich_tier(parking["disk"], *live.parking.disk);
+        }
+    }
+    return out;
 }
 
 void ChatService::handle_completions(const httplib::Request& req, httplib::Response& res) {
@@ -885,4 +922,4 @@ void ChatService::complete_responses(const httplib::Request& req, httplib::Respo
         });
 }
 
-}  // namespace seppia::serve
+}

@@ -4,7 +4,7 @@
 #include "core/host/convert.h"
 #include "core/host/math.h"
 #include "core/host/perf.h"
-#include "engine/cuda/session.h"
+#include "engine/cuda/slot_pool.h"
 #include "engine/cuda/validate.h"
 #include "engine/host/options.h"
 #include "l1_common.h"
@@ -1171,7 +1171,7 @@ void run_format_suite(const char* fmt_tag, const std::filesystem::path& path,
                                greedy);
 }
 
-}  // namespace
+}
 
 int main() {
     int count = 0;

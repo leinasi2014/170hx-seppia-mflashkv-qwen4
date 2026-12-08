@@ -26,6 +26,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Run static perf-lint (--strict)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python3 scripts/perf_lint.py --strict
+
       - name: Install Linux toolchain (g++-13, Ninja, CUDA 12.8)
         if: runner.os == 'Linux'
         shell: bash
@@ -37,7 +42,8 @@ jobs:
           curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
           sudo dpkg -i /tmp/cuda-keyring.deb
           for attempt in 1 2 3 4 5; do
-            sudo apt-get -o Acquire::Retries=10 update &&               sudo apt-get -o Acquire::Retries=10 install -y --fix-missing g++-13 gcc-13 cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 && break
+            sudo apt-get -o Acquire::Retries=10 update && \
+              sudo apt-get -o Acquire::Retries=10 install -y --fix-missing g++-13 gcc-13 cuda-nvcc-12-8 cuda-cudart-dev-12-8 libcublas-dev-12-8 && break
             echo "apt attempt ${attempt} failed (Launchpad 503?), retrying in 15s..." >&2
             sleep 15
           done
@@ -70,7 +76,7 @@ jobs:
         with:
           arch: x64
 
-      - name: Configure CMake (fatbin sm_86;sm_89;sm_120)
+      - name: Configure CMake (fatbin sm_80;sm_86;sm_89;sm_120)
         shell: bash
         run: |
           set -euo pipefail
@@ -88,7 +94,7 @@ jobs:
           fi
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
+            -DCMAKE_CUDA_ARCHITECTURES="80;86;89;120" \
             -DSEPPIA_BUILD_TESTS=ON \
             -DSEPPIA_BUILD_CLI=ON \
             ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}

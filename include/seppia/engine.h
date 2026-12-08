@@ -18,12 +18,15 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 namespace seppia {
+
+inline constexpr int k_max_batch_limit = 8;
 
 struct CancelToken {
     const std::atomic<bool>* flag = nullptr;
@@ -102,6 +105,8 @@ struct GenerateStats {
     int spec_accepted_tokens = 0;
     ReuseMode reuse = ReuseMode::none;
     FinishReason finish = FinishReason::stop;
+    int max_batch = 1;
+    double avg_active_batch = 1.0;
 };
 
 struct LiveStats {
@@ -127,6 +132,8 @@ struct LiveStats {
     bool has_vision = false;
     tier::Stats parking{};
     GenerateStats last_request{};
+    int active_slots = 0;
+    int max_batch = 1;
 };
 
 enum class ParallelMode : uint8_t {
@@ -173,6 +180,17 @@ struct Options {
     draft::Settings drafter{};
     tier::Settings tier{};
     edit::Settings edit{};
+    int max_batch = 1;
+    int prefill_slice_tokens = 4096;
+};
+
+struct EngineSlotStep {
+    int slot_handle = -1;
+    std::vector<int32_t> tokens;
+    bool prefill_done = false;
+    bool finished = false;
+    std::optional<std::string> failure;
+    GenerateStats stats{};
 };
 
 class Engine {
@@ -186,6 +204,33 @@ class Engine {
     virtual int head_device() const noexcept { return -1; }
     virtual LiveStats live_stats() const = 0;
 
+    virtual int max_batch() const noexcept { return 1; }
+    virtual bool supports_continuous_batch() const noexcept { return false; }
+
+    virtual int begin_request(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
+                              std::span<const int32_t> stop_ids, CancelToken cancel = {},
+                              std::atomic<int>* reused_tokens_out = nullptr) {
+        (void)prompt;
+        (void)max_new_tokens;
+        (void)sampling;
+        (void)stop_ids;
+        (void)cancel;
+        (void)reused_tokens_out;
+        throw std::runtime_error("Engine::begin_request: continuous batching not supported");
+    }
+
+    virtual void step_requests(std::span<const int> slot_handles,
+                               std::vector<EngineSlotStep>& out) {
+        (void)slot_handles;
+        (void)out;
+        throw std::runtime_error("Engine::step_requests: continuous batching not supported");
+    }
+
+    virtual void release_request(int slot_handle, bool cancelled) noexcept {
+        (void)slot_handle;
+        (void)cancelled;
+    }
+
     virtual GenerateStats generate(
         const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
         std::span<const int32_t> stop_ids,
@@ -196,4 +241,4 @@ class Engine {
 
 std::unique_ptr<Engine> open_engine(const Options& options);
 
-}  // namespace seppia
+}

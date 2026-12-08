@@ -1,5 +1,6 @@
 #include "nn/head.h"
 
+#include "core/host/perf.h"
 #include "nn/nn_internal.h"
 
 #include <stdexcept>
@@ -14,7 +15,8 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
   const gpu::Facts& f = detail::resolve_facts(facts);
   const gpu::Paths& p = detail::resolve_paths(paths);
 
-  if (x.rows <= kernels::dense::k_max_decode_m && in_features() == kernels::dense::k_head_hidden) {
+  if (x.rows <= kernels::dense::k_max_batched_decode_m &&
+      in_features() == kernels::dense::k_head_hidden) {
     if (c.is_measuring()) return;
     kernels::dense::head(x.data, x.rows, w, logits.data, f, p, c.stream);
     return;
@@ -34,6 +36,10 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
 
   const void* w_bf16 = w.data;
   if (need_dequant) {
+    if (!c.is_measuring() && x.rows <= kernels::dense::k_max_batched_decode_m) {
+      perf::state().note("dequant_fallback",
+                         "nn::LmHead fell back to BF16 dequant_rows for batched decode");
+    }
     kernels::dense::dequant_rows(w, w_dequant.data, c.stream);
     w_bf16 = w_dequant.data;
   }

@@ -126,7 +126,7 @@ int rev_match_len(const int32_t* toks, uint32_t pos, std::span<const int32_t> ct
     return ml;
 }
 
-}  // namespace
+}
 
 SuffixIndex::SuffixIndex(int cap_tokens)
     : cap_tokens_(std::max(cap_tokens, 64)),
@@ -134,12 +134,12 @@ SuffixIndex::SuffixIndex(int cap_tokens)
       head_gen_(static_cast<std::size_t>(k_suffix_buckets), 0) {}
 
 void SuffixIndex::load_corpus(const std::filesystem::path& path) {
-    os::MappedFile mf(path);
-    if (mf.size() < sizeof(SuffixCorpusHeader)) {
+    auto mf = std::make_shared<os::MappedFile>(path);
+    if (mf->size() < sizeof(SuffixCorpusHeader)) {
         throw std::runtime_error(path.string() + ": suffix corpus too small");
     }
     SuffixCorpusHeader hdr{};
-    std::memcpy(&hdr, mf.data(), sizeof(hdr));
+    std::memcpy(&hdr, mf->data(), sizeof(hdr));
     if (std::memcmp(hdr.magic, "SEPSUF01", 8) != 0) {
         throw std::runtime_error(path.string() + ": invalid suffix corpus magic");
     }
@@ -159,8 +159,8 @@ void SuffixIndex::load_corpus(const std::filesystem::path& path) {
     }
     const uint64_t tok_bytes = hdr.num_tokens * sizeof(int32_t);
     const uint64_t sa_bytes = hdr.num_entries * sizeof(uint32_t);
-    if (hdr.tokens_offset > mf.size() || tok_bytes > mf.size() - hdr.tokens_offset ||
-        hdr.sa_offset > mf.size() || sa_bytes > mf.size() - hdr.sa_offset) {
+    if (hdr.tokens_offset > mf->size() || tok_bytes > mf->size() - hdr.tokens_offset ||
+        hdr.sa_offset > mf->size() || sa_bytes > mf->size() - hdr.sa_offset) {
         throw std::runtime_error(path.string() + ": truncated suffix corpus payload");
     }
     const uint64_t tokens_end = hdr.tokens_offset + tok_bytes;
@@ -168,8 +168,8 @@ void SuffixIndex::load_corpus(const std::filesystem::path& path) {
     if (!(tokens_end <= hdr.sa_offset || sa_end <= hdr.tokens_offset)) {
         throw std::runtime_error(path.string() + ": overlapping suffix corpus payload");
     }
-    const auto* toks = reinterpret_cast<const int32_t*>(mf.data() + hdr.tokens_offset);
-    const auto* sa = reinterpret_cast<const uint32_t*>(mf.data() + hdr.sa_offset);
+    const auto* toks = reinterpret_cast<const int32_t*>(mf->data() + hdr.tokens_offset);
+    const auto* sa = reinterpret_cast<const uint32_t*>(mf->data() + hdr.sa_offset);
     if (hdr.num_entries > 0 &&
         (sa[0] >= hdr.num_tokens || sa[hdr.num_entries - 1] >= hdr.num_tokens)) {
         throw std::runtime_error(path.string() + ": corrupt suffix corpus SA bounds");
@@ -183,7 +183,7 @@ void SuffixIndex::load_corpus(const std::filesystem::path& path) {
     uint64_t fp = math::fnv1a64("seppia.draft.suffix.corpus.v1");
     fp = math::hash_combine(fp, hdr.num_tokens);
     fp = math::hash_combine(fp, hdr.num_entries);
-    fp = math::hash_combine(fp, static_cast<uint64_t>(corpus_file_.size()));
+    fp = math::hash_combine(fp, static_cast<uint64_t>(corpus_file_->size()));
     corpus_fp_ = fp;
 }
 
@@ -423,4 +423,4 @@ void SuffixIndex::build_corpus_file(const std::filesystem::path& out_path,
     os::atomic_replace(tmp, out_path);
 }
 
-}  // namespace seppia::draft
+}

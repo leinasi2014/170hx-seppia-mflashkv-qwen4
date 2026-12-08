@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -145,15 +146,18 @@ void test_enum_and_config() {
     SEPPIA_TEST_EQ(cfg.num_taps(), 4);
     SEPPIA_TEST_EQ(cfg.effective_ring_slots(65536), 2048);
 
-    const std::filesystem::path real_dir("/home/lurenss/inkling-lab/Inkling-2-Mini-DFlash2");
-    if (std::filesystem::exists(real_dir / "config.json")) {
-        SEPPIA_TEST_CHECK(is_dflash2_checkpoint(real_dir));
-        SEPPIA_TEST_CHECK(is_dflash2_checkpoint(real_dir / "config.json"));
-        const Config disk_cfg = load_config(real_dir);
-        SEPPIA_TEST_EQ(disk_cfg.hidden_size, 2304);
-        SEPPIA_TEST_EQ(disk_cfg.num_layers, 5);
-        SEPPIA_TEST_EQ(disk_cfg.mask_token_id, 200056);
-        SEPPIA_TEST_CHECK(disk_cfg.softcap_mode == SoftcapMode::after_correction);
+    if (const char* env_dir = std::getenv("SEPPIA_TEST_INKLING_DFLASH2_DIR");
+        env_dir != nullptr && env_dir[0] != '\0') {
+        const std::filesystem::path real_dir(env_dir);
+        if (std::filesystem::exists(real_dir / "config.json")) {
+            SEPPIA_TEST_CHECK(is_dflash2_checkpoint(real_dir));
+            SEPPIA_TEST_CHECK(is_dflash2_checkpoint(real_dir / "config.json"));
+            const Config disk_cfg = load_config(real_dir);
+            SEPPIA_TEST_EQ(disk_cfg.hidden_size, 2304);
+            SEPPIA_TEST_EQ(disk_cfg.num_layers, 5);
+            SEPPIA_TEST_EQ(disk_cfg.mask_token_id, 200056);
+            SEPPIA_TEST_CHECK(disk_cfg.softcap_mode == SoftcapMode::after_correction);
+        }
     }
 
     const Config q4_cfg = parse_config_json(k_qwen4_dflash2_json);
@@ -180,19 +184,22 @@ void test_enum_and_config() {
     SEPPIA_TEST_EQ(q4_cfg.target_layer_ids[0], 19);
     SEPPIA_TEST_EQ(q4_cfg.target_layer_ids[4], 35);
 
-    const std::filesystem::path q4_dir("/home/lurenss/inkling-lab/Qwen4-35B-A3B/DFlash2");
-    if (std::filesystem::exists(q4_dir / "config.json")) {
-        SEPPIA_TEST_CHECK(is_dflash2_checkpoint(q4_dir));
-        const Config disk_q4 = load_config(q4_dir);
-        SEPPIA_TEST_EQ(disk_q4.hidden_size, 2048);
-        SEPPIA_TEST_EQ(disk_q4.intermediate_size, 6144);
-        SEPPIA_TEST_EQ(disk_q4.vocab_size, 248320);
-        SEPPIA_TEST_EQ(disk_q4.mask_token_id, 248077);
-        SEPPIA_TEST_CHECK(disk_q4.is_causal);
-        SEPPIA_TEST_NEAR(disk_q4.final_logit_softcapping, 0.0, 1e-6);
-        SEPPIA_TEST_EQ(disk_q4.num_taps(), 5);
-        SEPPIA_TEST_EQ(disk_q4.target_layer_ids[0], 19);
-        SEPPIA_TEST_EQ(disk_q4.target_layer_ids[4], 35);
+    if (const char* env_q4_dir = std::getenv("SEPPIA_TEST_QWEN4_DFLASH2_DIR");
+        env_q4_dir != nullptr && env_q4_dir[0] != '\0') {
+        const std::filesystem::path q4_dir(env_q4_dir);
+        if (std::filesystem::exists(q4_dir / "config.json")) {
+            SEPPIA_TEST_CHECK(is_dflash2_checkpoint(q4_dir));
+            const Config disk_q4 = load_config(q4_dir);
+            SEPPIA_TEST_EQ(disk_q4.hidden_size, 2048);
+            SEPPIA_TEST_EQ(disk_q4.intermediate_size, 6144);
+            SEPPIA_TEST_EQ(disk_q4.vocab_size, 248320);
+            SEPPIA_TEST_EQ(disk_q4.mask_token_id, 248077);
+            SEPPIA_TEST_CHECK(disk_q4.is_causal);
+            SEPPIA_TEST_NEAR(disk_q4.final_logit_softcapping, 0.0, 1e-6);
+            SEPPIA_TEST_EQ(disk_q4.num_taps(), 5);
+            SEPPIA_TEST_EQ(disk_q4.target_layer_ids[0], 19);
+            SEPPIA_TEST_EQ(disk_q4.target_layer_ids[4], 35);
+        }
     }
 }
 

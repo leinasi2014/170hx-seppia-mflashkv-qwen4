@@ -523,7 +523,7 @@ gemv_mma_nosync_kernel(const uint8_t* __restrict__ w, const float* __restrict__ 
 }
 
 template <weights::DenseFormat Fmt, int K, int U, l2::Evict Evict>
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 4)
 gemv_topk_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
                  const __nv_bfloat16* __restrict__ x, const int32_t* __restrict__ row_map,
                  int valid_rows, int m, int top_k, uint32_t zero_opaque,
@@ -1096,6 +1096,365 @@ __global__ void __launch_bounds__(256) gemv_tile_kernel(weights::Dense w, uint32
     }
 }
 
+template <weights::DenseFormat Fmt, int MaxTiles, bool HasB>
+__device__ __forceinline__ void mma_step_batched(float (&c)[MaxTiles][4], int m_total, int g,
+                                                 const uint4& av, const uint4& bv,
+                                                 const __nv_bfloat16* xp_base, std::size_t k_stride,
+                                                 std::size_t xoff) {
+    if constexpr (Fmt == weights::DenseFormat::bf16) {
+        const uint32_t af0[4] = {av.x, HasB ? bv.x : 0u, av.y, HasB ? bv.y : 0u};
+        const uint32_t af1[4] = {av.z, HasB ? bv.z : 0u, av.w, HasB ? bv.w : 0u};
+#pragma unroll
+        for (int mt = 0; mt < MaxTiles; ++mt) {
+            const int m_base = mt * 8;
+            if (m_base < m_total) {
+                const int xm = m_base + g;
+                const uint4 x0 =
+                    (xm < m_total)
+                        ? load_x_u4(xp_base + static_cast<std::size_t>(xm) * k_stride + xoff)
+                        : make_uint4(0u, 0u, 0u, 0u);
+                mma_m16n8k16_bf16(c[mt], af0, x0.x, x0.y);
+                mma_m16n8k16_bf16(c[mt], af1, x0.z, x0.w);
+            }
+        }
+    } else {
+        const uint32_t aw[4] = {av.x, av.y, av.z, av.w};
+        const uint32_t bw[4] = {bv.x, bv.y, bv.z, bv.w};
+        auto lo = [](uint32_t w) {
+            return Fmt == weights::DenseFormat::int8 ? i8_sm_lo_to_bf16x2(w)
+                                                     : e4m3_lo_to_bf16x2(w);
+        };
+        auto hi = [](uint32_t w) {
+            return Fmt == weights::DenseFormat::int8 ? i8_sm_hi_to_bf16x2(w)
+                                                     : e4m3_hi_to_bf16x2(w);
+        };
+#pragma unroll
+        for (int sp = 0; sp < 2; ++sp) {
+            const int s0 = 2 * sp;
+            const int s1 = s0 + 1;
+            const uint32_t af0[4] = {lo(aw[s0]), HasB ? lo(bw[s0]) : 0u, hi(aw[s0]),
+                                     HasB ? hi(bw[s0]) : 0u};
+            const uint32_t af1[4] = {lo(aw[s1]), HasB ? lo(bw[s1]) : 0u, hi(aw[s1]),
+                                     HasB ? hi(bw[s1]) : 0u};
+#pragma unroll
+            for (int mt = 0; mt < MaxTiles; ++mt) {
+                const int m_base = mt * 8;
+                if (m_base < m_total) {
+                    const int xm = m_base + g;
+                    const uint4 xv =
+                        (xm < m_total)
+                            ? load_x_u4(xp_base + static_cast<std::size_t>(xm) * k_stride + xoff +
+                                        static_cast<std::size_t>(sp) * 8u)
+                            : make_uint4(0u, 0u, 0u, 0u);
+                    mma_m16n8k16_bf16(c[mt], af0, xv.x, xv.y);
+                    mma_m16n8k16_bf16(c[mt], af1, xv.z, xv.w);
+                }
+            }
+        }
+    }
+}
+
+template <weights::DenseFormat Fmt, int K, int NJ, int U, int MaxTiles, l2::Evict Evict, bool Pred>
+__device__ __forceinline__ void mma_k_loop_batched(float (&c)[MaxTiles][4], int m_total, int g,
+                                                   const uint8_t* wa, const uint8_t* wb,
+                                                   const __nv_bfloat16* xp_base, bool la, bool lb,
+                                                   uint64_t wpol, uint32_t zero_opaque,
+                                                   bool& waited) {
+    constexpr int k_cpl = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
+    constexpr int k_span = 4 * k_cpl;
+    constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
+    constexpr std::size_t k_span_bytes = static_cast<std::size_t>(k_span) * k_elem_bytes;
+
+#pragma unroll 1
+    for (int jb = 0; jb < NJ; jb += U) {
+        uint4 a_vec[U], b_vec[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const std::size_t off = static_cast<std::size_t>(jb + u) * k_span_bytes;
+            if constexpr (Pred) {
+                a_vec[u] = la ? l2::ld_stream_256b<Evict>(wa + off, wpol)
+                              : make_uint4(0u, 0u, 0u, 0u);
+                b_vec[u] = lb ? l2::ld_stream_256b<Evict>(wb + off, wpol)
+                              : make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                (void)la;
+                (void)lb;
+                a_vec[u] = l2::ld_stream_256b<Evict>(wa + off, wpol);
+                b_vec[u] = l2::ld_stream_256b<Evict>(wb + off, wpol);
+            }
+        }
+        if (!waited) {
+            pdl_fence_and_launch(zero_opaque);
+            waited = true;
+        }
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const std::size_t xoff = static_cast<std::size_t>(jb + u) * k_span;
+            mma_step_batched<Fmt, MaxTiles, true>(c, m_total, g, a_vec[u], b_vec[u], xp_base,
+                                                  static_cast<std::size_t>(K), xoff);
+        }
+    }
+}
+
+template <weights::DenseFormat Fmt, int K, int MaxTiles, int NJ, int U, class Epi, l2::Evict Evict>
+__device__ __forceinline__ void mma_run_rows_batched(float (&c)[MaxTiles][4], int m_total,
+                                                     const uint8_t* w, int rows, int r0, int ia,
+                                                     int ib, int wra, int wrb, std::size_t c0,
+                                                     std::size_t c0_bytes, int g, uint64_t wpol,
+                                                     uint32_t zero_opaque, const Epi& epi) {
+    static_assert(Epi::k_inputs == 1);
+    constexpr std::size_t k_row_bytes =
+        static_cast<std::size_t>(K) * ((Fmt != weights::DenseFormat::bf16) ? 1 : 2);
+    bool waited = false;
+    const __nv_bfloat16* xp_base = epi.x_of(0) + c0;
+    if (r0 + 16 <= rows) {
+        const uint8_t* wa = w + static_cast<std::size_t>(wra) * k_row_bytes + c0_bytes;
+        const uint8_t* wb = w + static_cast<std::size_t>(wrb) * k_row_bytes + c0_bytes;
+        mma_k_loop_batched<Fmt, K, NJ, U, MaxTiles, Evict, false>(
+            c, m_total, g, wa, wb, xp_base, true, true, wpol, zero_opaque, waited);
+    } else {
+        const bool la = (ia == 0);
+        const bool lb = (ib == 0);
+        const uint8_t* wa = w + static_cast<std::size_t>(la ? wra : 0) * k_row_bytes + c0_bytes;
+        const uint8_t* wb = w + static_cast<std::size_t>(lb ? wrb : 0) * k_row_bytes + c0_bytes;
+        mma_k_loop_batched<Fmt, K, NJ, U, MaxTiles, Evict, true>(
+            c, m_total, g, wa, wb, xp_base, la, lb, wpol, zero_opaque, waited);
+    }
+}
+
+template <weights::DenseFormat Fmt, int K, int MaxTiles, int SplitK, int U, class Epi, bool Gather,
+          l2::Evict Evict>
+__global__ void __launch_bounds__(32 * SplitK, (SplitK <= 4) ? 2 : 1)
+gemv_mma_batched_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales, int rows,
+                        int m_total, uint32_t zero_opaque, Epi epi,
+                        const int32_t* __restrict__ row_map) {
+    static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
+    constexpr int k_cpl = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
+    constexpr int k_span = 4 * k_cpl;
+    constexpr int k_ks = K / SplitK;
+    static_assert(k_ks % (k_span * U) == 0);
+    constexpr int k_nj = k_ks / k_span;
+    constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
+    __shared__ float cs[SplitK][8][17];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int r0 = static_cast<int>(blockIdx.x) * 16;
+    if (r0 >= rows) return;
+
+    const int ra = r0 + g;
+    const int rb = r0 + g + 8;
+    const int ia = ra < rows ? 0 : -1;
+    const int ib = rb < rows ? 0 : -1;
+    const std::size_t c0 = static_cast<std::size_t>(warp * k_ks + t * k_cpl);
+    const std::size_t c0_bytes = c0 * k_elem_bytes;
+    const int wra = (Gather && ia >= 0) ? __ldg(row_map + ra) : ra;
+    const int wrb = (Gather && ib >= 0) ? __ldg(row_map + rb) : rb;
+
+    float c[MaxTiles][4];
+#pragma unroll
+    for (int mt = 0; mt < MaxTiles; ++mt) {
+        c[mt][0] = 0.0f;
+        c[mt][1] = 0.0f;
+        c[mt][2] = 0.0f;
+        c[mt][3] = 0.0f;
+    }
+
+    const uint64_t wpol = l2::policy<Evict>();
+    mma_run_rows_batched<Fmt, K, MaxTiles, k_nj, U, Epi, Evict>(
+        c, m_total, w, rows, r0, ia, ib, wra, wrb, c0, c0_bytes, g, wpol, zero_opaque, epi);
+
+#pragma unroll
+    for (int mt = 0; mt < MaxTiles; ++mt) {
+        const int m_base = mt * 8;
+        if (m_base < m_total) {
+            cs[warp][2 * t][g] = c[mt][0];
+            cs[warp][2 * t + 1][g] = c[mt][1];
+            cs[warp][2 * t][g + 8] = c[mt][2];
+            cs[warp][2 * t + 1][g + 8] = c[mt][3];
+            __syncthreads();
+            const int tm = (m_total - m_base < 8) ? (m_total - m_base) : 8;
+            for (int k = tid; k < 16 * tm; k += 32 * SplitK) {
+                const int m = k >> 4;
+                const int r = k & 15;
+                const int row = r0 + r;
+                if (row < rows) {
+                    float s = 0.0f;
+#pragma unroll
+                    for (int sk = 0; sk < SplitK; ++sk) s += cs[sk][m][r];
+                    const std::size_t wrow = Gather ? static_cast<std::size_t>(__ldg(row_map + row))
+                                                    : static_cast<std::size_t>(row);
+                    epi.store1(row, m_base + m, s * native_row_scale<Fmt>(scales, wrow));
+                }
+            }
+            if (m_base + 8 < m_total) __syncthreads();
+        }
+    }
+}
+
+template <weights::DenseFormat Fmt, int K, int MaxTiles, int WarpSplitK, int GridSplitK, int U,
+          class Epi, l2::Evict Evict>
+__global__ void __launch_bounds__(32 * WarpSplitK, (WarpSplitK <= 4) ? 2 : 1)
+gemv_mma_grid_splitk_batched_kernel(const uint8_t* __restrict__ w,
+                                    const float* __restrict__ scales, int rows, int m_total,
+                                    float* __restrict__ split_partial,
+                                    uint32_t* __restrict__ split_done, uint32_t zero_opaque,
+                                    Epi epi) {
+    static_assert(Epi::k_inputs == 1 && Epi::k_scatter && Epi::k_allow_splitk);
+    constexpr int k_max_m = MaxTiles * 8;
+    constexpr int k_cpl = (Fmt != weights::DenseFormat::bf16) ? 16 : 8;
+    constexpr int k_span = 4 * k_cpl;
+    constexpr int k_total_sk = WarpSplitK * GridSplitK;
+    constexpr int k_ks = K / k_total_sk;
+    static_assert(K % k_total_sk == 0);
+    static_assert(k_ks % (k_span * U) == 0);
+    constexpr int k_nj = k_ks / k_span;
+    constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
+    __shared__ float cs[WarpSplitK][8][17];
+    __shared__ bool sm_is_last;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int bx = static_cast<int>(blockIdx.x);
+    const int gsk = static_cast<int>(blockIdx.y);
+    const int r0 = bx * 16;
+    if (r0 >= rows) return;
+
+    const int ra = r0 + g;
+    const int rb = r0 + g + 8;
+    const int ia = (ra < rows) ? 0 : -1;
+    const int ib = (rb < rows) ? 0 : -1;
+    const std::size_t c0 = static_cast<std::size_t>((gsk * WarpSplitK + warp) * k_ks + t * k_cpl);
+    const std::size_t c0_bytes = c0 * k_elem_bytes;
+
+    float c[MaxTiles][4];
+#pragma unroll
+    for (int mt = 0; mt < MaxTiles; ++mt) {
+        c[mt][0] = 0.0f;
+        c[mt][1] = 0.0f;
+        c[mt][2] = 0.0f;
+        c[mt][3] = 0.0f;
+    }
+
+    const uint64_t wpol = l2::policy<Evict>();
+    mma_run_rows_batched<Fmt, K, MaxTiles, k_nj, U, Epi, Evict>(
+        c, m_total, w, rows, r0, ia, ib, ra, rb, c0, c0_bytes, g, wpol, zero_opaque, epi);
+
+    const std::size_t slot_base =
+        (static_cast<std::size_t>(bx) * GridSplitK + static_cast<std::size_t>(gsk)) *
+        (16 * k_max_m);
+#pragma unroll
+    for (int mt = 0; mt < MaxTiles; ++mt) {
+        const int m_base = mt * 8;
+        if (m_base < m_total) {
+            cs[warp][2 * t][g] = c[mt][0];
+            cs[warp][2 * t + 1][g] = c[mt][1];
+            cs[warp][2 * t][g + 8] = c[mt][2];
+            cs[warp][2 * t + 1][g + 8] = c[mt][3];
+            __syncthreads();
+            const int tm = (m_total - m_base < 8) ? (m_total - m_base) : 8;
+            for (int idx = tid; idx < 16 * tm; idx += 32 * WarpSplitK) {
+                const int pm = idx >> 4;
+                const int pr = idx & 15;
+                float s = 0.0f;
+#pragma unroll
+                for (int k = 0; k < WarpSplitK; ++k) s += cs[k][pm][pr];
+                __stcg(split_partial + slot_base + static_cast<std::size_t>(m_base + pm) * 16 + pr,
+                       s);
+            }
+            if (m_base + 8 < m_total) __syncthreads();
+        }
+    }
+
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        sm_is_last =
+            (splitk_arrive_acq_rel(split_done + bx) == static_cast<uint32_t>(GridSplitK - 1));
+    }
+    __syncthreads();
+    if (!sm_is_last) return;
+
+    for (int idx = tid; idx < 16 * m_total; idx += 32 * WarpSplitK) {
+        const int pm = idx >> 4;
+        const int pr = idx & 15;
+        const int row = r0 + pr;
+        if (row < rows) {
+            float total = 0.0f;
+            const std::size_t base_off = static_cast<std::size_t>(bx) * GridSplitK * 16 * k_max_m +
+                                         static_cast<std::size_t>(pm) * 16 + pr;
+#pragma unroll
+            for (int k = 0; k < GridSplitK; ++k) {
+                total +=
+                    __ldcg(split_partial + base_off + static_cast<std::size_t>(k) * 16 * k_max_m);
+            }
+            epi.store1(row, pm,
+                       total * native_row_scale<Fmt>(scales, static_cast<std::size_t>(row)));
+        }
+    }
+    __syncthreads();
+    if (tid == 0) __stcg(split_done + bx, 0u);
+}
+
+template <weights::DenseFormat Fmt, class Epi, bool Gather>
+__global__ void __launch_bounds__(256, 2)
+gemv_tile_batched_kernel(weights::Dense w, int m_total, uint32_t zero_opaque, Epi epi) {
+    static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
+    using Tile = WeightTile<Fmt>;
+    __shared__ float sm_acc[8][k_max_batched_decode_m];
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = static_cast<int>(blockIdx.x) * 8 + warp;
+    if (row >= w.rows) return;
+    const int phys_row = Gather ? __ldg(w.row_map + row) : row;
+    const __nv_bfloat16* x_base = epi.x_of(0);
+    const int cols = w.cols;
+
+    pdl_fence_and_launch(zero_opaque);
+
+    for (int m = lane; m < m_total; m += 32) sm_acc[warp][m] = 0.0f;
+    __syncwarp();
+
+    for (int col = lane * 8; col < cols; col += 256) {
+        const int block_idx = col / Tile::k_block_k;
+        const int sub_k = col % Tile::k_block_k;
+        const typename Tile::BlockState st = Tile::load_block(w, phys_row, block_idx);
+        float wf[8];
+        Tile::decode8_f32(st, sub_k, wf);
+#pragma unroll 1
+        for (int m_base = 0; m_base < m_total; m_base += 8) {
+            const int tm = (m_total - m_base < 8) ? (m_total - m_base) : 8;
+            float p[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (k < tm) {
+                    const uint4 xv =
+                        load_x_u4(x_base + static_cast<std::size_t>(m_base + k) * cols + col);
+                    const uint32_t xb[4] = {xv.x, xv.y, xv.z, xv.w};
+                    p[k] = detail::dot_f32x8_bf16x2(wf, xb);
+                } else {
+                    p[k] = 0.0f;
+                }
+            }
+            const float part = reduce_scatter<32, 8>(p);
+            if (lane < tm) sm_acc[warp][m_base + lane] += part;
+        }
+    }
+
+    __syncwarp();
+    const float scale = Tile::load_row_scale(w, phys_row);
+    for (int m = lane; m < m_total; m += 32) {
+        epi.store1(row, m, sm_acc[warp][m] * scale);
+    }
+}
+
 bool prefer_int8_m1_tc(const gpu::Facts& facts, const gpu::Paths& paths, bool allow_tc_hint) {
     if (paths.dense_m1 == gpu::DenseM1Path::tensor_core) return true;
     if (!allow_tc_hint || facts.cc() < 90 || facts.sms <= 0 || facts.sm_clock_khz <= 0 ||
@@ -1115,17 +1474,30 @@ bool is_wave_balanced(int rows, int n_tile, const gpu::Facts& facts) {
 }
 
 constexpr int k_q8_max_inputs = 3;
-constexpr int k_q8_max_m = 8;
+constexpr int k_q8_max_m = k_max_batched_decode_m;
 constexpr int k_q8_max_blocks = 512;
 constexpr int k_q8_splitk = 8;
 constexpr int k_q8_splitk_max_tiles = 32;
 constexpr int k_q8_splitk2_max_tiles = 128;
+constexpr std::size_t k_q8_stream_slots = 16;
+constexpr std::size_t k_q8_pinned_stream_slots = 8;
+constexpr std::uintptr_t k_q8_empty_stream_key = ~static_cast<std::uintptr_t>(0);
+
+constexpr std::size_t align_q8_256(std::size_t n) noexcept {
+    return (n + 255u) & ~static_cast<std::size_t>(255u);
+}
 
 struct Q8ScratchDev {
     int32_t* qs = nullptr;
     float2* ds = nullptr;
     float* split_partial = nullptr;
     uint32_t* split_done = nullptr;
+};
+
+struct Q8StreamScratchSlot {
+    cuda::DeviceBuffer buf{};
+    std::atomic<std::uintptr_t> key{k_q8_empty_stream_key};
+    std::atomic<std::byte*> ptr{nullptr};
 };
 
 bool dp4a_eligible(const weights::Dense& w) noexcept {
@@ -1142,57 +1514,95 @@ bool dp4a_eligible(const weights::Dense& w) noexcept {
     return (reinterpret_cast<std::uintptr_t>(w.data) & 3u) == 0u;
 }
 
-Q8ScratchDev q8_scratch_for_current_device() {
-    constexpr std::size_t k_qs_bytes = static_cast<std::size_t>(k_q8_max_inputs) * k_q8_max_m *
-                                       k_q8_max_blocks * 8 * sizeof(int32_t);
-    constexpr std::size_t k_ds_bytes =
-        static_cast<std::size_t>(k_q8_max_inputs) * k_q8_max_m * k_q8_max_blocks * sizeof(float2);
+Q8ScratchDev q8_scratch_for_stream(Stream stream) {
+    constexpr std::size_t k_qs_bytes = align_q8_256(
+        static_cast<std::size_t>(k_q8_max_inputs) * k_q8_max_m * k_q8_max_blocks * 8 *
+        sizeof(int32_t));
+    constexpr std::size_t k_ds_bytes = align_q8_256(
+        static_cast<std::size_t>(k_q8_max_inputs) * k_q8_max_m * k_q8_max_blocks * sizeof(float2));
     constexpr std::size_t k_max_tile_splits =
         (static_cast<std::size_t>(k_q8_splitk_max_tiles) * k_q8_splitk) >
                 (static_cast<std::size_t>(k_q8_splitk2_max_tiles) * 2)
             ? (static_cast<std::size_t>(k_q8_splitk_max_tiles) * k_q8_splitk)
             : (static_cast<std::size_t>(k_q8_splitk2_max_tiles) * 2);
     constexpr std::size_t k_partial_bytes =
-        k_max_tile_splits * 16 * k_q8_max_m * sizeof(float);
+        align_q8_256(k_max_tile_splits * 16 * k_q8_max_m * sizeof(float));
     constexpr std::size_t k_done_bytes =
-        static_cast<std::size_t>(k_q8_splitk2_max_tiles) * sizeof(uint32_t);
+        align_q8_256(static_cast<std::size_t>(k_q8_splitk2_max_tiles) * sizeof(uint32_t));
+    constexpr int k_q8_max_devices = 16;
     static std::mutex mu;
-    static std::array<cuda::DeviceBuffer, 16> bufs;
-    static std::array<std::atomic<std::byte*>, 16> ptrs{};
+    static Q8StreamScratchSlot table[k_q8_max_devices][k_q8_stream_slots];
+    static std::size_t recycle_rr[k_q8_max_devices]{};
     int dev = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
-    SEPPIA_CHECK(dev >= 0 && dev < static_cast<int>(bufs.size()), "dense: invalid CUDA device");
+    SEPPIA_CHECK(dev >= 0 && dev < k_q8_max_devices, "dense: invalid CUDA device");
     const auto d = static_cast<std::size_t>(dev);
-    std::byte* base = ptrs[d].load(std::memory_order_acquire);
-    if (base == nullptr) {
-        std::lock_guard<std::mutex> lock(mu);
-        base = ptrs[d].load(std::memory_order_relaxed);
-        if (base == nullptr) {
-            cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
-            const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-            struct RestoreCaptureMode {
-                cudaStreamCaptureMode mode;
-                bool active;
-                ~RestoreCaptureMode() noexcept {
-                    if (active) (void)cudaThreadExchangeStreamCaptureMode(&mode);
-                }
-            } restore{prev_mode, swapped};
-            bufs[d] = cuda::DeviceBuffer(k_qs_bytes + k_ds_bytes + k_partial_bytes + k_done_bytes);
-            base = static_cast<std::byte*>(bufs[d].data());
-            cuda::OwnedStream init_stream = cuda::OwnedStream::create();
-            CUDA_CHECK(cudaMemsetAsync(base + k_qs_bytes + k_ds_bytes + k_partial_bytes, 0,
-                                       k_done_bytes, init_stream.get()));
-            cuda::Event init_done = cuda::Event::create();
-            init_done.record(init_stream.get());
-            init_done.sync();
-            ptrs[d].store(base, std::memory_order_release);
+    const auto stream_key =
+        reinterpret_cast<std::uintptr_t>(static_cast<cudaStream_t>(stream));
+    auto make_view = [](std::byte* base) noexcept {
+        return Q8ScratchDev{
+            reinterpret_cast<int32_t*>(base),
+            reinterpret_cast<float2*>(base + k_qs_bytes),
+            reinterpret_cast<float*>(base + k_qs_bytes + k_ds_bytes),
+            reinterpret_cast<uint32_t*>(base + k_qs_bytes + k_ds_bytes + k_partial_bytes)};
+    };
+
+    auto& slots = table[d];
+    for (std::size_t s = 0; s < k_q8_stream_slots; ++s) {
+        if (slots[s].key.load(std::memory_order_acquire) == stream_key) {
+            std::byte* base = slots[s].ptr.load(std::memory_order_acquire);
+            if (base != nullptr) return make_view(base);
         }
     }
-    return Q8ScratchDev{
-        reinterpret_cast<int32_t*>(base),
-        reinterpret_cast<float2*>(base + k_qs_bytes),
-        reinterpret_cast<float*>(base + k_qs_bytes + k_ds_bytes),
-        reinterpret_cast<uint32_t*>(base + k_qs_bytes + k_ds_bytes + k_partial_bytes)};
+
+    std::lock_guard<std::mutex> lock(mu);
+    for (std::size_t s = 0; s < k_q8_stream_slots; ++s) {
+        if (slots[s].key.load(std::memory_order_relaxed) == stream_key) {
+            std::byte* base = slots[s].ptr.load(std::memory_order_relaxed);
+            if (base != nullptr) return make_view(base);
+        }
+    }
+
+    std::size_t target = k_q8_stream_slots;
+    for (std::size_t s = 0; s < k_q8_stream_slots; ++s) {
+        if (slots[s].key.load(std::memory_order_relaxed) == k_q8_empty_stream_key) {
+            target = s;
+            break;
+        }
+    }
+    if (target == k_q8_stream_slots) {
+        constexpr std::size_t k_recycle_span = k_q8_stream_slots - k_q8_pinned_stream_slots;
+        target = k_q8_pinned_stream_slots + (recycle_rr[d]++ % k_recycle_span);
+        slots[target].key.store(k_q8_empty_stream_key, std::memory_order_release);
+        std::byte* base = slots[target].ptr.load(std::memory_order_relaxed);
+        slots[target].key.store(stream_key, std::memory_order_release);
+        return make_view(base);
+    }
+
+    std::byte* base = slots[target].ptr.load(std::memory_order_relaxed);
+    if (base == nullptr) {
+        cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
+        struct RestoreCaptureMode {
+            cudaStreamCaptureMode mode;
+            bool active;
+            ~RestoreCaptureMode() noexcept {
+                if (active) (void)cudaThreadExchangeStreamCaptureMode(&mode);
+            }
+        } restore{prev_mode, swapped};
+        slots[target].buf =
+            cuda::DeviceBuffer(k_qs_bytes + k_ds_bytes + k_partial_bytes + k_done_bytes);
+        base = static_cast<std::byte*>(slots[target].buf.data());
+        cuda::OwnedStream init_stream = cuda::OwnedStream::create();
+        CUDA_CHECK(cudaMemsetAsync(base + k_qs_bytes + k_ds_bytes + k_partial_bytes, 0,
+                                   k_done_bytes, init_stream.get()));
+        cuda::Event init_done = cuda::Event::create();
+        init_done.record(init_stream.get());
+        init_done.sync();
+        slots[target].ptr.store(base, std::memory_order_release);
+    }
+    slots[target].key.store(stream_key, std::memory_order_release);
+    return make_view(base);
 }
 
 template <int M, bool NeedsSum, class Epi>
@@ -1228,6 +1638,30 @@ quantize_x_q8_1_flat_kernel(const __nv_bfloat16* __restrict__ x, int cols, int n
     if (idx >= total) return;
     const int m = idx / nblocks;
     const int b = idx - m * nblocks;
+    float d = 0.0f;
+    float s = 0.0f;
+    quantize_x32_warp<NeedsSum>(x + static_cast<std::size_t>(m) * cols + b * 32,
+                                q8_qs + static_cast<std::size_t>(idx) * 8, d, &s, lane);
+    if (lane == 0) q8_ds[idx] = make_float2(d, s);
+}
+
+template <bool NeedsSum>
+__global__ void __launch_bounds__(128)
+quantize_x_q8_1_flat_batched_kernel(const __nv_bfloat16* __restrict__ x, int m_total, int m_padded,
+                                    int cols, int nblocks, int32_t* __restrict__ q8_qs,
+                                    float2* __restrict__ q8_ds) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int idx = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int total = m_padded * nblocks;
+    if (idx >= total) return;
+    const int m = idx / nblocks;
+    const int b = idx - m * nblocks;
+    if (m >= m_total) {
+        if (lane < 8) q8_qs[static_cast<std::size_t>(idx) * 8 + lane] = 0;
+        if (lane == 0) q8_ds[idx] = make_float2(0.0f, 0.0f);
+        return;
+    }
     float d = 0.0f;
     float s = 0.0f;
     quantize_x32_warp<NeedsSum>(x + static_cast<std::size_t>(m) * cols + b * 32,
@@ -1333,7 +1767,7 @@ gemv_dp4a_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs_base,
 }
 
 template <weights::DenseFormat Fmt, int M, int WarpsPerRow, l2::Evict Evict>
-__global__ void __launch_bounds__(256, (M <= 3 ? 4 : 3))
+__global__ void __launch_bounds__(256, (M <= 2 ? 4 : (M <= 4 ? 3 : 2)))
 gemv_swiglu_dp4a_kernel(weights::Dense w_gate, weights::Dense w_up,
                         const int32_t* __restrict__ q8_qs, const float2* __restrict__ q8_ds,
                         uint16_t* __restrict__ out_bf16, uint32_t zero_opaque) {
@@ -1839,7 +2273,7 @@ template <int M, class Epi, l2::Evict Evict>
 __global__ void __launch_bounds__(256, 2)
 gemv_mma_q8_split_k2_cta_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
                                 const float2* __restrict__ q8_ds, uint32_t zero_opaque, Epi epi) {
-    static_assert(M >= 4 && M <= k_q8_max_m);
+    static_assert(M >= 4 && M <= k_max_decode_m);
     static_assert(Epi::k_inputs == 1 && Epi::k_scatter && Epi::k_allow_splitk);
     constexpr int k_tile_rows = 16;
 
@@ -2025,7 +2459,7 @@ __device__ __forceinline__ void quantize_x_k512_smem(const __nv_bfloat16* __rest
 template <int M, class Epi, l2::Evict Evict>
 __global__ void __launch_bounds__(128, 8)
 gemv_mma_q8_split_k512_inline_kernel(weights::Dense w, uint32_t zero_opaque, Epi epi) {
-    static_assert(M >= 3 && M <= k_q8_max_m);
+    static_assert(M >= 3 && M <= k_max_decode_m);
     static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
     constexpr int k_tile_rows = 16;
 
@@ -2081,6 +2515,838 @@ gemv_mma_q8_split_k512_inline_kernel(weights::Dense w, uint32_t zero_opaque, Epi
         const float sum =
             sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] + sm.red[3][pm][pr];
         epi.store1(r0 + pr, pm, sum);
+    }
+}
+
+template <bool NeedsSum, class Epi>
+__global__ void __launch_bounds__(128)
+quantize_x_q8_1_batched_kernel(int m_total, int m_padded, int cols, int nblocks,
+                               int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds, Epi epi) {
+    static_assert(Epi::k_inputs == 1);
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int idx = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int total = m_padded * nblocks;
+    if (idx >= total) return;
+    const __nv_bfloat16* x_base = epi.x_of(0);
+    if (x_base == nullptr) return;
+    const int m = idx / nblocks;
+    const int b = idx - m * nblocks;
+    if (m >= m_total) {
+        if (lane < 8) q8_qs[static_cast<std::size_t>(idx) * 8 + lane] = 0;
+        if (lane == 0) q8_ds[idx] = make_float2(0.0f, 0.0f);
+        return;
+    }
+    float d = 0.0f;
+    float s = 0.0f;
+    quantize_x32_warp<NeedsSum>(x_base + static_cast<std::size_t>(m) * cols + b * 32,
+                                q8_qs + static_cast<std::size_t>(idx) * 8, d, &s, lane);
+    if (lane == 0) q8_ds[idx] = make_float2(d, s);
+}
+
+template <weights::DenseFormat Fmt, int WarpsPerRow, l2::Evict Evict>
+__device__ __forceinline__ void dp4a_row_accum_batched(const weights::Dense& w, int phys_row,
+                                                       int m_total, int sk, int nchunks,
+                                                       const int32_t* __restrict__ q8_qs,
+                                                       const float2* __restrict__ q8_ds,
+                                                       int nblocks, int lane, float* row_acc) {
+    const uint64_t wpol_keep = l2::policy<l2::Evict::none>();
+    const uint64_t wpol_last = l2::policy<Evict>();
+    if constexpr (Fmt == weights::DenseFormat::q8_0) {
+        const bool use_512 = (w.scales != nullptr) && ((nchunks & 1) == 0) &&
+                             ((nchunks >> 1) >= WarpsPerRow) &&
+                             ((reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u);
+        if (use_512) {
+            const int nchunks512 = nchunks >> 1;
+            for (int cb = sk; cb < nchunks512; cb += WarpsPerRow) {
+#pragma unroll 1
+                for (int m_base = 0; m_base < m_total; m_base += 8) {
+                    float acc8[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                    const int32_t* qs_t = q8_qs + static_cast<std::size_t>(m_base) * nblocks * 8;
+                    const float2* ds_t = q8_ds + static_cast<std::size_t>(m_base) * nblocks;
+                    if (m_base + 8 >= m_total) {
+                        dot512_q8_0_split<8, Evict>(w, phys_row, cb, nchunks512, qs_t, ds_t,
+                                                    nblocks, wpol_last, lane, acc8);
+                    } else {
+                        dot512_q8_0_split<8, l2::Evict::none>(w, phys_row, cb, nchunks512, qs_t,
+                                                              ds_t, nblocks, wpol_keep, lane, acc8);
+                    }
+                    const float part = reduce_scatter<32, 8>(acc8);
+                    const int tm = (m_total - m_base < 8) ? (m_total - m_base) : 8;
+                    if (lane < tm) row_acc[m_base + lane] += part;
+                }
+            }
+            return;
+        }
+    }
+    for (int cb = sk; cb < nchunks; cb += WarpsPerRow) {
+#pragma unroll 1
+        for (int m_base = 0; m_base < m_total; m_base += 8) {
+            float acc8[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            const int32_t* qs_t = q8_qs + static_cast<std::size_t>(m_base) * nblocks * 8;
+            const float2* ds_t = q8_ds + static_cast<std::size_t>(m_base) * nblocks;
+            if (m_base + 8 >= m_total) {
+                dot256_dp4a<Fmt, 8, Evict>(w, phys_row, cb, nchunks, qs_t, ds_t, nblocks, wpol_last,
+                                           lane, acc8);
+            } else {
+                dot256_dp4a<Fmt, 8, l2::Evict::none>(w, phys_row, cb, nchunks, qs_t, ds_t, nblocks,
+                                                     wpol_keep, lane, acc8);
+            }
+            const float part = reduce_scatter<32, 8>(acc8);
+            const int tm = (m_total - m_base < 8) ? (m_total - m_base) : 8;
+            if (lane < tm) row_acc[m_base + lane] += part;
+        }
+    }
+}
+
+template <weights::DenseFormat Fmt, int WarpsPerRow, class Epi, l2::Evict Evict>
+__global__ void __launch_bounds__(256, 2)
+gemv_dp4a_batched_kernel(weights::Dense w, int m_total, const int32_t* __restrict__ q8_qs,
+                         const float2* __restrict__ q8_ds, uint32_t zero_opaque, Epi epi) {
+    static_assert(WarpsPerRow == 1 || WarpsPerRow == 2 || WarpsPerRow == 4 || WarpsPerRow == 8);
+    static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
+    constexpr int k_rows_per_cta = 8 / WarpsPerRow;
+    __shared__ float sm_acc[k_rows_per_cta][WarpsPerRow][k_max_batched_decode_m];
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int lr = warp / WarpsPerRow;
+    const int sk = warp % WarpsPerRow;
+    const int row = static_cast<int>(blockIdx.x) * k_rows_per_cta + lr;
+    const bool valid = row < w.rows;
+    const int phys_row = (valid && w.row_map != nullptr) ? __ldg(w.row_map + row) : row;
+    const int nblocks = w.cols >> 5;
+    const int nchunks = w.cols >> 8;
+
+    pdl_fence_and_launch(zero_opaque);
+
+    for (int m = lane; m < m_total; m += 32) sm_acc[lr][sk][m] = 0.0f;
+    __syncwarp();
+
+    if (valid) {
+        dp4a_row_accum_batched<Fmt, WarpsPerRow, Evict>(w, phys_row, m_total, sk, nchunks, q8_qs,
+                                                        q8_ds, nblocks, lane, sm_acc[lr][sk]);
+    }
+
+    if constexpr (WarpsPerRow == 1) {
+        __syncwarp();
+        if (!valid) return;
+        for (int m = lane; m < m_total; m += 32) {
+            epi.store1(row, m, sm_acc[lr][0][m]);
+        }
+    } else {
+        __syncthreads();
+        if (!valid) return;
+        for (int m = sk * 32 + lane; m < m_total; m += WarpsPerRow * 32) {
+            float s = 0.0f;
+#pragma unroll
+            for (int k = 0; k < WarpsPerRow; ++k) s += sm_acc[lr][k][m];
+            epi.store1(row, m, s);
+        }
+    }
+}
+
+template <weights::DenseFormat Fmt, int WarpsPerRow, l2::Evict Evict>
+__global__ void __launch_bounds__(256, 2)
+gemv_swiglu_dp4a_batched_kernel(weights::Dense w_gate, weights::Dense w_up, int m_total,
+                                const int32_t* __restrict__ q8_qs,
+                                const float2* __restrict__ q8_ds, uint16_t* __restrict__ out_bf16,
+                                uint32_t zero_opaque) {
+    static_assert(WarpsPerRow == 1 || WarpsPerRow == 2 || WarpsPerRow == 4);
+    constexpr int k_rows_per_cta = 4 / WarpsPerRow;
+    constexpr int k_wpr2 = 2 * WarpsPerRow;
+    __shared__ float sm_acc[k_rows_per_cta][2][WarpsPerRow][k_max_batched_decode_m];
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int lr = warp / k_wpr2;
+    const int sub = warp - lr * k_wpr2;
+    const int is_up = (sub >= WarpsPerRow) ? 1 : 0;
+    const int sk = is_up ? (sub - WarpsPerRow) : sub;
+    const int row = static_cast<int>(blockIdx.x) * k_rows_per_cta + lr;
+    const bool valid = row < w_gate.rows;
+    const int nblocks = w_gate.cols >> 5;
+    const int nchunks = w_gate.cols >> 8;
+
+    pdl_fence_and_launch(zero_opaque);
+
+    for (int m = lane; m < m_total; m += 32) sm_acc[lr][is_up][sk][m] = 0.0f;
+    __syncwarp();
+
+    if (valid) {
+        weights::Dense w = w_gate;
+        if (is_up) {
+            w.data = w_up.data;
+            w.scales = w_up.scales;
+        }
+        dp4a_row_accum_batched<Fmt, WarpsPerRow, Evict>(w, row, m_total, sk, nchunks, q8_qs, q8_ds,
+                                                        nblocks, lane, sm_acc[lr][is_up][sk]);
+    }
+
+    __syncthreads();
+    if (!valid) return;
+    for (int m = sub * 32 + lane; m < m_total; m += k_wpr2 * 32) {
+        float g = 0.0f;
+        float u = 0.0f;
+#pragma unroll
+        for (int k = 0; k < WarpsPerRow; ++k) {
+            g += sm_acc[lr][0][k][m];
+            u += sm_acc[lr][1][k][m];
+        }
+        const float y = (g / (1.0f + expf(-g))) * u;
+        out_bf16[static_cast<std::size_t>(m) * w_gate.rows + row] = f32_to_bf16_bits(y);
+    }
+}
+
+template <weights::DenseFormat Fmt, int MaxTiles, class Epi, bool Gather, l2::Evict Evict>
+__global__ void __launch_bounds__(128, (MaxTiles <= 4 ? 6 : 3))
+gemv_mma_q5q6_batched_kernel(weights::Dense w, int m_total, const int32_t* __restrict__ q8_qs,
+                             const float2* __restrict__ q8_ds, uint32_t zero_opaque, Epi epi) {
+    static_assert(Fmt == weights::DenseFormat::q5_k || Fmt == weights::DenseFormat::q6_k);
+    static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
+    constexpr int k_warps = 4;
+    constexpr int k_tile_rows = 16;
+    constexpr int k_max_m = MaxTiles * 8;
+
+    union TileSmem {
+        struct {
+            uint32_t w[k_tile_rows][68];
+            union {
+                float2 q5[k_tile_rows][9];
+                float q6[k_tile_rows][17];
+            } ds;
+        } q;
+        float red[k_warps][k_max_m][17];
+    };
+    __shared__ TileSmem sm;
+
+    pdl_fence_and_launch(zero_opaque);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = lane >> 2;
+    const int t = lane & 3;
+    const int r0 = static_cast<int>(blockIdx.x) * k_tile_rows;
+    if (r0 >= w.rows) return;
+
+    const int nblocks = w.cols >> 5;
+    const int nchunks = w.cols >> 8;
+    const auto* w_bytes = static_cast<const uint8_t*>(w.data);
+    const uint64_t wpol = l2::policy<Evict>();
+
+    int phys_rows[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int row = r0 + warp * 4 + k;
+        phys_rows[k] =
+            (row < w.rows) ? ((Gather && w.row_map != nullptr) ? __ldg(w.row_map + row) : row) : 0;
+    }
+
+    float acc[MaxTiles][4];
+#pragma unroll
+    for (int mt = 0; mt < MaxTiles; ++mt) {
+        acc[mt][0] = 0.0f;
+        acc[mt][1] = 0.0f;
+        acc[mt][2] = 0.0f;
+        acc[mt][3] = 0.0f;
+    }
+
+    for (int c = 0; c < nchunks; ++c) {
+        if constexpr (Fmt == weights::DenseFormat::q5_k) {
+            uint32_t hdr_r[4];
+            uint32_t vl_r[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const std::size_t gb =
+                    static_cast<std::size_t>(phys_rows[k]) * static_cast<std::size_t>(nchunks) +
+                    static_cast<std::size_t>(c);
+                const auto* ptr_u32 =
+                    reinterpret_cast<const uint32_t*>(w_bytes + gb * sizeof(BlockQ5_K));
+                hdr_r[k] = (lane < 12) ? detail::ld_u32_stream<Evict>(ptr_u32 + lane, wpol) : 0u;
+                vl_r[k] = detail::ld_u32_stream<Evict>(ptr_u32 + 12 + lane, wpol);
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int r_local = warp * 4 + k;
+                unpack_q5k_to_smem(hdr_r[k], vl_r[k], lane, sm.q.w[r_local], sm.q.ds.q5[r_local]);
+            }
+        } else {
+            uint32_t u0_r[4];
+            uint32_t u1_r[4];
+            bool odd_r[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const std::size_t gb =
+                    static_cast<std::size_t>(phys_rows[k]) * static_cast<std::size_t>(nchunks) +
+                    static_cast<std::size_t>(c);
+                load_q6k_raw_warp<Evict>(w_bytes, gb, wpol, lane, u0_r[k], u1_r[k], odd_r[k]);
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int r_local = warp * 4 + k;
+                unpack_q6k_to_smem(u0_r[k], u1_r[k], odd_r[k], lane, sm.q.w[r_local],
+                                   sm.q.ds.q6[r_local]);
+            }
+        }
+        __syncthreads();
+
+        const int blk_base = c << 3;
+#pragma unroll
+        for (int ws = 0; ws < 2; ++ws) {
+            const int sb = warp * 2 + ws;
+            if constexpr (Fmt == weights::DenseFormat::q5_k) {
+                const uint32_t a_op[4] = {sm.q.w[rg][sb * 8 + t], sm.q.w[rg + 8][sb * 8 + t],
+                                          sm.q.w[rg][sb * 8 + 4 + t],
+                                          sm.q.w[rg + 8][sb * 8 + 4 + t]};
+                const float2 dm_a = sm.q.ds.q5[rg][sb];
+                const float2 dm_b = sm.q.ds.q5[rg + 8][sb];
+#pragma unroll
+                for (int mt = 0; mt < MaxTiles; ++mt) {
+                    const int m_base = mt * 8;
+                    if (m_base < m_total) {
+                        const int xm = m_base + rg;
+                        const int qoff = (xm * nblocks + blk_base + sb) * 8 + t;
+                        const uint32_t b0 =
+                            (xm < m_total) ? static_cast<uint32_t>(__ldg(q8_qs + qoff)) : 0u;
+                        const uint32_t b1 =
+                            (xm < m_total) ? static_cast<uint32_t>(__ldg(q8_qs + qoff + 4)) : 0u;
+                        int32_t d_int[4] = {0, 0, 0, 0};
+                        mma_m16n8k32_s8(d_int, a_op, b0, b1);
+                        const int m0 = m_base + 2 * t;
+                        const int m1 = m0 + 1;
+                        const float2 xd0 = (m0 < m_total)
+                                               ? __ldg(q8_ds + m0 * nblocks + blk_base + sb)
+                                               : make_float2(0.0f, 0.0f);
+                        const float2 xd1 = (m1 < m_total)
+                                               ? __ldg(q8_ds + m1 * nblocks + blk_base + sb)
+                                               : make_float2(0.0f, 0.0f);
+                        acc[mt][0] = fmaf(dm_a.x * xd0.x, static_cast<float>(d_int[0]),
+                                          fmaf(-dm_a.y, xd0.y, acc[mt][0]));
+                        acc[mt][1] = fmaf(dm_a.x * xd1.x, static_cast<float>(d_int[1]),
+                                          fmaf(-dm_a.y, xd1.y, acc[mt][1]));
+                        acc[mt][2] = fmaf(dm_b.x * xd0.x, static_cast<float>(d_int[2]),
+                                          fmaf(-dm_b.y, xd0.y, acc[mt][2]));
+                        acc[mt][3] = fmaf(dm_b.x * xd1.x, static_cast<float>(d_int[3]),
+                                          fmaf(-dm_b.y, xd1.y, acc[mt][3]));
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    const uint32_t a_op[4] = {sm.q.w[rg][sb * 8 + p * 4 + t],
+                                              sm.q.w[rg + 8][sb * 8 + p * 4 + t], 0u, 0u};
+                    const float ds_a = sm.q.ds.q6[rg][2 * sb + p];
+                    const float ds_b = sm.q.ds.q6[rg + 8][2 * sb + p];
+#pragma unroll
+                    for (int mt = 0; mt < MaxTiles; ++mt) {
+                        const int m_base = mt * 8;
+                        if (m_base < m_total) {
+                            const int xm = m_base + rg;
+                            const uint32_t bx =
+                                (xm < m_total) ? static_cast<uint32_t>(__ldg(
+                                                     q8_qs + (xm * nblocks + blk_base + sb) * 8 +
+                                                     p * 4 + t))
+                                               : 0u;
+                            int32_t d_int[4] = {0, 0, 0, 0};
+                            mma_m16n8k32_s8(d_int, a_op, bx, 0u);
+                            const int m0 = m_base + 2 * t;
+                            const int m1 = m0 + 1;
+                            const float xd0 =
+                                (m0 < m_total) ? __ldg(q8_ds + m0 * nblocks + blk_base + sb).x
+                                               : 0.0f;
+                            const float xd1 =
+                                (m1 < m_total) ? __ldg(q8_ds + m1 * nblocks + blk_base + sb).x
+                                               : 0.0f;
+                            acc[mt][0] = fmaf(ds_a * xd0, static_cast<float>(d_int[0]), acc[mt][0]);
+                            acc[mt][1] = fmaf(ds_a * xd1, static_cast<float>(d_int[1]), acc[mt][1]);
+                            acc[mt][2] = fmaf(ds_b * xd0, static_cast<float>(d_int[2]), acc[mt][2]);
+                            acc[mt][3] = fmaf(ds_b * xd1, static_cast<float>(d_int[3]), acc[mt][3]);
+                        }
+                    }
+                }
+            }
+        }
+        if (c + 1 < nchunks) __syncthreads();
+    }
+
+    __syncthreads();
+#pragma unroll
+    for (int mt = 0; mt < MaxTiles; ++mt) {
+        const int m_base = mt * 8;
+        const int m0 = m_base + 2 * t;
+        const int m1 = m0 + 1;
+        if (m0 < m_total) {
+            sm.red[warp][m0][rg] = acc[mt][0];
+            sm.red[warp][m0][rg + 8] = acc[mt][2];
+        }
+        if (m1 < m_total) {
+            sm.red[warp][m1][rg] = acc[mt][1];
+            sm.red[warp][m1][rg + 8] = acc[mt][3];
+        }
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < 16 * m_total; idx += 128) {
+        const int pm = idx >> 4;
+        const int pr = idx & 15;
+        if ((r0 + pr) < w.rows) {
+            const float sum =
+                sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] + sm.red[3][pm][pr];
+            epi.store1(r0 + pr, pm, sum);
+        }
+    }
+}
+
+template <int MaxTiles>
+union MmaQ8BatchedTileSmem {
+    MmaQ8TileStage q[2];
+    float red[4][MaxTiles * 8][17];
+};
+
+static_assert(sizeof(MmaQ8BatchedTileSmem<8>) == 18432);
+
+template <int MaxTiles>
+__device__ __forceinline__ void mma_q8_accum_stage_batched(const MmaQ8TileStage& st, int m_total,
+                                                           int blk_base, int nblocks,
+                                                           const int32_t* __restrict__ q8_qs,
+                                                           const float2* __restrict__ q8_ds,
+                                                           int warp, int rg, int t,
+                                                           float (&acc)[MaxTiles][4]) {
+#pragma unroll
+    for (int ws = 0; ws < 4; ++ws) {
+        const int sb = warp * 4 + ws;
+        const uint32_t a_op[4] = {st.w[rg][sb * 8 + t], st.w[rg + 8][sb * 8 + t],
+                                  st.w[rg][sb * 8 + 4 + t], st.w[rg + 8][sb * 8 + 4 + t]};
+        const float d_a = quant_f16_to_f32(st.d[rg][sb]);
+        const float d_b = quant_f16_to_f32(st.d[rg + 8][sb]);
+#pragma unroll
+        for (int mt = 0; mt < MaxTiles; ++mt) {
+            const int m_base = mt * 8;
+            if (m_base < m_total) {
+                const int xm = m_base + rg;
+                uint32_t b0 = 0u;
+                uint32_t b1 = 0u;
+                if (xm < m_total) {
+                    const int qoff = (xm * nblocks + blk_base + sb) * 8 + t;
+                    b0 = static_cast<uint32_t>(__ldg(q8_qs + qoff));
+                    b1 = static_cast<uint32_t>(__ldg(q8_qs + qoff + 4));
+                }
+                int32_t d_int[4] = {0, 0, 0, 0};
+                mma_m16n8k32_s8(d_int, a_op, b0, b1);
+                const int m0 = m_base + 2 * t;
+                const int m1 = m0 + 1;
+                const float xd0 =
+                    (m0 < m_total) ? __ldg(q8_ds + m0 * nblocks + blk_base + sb).x : 0.0f;
+                const float xd1 =
+                    (m1 < m_total) ? __ldg(q8_ds + m1 * nblocks + blk_base + sb).x : 0.0f;
+                acc[mt][0] = fmaf(d_a * xd0, static_cast<float>(d_int[0]), acc[mt][0]);
+                acc[mt][1] = fmaf(d_a * xd1, static_cast<float>(d_int[1]), acc[mt][1]);
+                acc[mt][2] = fmaf(d_b * xd0, static_cast<float>(d_int[2]), acc[mt][2]);
+                acc[mt][3] = fmaf(d_b * xd1, static_cast<float>(d_int[3]), acc[mt][3]);
+            }
+        }
+    }
+}
+
+template <int MaxTiles, int SplitK, l2::Evict Evict>
+__device__ __forceinline__ void mma_q8_split_reduce_batched(
+    const weights::Dense& w, int m_total, const int (&phys_rows)[4], int sk, int nblocks,
+    int nchunks512, const int32_t* __restrict__ q8_qs, const float2* __restrict__ q8_ds,
+    uint64_t wpol, int warp, int lane, MmaQ8TileStage (&q_stage)[2],
+    float (&red)[4][MaxTiles * 8][17]) {
+    const int rg = lane >> 2;
+    const int t = lane & 3;
+    const auto* qs_u4 = reinterpret_cast<const uint4*>(w.data);
+    const auto* ds_u4 = reinterpret_cast<const uint4*>(w.scales);
+    float acc[MaxTiles][4];
+#pragma unroll
+    for (int mt = 0; mt < MaxTiles; ++mt) {
+        acc[mt][0] = 0.0f;
+        acc[mt][1] = 0.0f;
+        acc[mt][2] = 0.0f;
+        acc[mt][3] = 0.0f;
+    }
+
+    if (sk < nchunks512) {
+        mma_q8_cp_stage<Evict>(q_stage[0], qs_u4, ds_u4, phys_rows, sk, nchunks512, warp, lane,
+                               wpol);
+        cp_async_commit();
+        if (sk + SplitK < nchunks512) {
+            mma_q8_cp_stage<Evict>(q_stage[1], qs_u4, ds_u4, phys_rows, sk + SplitK, nchunks512,
+                                   warp, lane, wpol);
+            cp_async_commit();
+        }
+    }
+
+    int stage = 0;
+#pragma unroll 1
+    for (int c = sk; c < nchunks512; c += SplitK) {
+        if (c + SplitK < nchunks512) {
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+        mma_q8_accum_stage_batched<MaxTiles>(q_stage[stage], m_total, c << 4, nblocks, q8_qs, q8_ds,
+                                             warp, rg, t, acc);
+        const int prefetch_c = c + 2 * SplitK;
+        if (prefetch_c < nchunks512) {
+            __syncthreads();
+            mma_q8_cp_stage<Evict>(q_stage[stage], qs_u4, ds_u4, phys_rows, prefetch_c, nchunks512,
+                                   warp, lane, wpol);
+            cp_async_commit();
+        }
+        stage ^= 1;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int mt = 0; mt < MaxTiles; ++mt) {
+        const int m_base = mt * 8;
+        const int m0 = m_base + 2 * t;
+        const int m1 = m0 + 1;
+        if (m0 < m_total) {
+            red[warp][m0][rg] = acc[mt][0];
+            red[warp][m0][rg + 8] = acc[mt][2];
+        }
+        if (m1 < m_total) {
+            red[warp][m1][rg] = acc[mt][1];
+            red[warp][m1][rg + 8] = acc[mt][3];
+        }
+    }
+    __syncthreads();
+}
+
+template <int MaxTiles, int SplitK, class Epi, bool Gather, l2::Evict Evict>
+__global__ void __launch_bounds__(128, (MaxTiles <= 4 ? 6 : 4))
+gemv_mma_q8_split_batched_kernel(weights::Dense w, int m_total, const int32_t* __restrict__ q8_qs,
+                                 const float2* __restrict__ q8_ds,
+                                 float* __restrict__ split_partial,
+                                 uint32_t* __restrict__ split_done, uint32_t zero_opaque,
+                                 Epi epi) {
+    static_assert(SplitK == 1 || SplitK == 2 || SplitK == 4 || SplitK == k_q8_splitk);
+    static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
+    constexpr int k_tile_rows = 16;
+    constexpr int k_max_m = MaxTiles * 8;
+
+    __shared__ MmaQ8BatchedTileSmem<MaxTiles> sm;
+    __shared__ bool sm_is_last;
+
+    if constexpr (SplitK == 1) {
+        (void)split_partial;
+        (void)split_done;
+        (void)sm_is_last;
+        pdl_fence_and_launch(zero_opaque);
+    } else {
+        pdl_wait_fenced(zero_opaque);
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int bx = static_cast<int>(blockIdx.x);
+    const int sk = (SplitK == 1) ? 0 : static_cast<int>(blockIdx.y);
+    const int r0 = bx * k_tile_rows;
+    if (r0 >= w.rows) return;
+
+    const int nblocks = w.cols >> 5;
+    const int nchunks512 = w.cols >> 9;
+    const uint64_t wpol = l2::policy<Evict>();
+
+    int phys_rows[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int row = r0 + warp * 4 + k;
+        phys_rows[k] =
+            (row < w.rows) ? ((Gather && w.row_map != nullptr) ? __ldg(w.row_map + row) : row) : 0;
+    }
+
+    mma_q8_split_reduce_batched<MaxTiles, SplitK, Evict>(w, m_total, phys_rows, sk, nblocks,
+                                                         nchunks512, q8_qs, q8_ds, wpol, warp, lane,
+                                                         sm.q, sm.red);
+
+    if constexpr (SplitK == 1) {
+        for (int idx = tid; idx < 16 * m_total; idx += 128) {
+            const int pm = idx >> 4;
+            const int pr = idx & 15;
+            if ((r0 + pr) < w.rows) {
+                const float sum =
+                    sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] + sm.red[3][pm][pr];
+                epi.store1(r0 + pr, pm, sum);
+            }
+        }
+    } else {
+        const std::size_t slot_base =
+            (static_cast<std::size_t>(bx) * SplitK + static_cast<std::size_t>(sk)) *
+            (16 * k_max_m);
+        for (int idx = tid; idx < 16 * m_total; idx += 128) {
+            const int pm = idx >> 4;
+            const int pr = idx & 15;
+            const float sum =
+                sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] + sm.red[3][pm][pr];
+            __stcg(split_partial + slot_base + static_cast<std::size_t>(pm) * 16 + pr, sum);
+        }
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+            sm_is_last =
+                (splitk_arrive_acq_rel(split_done + bx) == static_cast<uint32_t>(SplitK - 1));
+        }
+        __syncthreads();
+        if (!sm_is_last) return;
+        for (int idx = tid; idx < 16 * m_total; idx += 128) {
+            const int pm = idx >> 4;
+            const int pr = idx & 15;
+            if ((r0 + pr) < w.rows) {
+                float total = 0.0f;
+                const std::size_t base_off = static_cast<std::size_t>(bx) * SplitK * 16 * k_max_m +
+                                             static_cast<std::size_t>(pm) * 16 + pr;
+#pragma unroll
+                for (int k = 0; k < SplitK; ++k) {
+                    total += __ldcg(split_partial + base_off +
+                                    static_cast<std::size_t>(k) * 16 * k_max_m);
+                }
+                epi.store1(r0 + pr, pm, total);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) __stcg(split_done + bx, 0u);
+    }
+}
+
+template <int MaxTiles, l2::Evict Evict>
+__global__ void __launch_bounds__(128, (MaxTiles <= 4 ? 4 : 3))
+gemv_swiglu_mma_q8_split_batched_kernel(weights::Dense w_gate, weights::Dense w_up, int m_total,
+                                        const int32_t* __restrict__ q8_qs,
+                                        const float2* __restrict__ q8_ds,
+                                        float* __restrict__ split_partial,
+                                        uint32_t* __restrict__ split_done,
+                                        uint16_t* __restrict__ out_bf16, uint32_t zero_opaque) {
+    constexpr int k_tile_rows = 16;
+    constexpr int k_sk = 4;
+    constexpr int k_max_m = MaxTiles * 8;
+
+    __shared__ MmaQ8BatchedTileSmem<MaxTiles> sm;
+    __shared__ bool sm_is_last;
+
+    pdl_wait_fenced(zero_opaque);
+
+    if (static_cast<int>(blockIdx.x) * k_tile_rows >= w_gate.rows) return;
+
+    auto run_half = [&](const weights::Dense& w, int slot) {
+        const int tid = static_cast<int>(threadIdx.x);
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int bx = static_cast<int>(blockIdx.x);
+        const int sk = static_cast<int>(blockIdx.y);
+        const int r0 = bx * k_tile_rows;
+        int phys_rows[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int row = r0 + warp * 4 + k;
+            phys_rows[k] = (row < w.rows) ? row : 0;
+        }
+        mma_q8_split_reduce_batched<MaxTiles, k_sk, Evict>(
+            w, m_total, phys_rows, sk, w.cols >> 5, w.cols >> 9, q8_qs, q8_ds,
+            l2::policy<Evict>(), warp, lane, sm.q, sm.red);
+        const std::size_t slot_base =
+            (static_cast<std::size_t>(bx) * (2 * k_sk) + static_cast<std::size_t>(slot * k_sk + sk)) *
+            (16 * k_max_m);
+        for (int idx = tid; idx < 16 * m_total; idx += 128) {
+            const int pm = idx >> 4;
+            const int pr = idx & 15;
+            const float sum =
+                sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] + sm.red[3][pm][pr];
+            __stcg(split_partial + slot_base + static_cast<std::size_t>(pm) * 16 + pr, sum);
+        }
+        __syncthreads();
+    };
+
+    run_half(w_gate, 0);
+    run_half(w_up, 1);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bx = static_cast<int>(blockIdx.x);
+    const int r0 = bx * k_tile_rows;
+
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        sm_is_last =
+            (splitk_arrive_acq_rel(split_done + bx) == static_cast<uint32_t>(k_sk - 1));
+    }
+    __syncthreads();
+    if (!sm_is_last) return;
+
+    for (int idx = tid; idx < 16 * m_total; idx += 128) {
+        const int pm = idx >> 4;
+        const int pr = idx & 15;
+        if ((r0 + pr) < w_gate.rows) {
+            float g_sum = 0.0f;
+            float u_sum = 0.0f;
+            const std::size_t g_base = static_cast<std::size_t>(bx) * (2 * k_sk) * 16 * k_max_m +
+                                       static_cast<std::size_t>(pm) * 16 + pr;
+            const std::size_t u_base = g_base + static_cast<std::size_t>(k_sk) * 16 * k_max_m;
+#pragma unroll
+            for (int k = 0; k < k_sk; ++k) {
+                g_sum +=
+                    __ldcg(split_partial + g_base + static_cast<std::size_t>(k) * 16 * k_max_m);
+                u_sum +=
+                    __ldcg(split_partial + u_base + static_cast<std::size_t>(k) * 16 * k_max_m);
+            }
+            const float y = (g_sum / (1.0f + expf(-g_sum))) * u_sum;
+            out_bf16[static_cast<std::size_t>(pm) * w_gate.rows + (r0 + pr)] = f32_to_bf16_bits(y);
+        }
+    }
+    __syncthreads();
+    if (tid == 0) __stcg(split_done + bx, 0u);
+}
+
+struct alignas(16) MmaQ8K512InlineBatchedSmem {
+    MmaQ8TileStage q;
+    union {
+        struct {
+            alignas(16) int32_t x_qs[8][132];
+            float x_d[8][17];
+        } x;
+        float red[4][8][17];
+    } u;
+};
+
+__device__ __forceinline__ void quantize_x_k512_smem_batched(
+    const __nv_bfloat16* __restrict__ x_base, int tm, int32_t (&sx_qs)[8][132],
+    float (&sx_d)[8][17], int warp, int lane) {
+    const int q_id = lane >> 2;
+    const int q_lane = lane & 3;
+#pragma unroll 1
+    for (int wb = warp; wb < tm * 2; wb += 4) {
+        const int m = wb >> 1;
+        const int half = wb & 1;
+        const int b = (half << 3) + q_id;
+        const uint4 xv = load_x_u4(x_base + static_cast<std::size_t>(m) * 512u +
+                                   static_cast<std::size_t>(half) * 256u +
+                                   static_cast<std::size_t>(lane) * 8u);
+        float xf[8];
+        unpack_bf16x8(xv, xf);
+        float amax = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
+        amax = fmaxf(amax,
+                     fmaxf(fmaxf(fabsf(xf[4]), fabsf(xf[5])), fmaxf(fabsf(xf[6]), fabsf(xf[7]))));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+        const float d = amax * (1.0f / 127.0f);
+        const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        uint32_t w0 = 0u;
+        uint32_t w1 = 0u;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int32_t q0 = max(-127, min(127, __float2int_rn(xf[j] * inv_d)));
+            const int32_t q1 = max(-127, min(127, __float2int_rn(xf[j + 4] * inv_d)));
+            w0 |= (static_cast<uint32_t>(q0) & 0xFFu) << (8 * j);
+            w1 |= (static_cast<uint32_t>(q1) & 0xFFu) << (8 * j);
+        }
+        *reinterpret_cast<int2*>(sx_qs[m] + b * 8 + q_lane * 2) =
+            make_int2(static_cast<int32_t>(w0), static_cast<int32_t>(w1));
+        if (q_lane == 0) sx_d[m][b] = d;
+    }
+}
+
+__device__ __forceinline__ void mma_q8_accum_stage_smem_batched(const MmaQ8TileStage& st, int tm,
+                                                                const int32_t (&sx_qs)[8][132],
+                                                                const float (&sx_d)[8][17],
+                                                                int warp, int rg, int t,
+                                                                float (&acc)[4]) {
+#pragma unroll
+    for (int ws = 0; ws < 4; ++ws) {
+        const int sb = warp * 4 + ws;
+        const uint32_t a_op[4] = {st.w[rg][sb * 8 + t], st.w[rg + 8][sb * 8 + t],
+                                  st.w[rg][sb * 8 + 4 + t], st.w[rg + 8][sb * 8 + 4 + t]};
+        uint32_t b0 = 0u;
+        uint32_t b1 = 0u;
+        if (rg < tm) {
+            b0 = static_cast<uint32_t>(sx_qs[rg][sb * 8 + t]);
+            b1 = static_cast<uint32_t>(sx_qs[rg][sb * 8 + 4 + t]);
+        }
+        const float xd0 = (2 * t < tm) ? sx_d[2 * t][sb] : 0.0f;
+        const float xd1 = (2 * t + 1 < tm) ? sx_d[2 * t + 1][sb] : 0.0f;
+        int32_t d_int[4] = {0, 0, 0, 0};
+        mma_m16n8k32_s8(d_int, a_op, b0, b1);
+        const float d_a = quant_f16_to_f32(st.d[rg][sb]);
+        const float d_b = quant_f16_to_f32(st.d[rg + 8][sb]);
+        acc[0] = fmaf(d_a * xd0, static_cast<float>(d_int[0]), acc[0]);
+        acc[1] = fmaf(d_a * xd1, static_cast<float>(d_int[1]), acc[1]);
+        acc[2] = fmaf(d_b * xd0, static_cast<float>(d_int[2]), acc[2]);
+        acc[3] = fmaf(d_b * xd1, static_cast<float>(d_int[3]), acc[3]);
+    }
+}
+
+template <class Epi, l2::Evict Evict>
+__global__ void __launch_bounds__(128, 4)
+gemv_mma_q8_split_k512_inline_batched_kernel(weights::Dense w, int m_total, uint32_t zero_opaque,
+                                             Epi epi) {
+    static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
+    constexpr int k_tile_rows = 16;
+
+    __shared__ MmaQ8K512InlineBatchedSmem sm;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = lane >> 2;
+    const int t = lane & 3;
+    const int r0 = static_cast<int>(blockIdx.x) * k_tile_rows;
+    if (r0 >= w.rows) return;
+
+    const uint64_t wpol = l2::policy<Evict>();
+    const auto* qs_u4 = reinterpret_cast<const uint4*>(w.data);
+    const auto* ds_u4 = reinterpret_cast<const uint4*>(w.scales);
+
+    int phys_rows[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int row = r0 + warp * 4 + k;
+        phys_rows[k] = (row < w.rows) ? row : 0;
+    }
+
+    mma_q8_cp_stage<Evict>(sm.q, qs_u4, ds_u4, phys_rows, 0, 1, warp, lane, wpol);
+    cp_async_commit();
+
+    pdl_fence_and_launch(zero_opaque);
+    cp_async_wait<0>();
+    __syncthreads();
+
+    const __nv_bfloat16* x_all = epi.x_of(0);
+    const int pm = tid >> 4;
+    const int pr = tid & 15;
+#pragma unroll 1
+    for (int m_base = 0; m_base < m_total; m_base += 8) {
+        const int tm = (m_total - m_base < 8) ? (m_total - m_base) : 8;
+        quantize_x_k512_smem_batched(x_all + static_cast<std::size_t>(m_base) * 512u, tm,
+                                     sm.u.x.x_qs, sm.u.x.x_d, warp, lane);
+        __syncthreads();
+
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        mma_q8_accum_stage_smem_batched(sm.q, tm, sm.u.x.x_qs, sm.u.x.x_d, warp, rg, t, acc);
+        __syncthreads();
+
+        const int m0 = 2 * t;
+        const int m1 = m0 + 1;
+        if (m0 < tm) {
+            sm.u.red[warp][m0][rg] = acc[0];
+            sm.u.red[warp][m0][rg + 8] = acc[2];
+        }
+        if (m1 < tm) {
+            sm.u.red[warp][m1][rg] = acc[1];
+            sm.u.red[warp][m1][rg + 8] = acc[3];
+        }
+        __syncthreads();
+
+        if (pm < tm && (r0 + pr) < w.rows) {
+            const float sum = sm.u.red[0][pm][pr] + sm.u.red[1][pm][pr] + sm.u.red[2][pm][pr] +
+                              sm.u.red[3][pm][pr];
+            epi.store1(r0 + pr, m_base + pm, sum);
+        }
+        if (m_base + 8 < m_total) __syncthreads();
     }
 }
 
@@ -2473,7 +3739,7 @@ void launch_tile_format(const weights::Dense& w, int sms, bool use_pdl, bool use
     }
     if (dp4a_eligible(w)) {
         const int nblocks = w.cols >> 5;
-        const Q8ScratchDev q8 = q8_scratch_for_current_device();
+        const Q8ScratchDev q8 = q8_scratch_for_stream(stream);
         const dim3 qgrid(static_cast<unsigned>((M * nblocks + 3) / 4),
                          static_cast<unsigned>(Epi::k_inputs));
         const bool needs_sum = q8_1_needs_sum(w.format);
@@ -2592,7 +3858,7 @@ void launch_gemv_typed(const weights::Dense& w, const gpu::Facts& facts, const g
                 constexpr int k_u = (k_ks % (k_span * 4) == 0) ? 4
                                     : (k_ks % (k_span * 2) == 0) ? 2
                                                                  : 1;
-                const Q8ScratchDev q8 = q8_scratch_for_current_device();
+                const Q8ScratchDev q8 = q8_scratch_for_stream(stream);
                 const dim3 grid(static_cast<unsigned>(n_tiles), 8u);
                 launch_dense(gemv_mma_grid_splitk_kernel<Fmt, K, MM, k_wsk, k_gsk, k_u, E, Evict>,
                              grid, 32 * k_wsk, 0, 1, false, false, stream, wp, sc, rows,
@@ -2684,12 +3950,406 @@ void dispatch_gemv_m(const weights::Dense& w, const gpu::Facts& facts, const gpu
     }
 }
 
+template <weights::DenseFormat Fmt, int MaxTiles, class Epi, bool Gather, l2::Evict Evict>
+void launch_mma_q5q6_fmt_batched(const weights::Dense& w, int m_total, const Q8ScratchDev& q8,
+                                 bool use_pdl, cudaStream_t stream, Epi epi) {
+    const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
+    launch_dense(gemv_mma_q5q6_batched_kernel<Fmt, MaxTiles, Epi, Gather, Evict>, grid, 128, 0, 1,
+                 false, use_pdl, stream, w, m_total, q8.qs, q8.ds, 0u, epi);
+}
+
+template <int MaxTiles, int SplitK, class Epi, bool Gather, l2::Evict Evict>
+void launch_mma_q8_split_stage_batched(dim3 grid, bool use_pdl, cudaStream_t stream,
+                                       const weights::Dense& w, int m_total, const int32_t* q8_qs,
+                                       const float2* q8_ds, float* split_partial,
+                                       uint32_t* split_done, Epi epi) {
+    auto* fn = gemv_mma_q8_split_batched_kernel<MaxTiles, SplitK, Epi, Gather, Evict>;
+    static cuda::DeviceCache<bool> carveout;
+    (void)carveout.get([fn] {
+        CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                        cudaSharedmemCarveoutMaxShared));
+        return true;
+    });
+    launch_dense(fn, grid, 128, 0, 1, false, use_pdl, stream, w, m_total, q8_qs, q8_ds,
+                 split_partial, split_done, 0u, epi);
+}
+
+template <int MaxTiles, class Epi, bool Gather, l2::Evict Evict>
+bool try_launch_mma_q8_split_batched(const weights::Dense& w, int m_total, const Q8ScratchDev& q8,
+                                     bool use_pdl, cudaStream_t stream, Epi epi) {
+    const int nchunks = w.cols >> 8;
+    if (w.scales == nullptr || (nchunks & 1) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(w.data) & 15u) != 0u ||
+        (reinterpret_cast<std::uintptr_t>(w.scales) & 15u) != 0u) {
+        return false;
+    }
+    const int nchunks512 = nchunks >> 1;
+    const int n_tiles = (w.rows + 15) / 16;
+    if constexpr (Epi::k_allow_splitk && !Gather) {
+        if (n_tiles <= k_q8_splitk_max_tiles && nchunks512 >= k_q8_splitk) {
+            const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(k_q8_splitk));
+            launch_mma_q8_split_stage_batched<MaxTiles, k_q8_splitk, Epi, Gather, Evict>(
+                grid, false, stream, w, m_total, q8.qs, q8.ds, q8.split_partial, q8.split_done,
+                epi);
+            return true;
+        }
+        if (n_tiles <= 64 && nchunks512 >= 4) {
+            const dim3 grid(static_cast<unsigned>(n_tiles), 4u);
+            launch_mma_q8_split_stage_batched<MaxTiles, 4, Epi, Gather, Evict>(
+                grid, false, stream, w, m_total, q8.qs, q8.ds, q8.split_partial, q8.split_done,
+                epi);
+            return true;
+        }
+        if (n_tiles <= k_q8_splitk2_max_tiles && nchunks512 >= 2) {
+            const dim3 grid(static_cast<unsigned>(n_tiles), 2u);
+            launch_mma_q8_split_stage_batched<MaxTiles, 2, Epi, Gather, Evict>(
+                grid, false, stream, w, m_total, q8.qs, q8.ds, q8.split_partial, q8.split_done,
+                epi);
+            return true;
+        }
+    }
+    const dim3 grid(static_cast<unsigned>(n_tiles));
+    launch_mma_q8_split_stage_batched<MaxTiles, 1, Epi, Gather, Evict>(
+        grid, use_pdl, stream, w, m_total, q8.qs, q8.ds, nullptr, nullptr, epi);
+    return true;
+}
+
+template <int WarpsPerRow, class Epi, l2::Evict Evict>
+void launch_dp4a_gemv_wpr_batched(const weights::Dense& w, int m_total, const Q8ScratchDev& q8,
+                                  bool use_pdl, cudaStream_t stream, Epi epi) {
+    constexpr int k_rpc = 8 / WarpsPerRow;
+    const dim3 grid(static_cast<unsigned>((w.rows + k_rpc - 1) / k_rpc));
+    dispatch_dp4a_format(w.format, "dense: unsupported dp4a format", [&](auto fmt_tag) {
+        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+        launch_dense(gemv_dp4a_batched_kernel<k_fmt, WarpsPerRow, Epi, Evict>, grid, 256, 0, 1,
+                     false, use_pdl, stream, w, m_total, q8.qs, q8.ds, 0u, epi);
+    });
+}
+
+template <int MaxTiles, class Epi, bool Gather, l2::Evict Evict>
+void launch_dp4a_gemv_tiles_evict(const weights::Dense& w, int m_total, const Q8ScratchDev& q8,
+                                  int sms, bool use_pdl, cudaStream_t stream, Epi epi) {
+    if (w.format == weights::DenseFormat::q5_k) {
+        launch_mma_q5q6_fmt_batched<weights::DenseFormat::q5_k, MaxTiles, Epi, Gather, Evict>(
+            w, m_total, q8, use_pdl, stream, epi);
+        return;
+    }
+    if (w.format == weights::DenseFormat::q6_k) {
+        launch_mma_q5q6_fmt_batched<weights::DenseFormat::q6_k, MaxTiles, Epi, Gather, Evict>(
+            w, m_total, q8, use_pdl, stream, epi);
+        return;
+    }
+    if (w.format == weights::DenseFormat::q8_0 &&
+        try_launch_mma_q8_split_batched<MaxTiles, Epi, Gather, Evict>(w, m_total, q8, use_pdl,
+                                                                      stream, epi)) {
+        return;
+    }
+    if constexpr (Epi::k_allow_splitk && !Gather) {
+        const int nchunks = w.cols >> 8;
+        const int target = (sms > 0 ? sms : 82) * 4;
+        if (w.rows <= target && nchunks >= 8) {
+            launch_dp4a_gemv_wpr_batched<8, Epi, Evict>(w, m_total, q8, use_pdl, stream, epi);
+            return;
+        }
+        if (w.rows <= 2 * target && nchunks >= 4) {
+            launch_dp4a_gemv_wpr_batched<4, Epi, Evict>(w, m_total, q8, use_pdl, stream, epi);
+            return;
+        }
+        if (w.rows <= 4 * target && nchunks >= 2) {
+            launch_dp4a_gemv_wpr_batched<2, Epi, Evict>(w, m_total, q8, use_pdl, stream, epi);
+            return;
+        }
+    } else {
+        (void)sms;
+    }
+    launch_dp4a_gemv_wpr_batched<1, Epi, Evict>(w, m_total, q8, use_pdl, stream, epi);
+}
+
+template <class Epi, bool Gather, l2::Evict Evict>
+void launch_dp4a_gemv_evict_batched(const weights::Dense& w, int m_total, const Q8ScratchDev& q8,
+                                    int sms, bool use_pdl, cudaStream_t stream, Epi epi) {
+    if (m_total <= 16) {
+        launch_dp4a_gemv_tiles_evict<2, Epi, Gather, Evict>(w, m_total, q8, sms, use_pdl, stream,
+                                                            epi);
+    } else if (m_total <= 32) {
+        launch_dp4a_gemv_tiles_evict<4, Epi, Gather, Evict>(w, m_total, q8, sms, use_pdl, stream,
+                                                            epi);
+    } else {
+        launch_dp4a_gemv_tiles_evict<8, Epi, Gather, Evict>(w, m_total, q8, sms, use_pdl, stream,
+                                                            epi);
+    }
+}
+
+template <class Epi, bool Gather>
+void launch_dp4a_gemv_batched(const weights::Dense& w, int m_total, const Q8ScratchDev& q8, int sms,
+                              bool use_pdl, bool use_l2, cudaStream_t stream, Epi epi) {
+#if SEPPIA_L2_HINTS
+    if (use_l2) {
+        launch_dp4a_gemv_evict_batched<Epi, Gather, l2::Evict::first>(w, m_total, q8, sms, use_pdl,
+                                                                      stream, epi);
+        return;
+    }
+    launch_dp4a_gemv_evict_batched<Epi, Gather, l2::Evict::none>(w, m_total, q8, sms, use_pdl,
+                                                                 stream, epi);
+#else
+    (void)use_l2;
+    launch_dp4a_gemv_evict_batched<Epi, Gather, l2::Evict::none>(w, m_total, q8, sms, use_pdl,
+                                                                 stream, epi);
+#endif
+}
+
+template <int WarpsPerRow, l2::Evict Evict>
+void launch_swiglu_dp4a_wpr_batched(const weights::Dense& w_gate, const weights::Dense& w_up,
+                                    int m_total, const Q8ScratchDev& q8, uint16_t* out_u16,
+                                    bool use_pdl, cudaStream_t stream) {
+    constexpr int k_rpc = 4 / WarpsPerRow;
+    const dim3 grid(static_cast<unsigned>((w_gate.rows + k_rpc - 1) / k_rpc));
+    dispatch_dp4a_format(w_gate.format, "dense: unsupported dp4a format", [&](auto fmt_tag) {
+        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+        launch_dense(gemv_swiglu_dp4a_batched_kernel<k_fmt, WarpsPerRow, Evict>, grid, 256, 0, 1,
+                     false, use_pdl, stream, w_gate, w_up, m_total, q8.qs, q8.ds, out_u16, 0u);
+    });
+}
+
+template <int MaxTiles, l2::Evict Evict>
+void launch_swiglu_mma_q8_split_batched(dim3 grid, const weights::Dense& w_gate,
+                                        const weights::Dense& w_up, int m_total,
+                                        const Q8ScratchDev& q8, uint16_t* out_u16,
+                                        cudaStream_t stream) {
+    auto* fn = gemv_swiglu_mma_q8_split_batched_kernel<MaxTiles, Evict>;
+    static cuda::DeviceCache<bool> carveout_swiglu;
+    (void)carveout_swiglu.get([fn] {
+        CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                        cudaSharedmemCarveoutMaxShared));
+        return true;
+    });
+    launch_dense(fn, grid, 128, 0, 1, false, false, stream, w_gate, w_up, m_total, q8.qs, q8.ds,
+                 q8.split_partial, q8.split_done, out_u16, 0u);
+}
+
+template <l2::Evict Evict>
+void launch_swiglu_dp4a_evict_batched(const weights::Dense& w_gate, const weights::Dense& w_up,
+                                      int m_total, const Q8ScratchDev& q8, uint16_t* out_u16,
+                                      int target, int nchunks, bool use_pdl, cudaStream_t stream) {
+    const int n_tiles = (w_gate.rows + 15) / 16;
+    if (w_gate.format == weights::DenseFormat::q8_0 && w_gate.scales != nullptr &&
+        w_up.scales != nullptr && (nchunks & 1) == 0 && (nchunks >> 1) >= 4 &&
+        n_tiles <= k_q8_splitk_max_tiles &&
+        (reinterpret_cast<std::uintptr_t>(w_gate.data) & 15u) == 0u &&
+        (reinterpret_cast<std::uintptr_t>(w_up.data) & 15u) == 0u &&
+        (reinterpret_cast<std::uintptr_t>(w_gate.scales) & 15u) == 0u &&
+        (reinterpret_cast<std::uintptr_t>(w_up.scales) & 15u) == 0u) {
+        const dim3 grid(static_cast<unsigned>(n_tiles), 4u);
+        if (m_total <= 16) {
+            launch_swiglu_mma_q8_split_batched<2, Evict>(grid, w_gate, w_up, m_total, q8, out_u16,
+                                                         stream);
+        } else if (m_total <= 32) {
+            launch_swiglu_mma_q8_split_batched<4, Evict>(grid, w_gate, w_up, m_total, q8, out_u16,
+                                                         stream);
+        } else {
+            launch_swiglu_mma_q8_split_batched<8, Evict>(grid, w_gate, w_up, m_total, q8, out_u16,
+                                                         stream);
+        }
+        return;
+    }
+    if (w_gate.rows <= target && nchunks >= 4) {
+        launch_swiglu_dp4a_wpr_batched<4, Evict>(w_gate, w_up, m_total, q8, out_u16, use_pdl,
+                                                 stream);
+    } else if (w_gate.rows <= 2 * target && nchunks >= 2) {
+        launch_swiglu_dp4a_wpr_batched<2, Evict>(w_gate, w_up, m_total, q8, out_u16, use_pdl,
+                                                 stream);
+    } else {
+        launch_swiglu_dp4a_wpr_batched<1, Evict>(w_gate, w_up, m_total, q8, out_u16, use_pdl,
+                                                 stream);
+    }
+}
+
+void launch_swiglu_dp4a_batched(const weights::Dense& w_gate, const weights::Dense& w_up,
+                                int m_total, const Q8ScratchDev& q8, uint16_t* out_u16, int target,
+                                int nchunks, bool use_pdl, bool use_l2, cudaStream_t stream) {
+#if SEPPIA_L2_HINTS
+    if (use_l2) {
+        launch_swiglu_dp4a_evict_batched<l2::Evict::first>(w_gate, w_up, m_total, q8, out_u16,
+                                                           target, nchunks, use_pdl, stream);
+    } else {
+        launch_swiglu_dp4a_evict_batched<l2::Evict::none>(w_gate, w_up, m_total, q8, out_u16,
+                                                          target, nchunks, use_pdl, stream);
+    }
+#else
+    (void)use_l2;
+    launch_swiglu_dp4a_evict_batched<l2::Evict::none>(w_gate, w_up, m_total, q8, out_u16, target,
+                                                      nchunks, use_pdl, stream);
+#endif
+}
+
+template <class Epi, l2::Evict Evict>
+void launch_q8_split_k512_inline_batched(const weights::Dense& w, int m_total, bool use_pdl,
+                                         cudaStream_t stream, Epi epi) {
+    auto* fn = gemv_mma_q8_split_k512_inline_batched_kernel<Epi, Evict>;
+    static cuda::DeviceCache<bool> carveout;
+    (void)carveout.get([fn] {
+        CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                        cudaSharedmemCarveoutMaxShared));
+        return true;
+    });
+    const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
+    launch_dense(fn, grid, 128, 0, 1, false, use_pdl, stream, w, m_total, 0u, epi);
+}
+
+template <class Epi, bool Gather>
+void launch_tile_format_batched(const weights::Dense& w, int m_total, int sms, bool use_pdl,
+                                bool use_l2, cudaStream_t stream, Epi epi) {
+    if constexpr (!Gather) {
+        if (supports_inline_k512_q8_split(w, m_total)) {
+#if SEPPIA_L2_HINTS
+            if (use_l2) {
+                launch_q8_split_k512_inline_batched<Epi, l2::Evict::first>(w, m_total, use_pdl,
+                                                                           stream, epi);
+                return;
+            }
+#endif
+            launch_q8_split_k512_inline_batched<Epi, l2::Evict::none>(w, m_total, use_pdl, stream,
+                                                                      epi);
+            return;
+        }
+    }
+    if (dp4a_eligible(w)) {
+        const int nblocks = w.cols >> 5;
+        const int m_padded = ((m_total + 7) / 8) * 8;
+        const Q8ScratchDev q8 = q8_scratch_for_stream(stream);
+        const dim3 qgrid(static_cast<unsigned>((m_padded * nblocks + 3) / 4));
+        if (q8_1_needs_sum(w.format)) {
+            quantize_x_q8_1_batched_kernel<true, Epi>
+                <<<qgrid, 128, 0, stream>>>(m_total, m_padded, w.cols, nblocks, q8.qs, q8.ds, epi);
+        } else {
+            quantize_x_q8_1_batched_kernel<false, Epi>
+                <<<qgrid, 128, 0, stream>>>(m_total, m_padded, w.cols, nblocks, q8.qs, q8.ds, epi);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        launch_dp4a_gemv_batched<Epi, Gather>(w, m_total, q8, sms, use_pdl, use_l2, stream, epi);
+        return;
+    }
+
+    const dim3 grid(static_cast<unsigned>((w.rows + 7) / 8));
+    dispatch_quant_format(w.format, "dense: unsupported tile format", [&](auto fmt_tag) {
+        constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
+        launch_dense(gemv_tile_batched_kernel<k_fmt, Epi, Gather>, grid, 256, 0, 1, false, use_pdl,
+                     stream, w, m_total, 0u, epi);
+    });
+}
+
+template <weights::DenseFormat Fmt, int K, int MaxTiles, int SplitK, int Uq, class Epi, bool Gather,
+          l2::Evict Evict>
+void launch_gemv_typed_tiles(const weights::Dense& w, int m_total, bool use_pdl, Stream stream,
+                             Epi epi) {
+    const auto* wp = static_cast<const uint8_t*>(w.data);
+    const auto* sc = static_cast<const float*>(w.scales);
+    const int32_t* rm = w.row_map;
+    const int rows = w.rows;
+
+    if constexpr (Epi::k_allow_splitk && !Gather &&
+                  (K == 2048 || K == 4096 || K == 8192 || K == 10240)) {
+        const int n_tiles = (rows + 15) / 16;
+        const int max_tiles = (K == 2048) ? 16 : k_q8_splitk_max_tiles;
+        if (n_tiles <= max_tiles) {
+            constexpr int k_gsk = 8;
+            constexpr int k_wsk = (K == 8192) ? 8 : ((K == 4096 || K == 2048) ? 4 : 2);
+            constexpr int k_span = (Fmt == weights::DenseFormat::bf16) ? 32 : 64;
+            constexpr int k_ks = K / (k_gsk * k_wsk);
+            constexpr int k_u = (MaxTiles >= 8)               ? 1
+                                : (k_ks % (k_span * 2) == 0) ? 2
+                                                             : 1;
+            const Q8ScratchDev q8 = q8_scratch_for_stream(stream);
+            const dim3 grid(static_cast<unsigned>(n_tiles), 8u);
+            launch_dense(
+                gemv_mma_grid_splitk_batched_kernel<Fmt, K, MaxTiles, k_wsk, k_gsk, k_u, Epi,
+                                                    Evict>,
+                grid, 32 * k_wsk, 0, 1, false, false, stream, wp, sc, rows, m_total,
+                q8.split_partial, q8.split_done, 0u, epi);
+            return;
+        }
+    }
+
+    constexpr int k_span = (Fmt == weights::DenseFormat::bf16) ? 32 : 64;
+    constexpr int k_u_cap = (MaxTiles >= 8) ? 1 : 2;
+    constexpr int k_u_pref =
+        ((Fmt == weights::DenseFormat::bf16 ? k_mma_u_bf16 : Uq) < k_u_cap)
+            ? (Fmt == weights::DenseFormat::bf16 ? k_mma_u_bf16 : Uq)
+            : k_u_cap;
+    constexpr int k_ks = K / SplitK;
+    constexpr int k_u = (k_ks % (k_span * k_u_pref) == 0) ? k_u_pref
+                        : (k_ks % (k_span * 2) == 0 && k_u_cap >= 2) ? 2
+                                                                     : 1;
+    const dim3 blocks(static_cast<unsigned>((rows + 15) / 16));
+    launch_dense(gemv_mma_batched_kernel<Fmt, K, MaxTiles, SplitK, k_u, Epi, Gather, Evict>,
+                 blocks, 32 * SplitK, 0, 1, false, use_pdl, stream, wp, sc, rows, m_total, 0u, epi,
+                 rm);
+}
+
+template <weights::DenseFormat Fmt, int K, int SplitK, int Uq, class Epi, bool Gather,
+          l2::Evict Evict>
+void launch_gemv_typed_batched(const weights::Dense& w, int m_total, bool use_pdl, Stream stream,
+                               Epi epi) {
+    if (m_total <= 16) {
+        launch_gemv_typed_tiles<Fmt, K, 2, SplitK, Uq, Epi, Gather, Evict>(w, m_total, use_pdl,
+                                                                           stream, epi);
+    } else if (m_total <= 32) {
+        launch_gemv_typed_tiles<Fmt, K, 4, SplitK, Uq, Epi, Gather, Evict>(w, m_total, use_pdl,
+                                                                           stream, epi);
+    } else {
+        launch_gemv_typed_tiles<Fmt, K, 8, SplitK, Uq, Epi, Gather, Evict>(w, m_total, use_pdl,
+                                                                           stream, epi);
+    }
+}
+
+template <weights::DenseFormat Fmt, int K, int SplitK, int Uq, class Epi, bool Gather>
+void dispatch_gemv_evict_batched(const weights::Dense& w, int m_total, bool use_pdl, bool use_l2,
+                                 Stream stream, Epi epi) {
+    if (use_l2) {
+        launch_gemv_typed_batched<Fmt, K, SplitK, Uq, Epi, Gather, l2::Evict::first>(
+            w, m_total, use_pdl, stream, epi);
+    } else {
+        launch_gemv_typed_batched<Fmt, K, SplitK, Uq, Epi, Gather, l2::Evict::none>(
+            w, m_total, use_pdl, stream, epi);
+    }
+}
+
+template <int K, int SplitK, int Uq, class Epi, bool Gather>
+void dispatch_gemv_batched(const weights::Dense& w, int m_total, const gpu::Facts& facts,
+                           bool use_pdl, bool use_l2, Stream stream, Epi epi) {
+    SEPPIA_CHECK(m_total > k_max_decode_m && m_total <= k_max_batched_decode_m,
+                 "dense: m must be in 1..64");
+    if (w.format == weights::DenseFormat::fp8) {
+        (void)facts;
+        dispatch_gemv_evict_batched<weights::DenseFormat::fp8, K, SplitK, Uq, Epi, Gather>(
+            w, m_total, use_pdl, use_l2, stream, epi);
+    } else if (w.format == weights::DenseFormat::int8) {
+        (void)facts;
+        dispatch_gemv_evict_batched<weights::DenseFormat::int8, K, SplitK, Uq, Epi, Gather>(
+            w, m_total, use_pdl, use_l2, stream, epi);
+    } else if (w.format == weights::DenseFormat::bf16) {
+        (void)facts;
+        dispatch_gemv_evict_batched<weights::DenseFormat::bf16, K, SplitK, Uq, Epi, Gather>(
+            w, m_total, use_pdl, use_l2, stream, epi);
+    } else {
+        launch_tile_format_batched<Epi, Gather>(w, m_total, facts.sms, use_pdl, use_l2, stream,
+                                                epi);
+    }
+}
+
 template <int K, int Block, int SplitK, int Uq, template <int> class Epi, bool Gather,
           bool AllowInt8TcHint, class Make>
 void dispatch_gemv_impl(const weights::Dense& w, int m, const gpu::Facts& facts,
                         const gpu::Paths& paths, Stream stream, Make make) {
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    if constexpr (Epi<1>::k_inputs == 1 && Epi<1>::k_scatter) {
+        if (m > k_max_decode_m) {
+            dispatch_gemv_batched<K, SplitK, Uq, Epi<1>, Gather>(
+                w, m, facts, use_pdl, use_l2, stream, make(std::integral_constant<int, 1>{}));
+            return;
+        }
+    }
     dispatch_m(m, "dense: m must be in 1..8", [&](auto mc) {
         constexpr int MM = decltype(mc)::value;
         dispatch_gemv_m<K, MM, Block, SplitK, Uq, Epi, Gather, AllowInt8TcHint>(
@@ -2749,7 +4409,7 @@ void dispatch_gemv_topk_fmt(const weights::Dense& w, const __nv_bfloat16* x, int
     }
 }
 
-}  // namespace
+}
 
 void proj(const void* xin_bf16, int m, const weights::Dense& w, const int* segments, int nseg,
           float* out, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
@@ -2808,7 +4468,7 @@ void head(const void* x_bf16, int m, const weights::Dense& w, float* out, const 
 }
 
 bool supports_gemv(const weights::Dense& w, int rows) noexcept {
-    if (rows <= 0 || rows > k_max_decode_m) return false;
+    if (rows <= 0 || rows > k_max_batched_decode_m) return false;
     const bool native = w.format == weights::DenseFormat::bf16 ||
                         w.format == weights::DenseFormat::fp8 ||
                         w.format == weights::DenseFormat::int8;
@@ -2831,6 +4491,20 @@ void launch_gemv_tile(const weights::Dense& w, const void* x_bf16, float* out_f3
     }
 }
 
+void launch_gemv_tile_batched(const weights::Dense& w, int m_total, const void* x_bf16,
+                              float* out_f32, uint16_t* out_bf16, int sms, bool use_pdl,
+                              bool use_l2, cudaStream_t stream) {
+    SEPPIA_CHECK(m_total > k_max_decode_m && m_total <= k_max_batched_decode_m,
+                 "dense::gemv: m must be in 1..64");
+    GemvEpi<1> epi{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, out_f32, out_bf16};
+    if (w.row_map != nullptr) {
+        launch_tile_format_batched<GemvEpi<1>, true>(w, m_total, sms, use_pdl, use_l2, stream, epi);
+    } else {
+        launch_tile_format_batched<GemvEpi<1>, false>(w, m_total, sms, use_pdl, use_l2, stream,
+                                                      epi);
+    }
+}
+
 template <int M>
 void launch_dp4a_gemv_prepared(const weights::Dense& w, const Q8ScratchDev& q8, const void* x_bf16,
                                uint16_t* out_bf16, int sms, bool use_pdl, bool use_l2,
@@ -2840,6 +4514,20 @@ void launch_dp4a_gemv_prepared(const weights::Dense& w, const Q8ScratchDev& q8, 
         launch_dp4a_gemv<M, GemvEpi<M>, true>(w, q8, sms, use_pdl, use_l2, stream, epi);
     } else {
         launch_dp4a_gemv<M, GemvEpi<M>, false>(w, q8, sms, use_pdl, use_l2, stream, epi);
+    }
+}
+
+void launch_dp4a_gemv_prepared_batched(const weights::Dense& w, int m_total,
+                                       const Q8ScratchDev& q8, const void* x_bf16,
+                                       uint16_t* out_bf16, int sms, bool use_pdl, bool use_l2,
+                                       cudaStream_t stream) {
+    GemvEpi<1> epi{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, nullptr, out_bf16};
+    if (w.row_map != nullptr) {
+        launch_dp4a_gemv_batched<GemvEpi<1>, true>(w, m_total, q8, sms, use_pdl, use_l2, stream,
+                                                   epi);
+    } else {
+        launch_dp4a_gemv_batched<GemvEpi<1>, false>(w, m_total, q8, sms, use_pdl, use_l2, stream,
+                                                    epi);
     }
 }
 
@@ -2882,6 +4570,11 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
         const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
         const bool use_l2 =
             (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+        if (m > k_max_decode_m) {
+            launch_gemv_tile_batched(w, m, x_bf16, out_f32, out_bf16, facts.sms, use_pdl, use_l2,
+                                     stream);
+            return;
+        }
         dispatch_m(m, "dense::gemv: m must be in 1..8", [&](auto mc) {
             launch_gemv_tile<std::decay_t<decltype(mc)>::value>(w, x_bf16, out_f32, out_bf16,
                                                                 facts.sms, use_pdl, use_l2, stream);
@@ -2889,7 +4582,7 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
     }
 }
 
-}  // namespace
+}
 
 void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
           const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
@@ -2901,8 +4594,17 @@ void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* 
     run_gemv(x_bf16, m, k, w, nullptr, static_cast<uint16_t*>(out_bf16), facts, paths, stream);
 }
 
+void ensure_q8_scratch(Stream stream) {
+    (void)q8_scratch_for_stream(stream);
+}
+
 Q8Scratch q8_1_scratch() {
-    const Q8ScratchDev q8 = q8_scratch_for_current_device();
+    const Q8ScratchDev q8 = q8_scratch_for_stream(nullptr);
+    return Q8Scratch{q8.qs, reinterpret_cast<float*>(q8.ds)};
+}
+
+Q8Scratch q8_1_scratch(Stream stream) {
+    const Q8ScratchDev q8 = q8_scratch_for_stream(stream);
     return Q8Scratch{q8.qs, reinterpret_cast<float*>(q8.ds)};
 }
 
@@ -2922,13 +4624,26 @@ bool supports_inline_k512_q8_split(const weights::Dense& w, int m) noexcept {
 
 void prepare_q8_1(const void* x_bf16, int m, int cols, bool needs_sum, Stream stream) {
     SEPPIA_CHECK(x_bf16 != nullptr, "dense::prepare_q8_1: null input");
-    SEPPIA_CHECK(m >= 1 && m <= k_q8_max_m, "dense::prepare_q8_1: m must be in 1..8");
+    SEPPIA_CHECK(m >= 1 && m <= k_q8_max_m, "dense::prepare_q8_1: m must be in 1..64");
     SEPPIA_CHECK(cols > 0 && (cols & 255) == 0 && (cols >> 5) <= k_q8_max_blocks,
                  "dense::prepare_q8_1: invalid cols");
     const int nblocks = cols >> 5;
-    const Q8ScratchDev q8 = q8_scratch_for_current_device();
-    const dim3 qgrid(static_cast<unsigned>((m * nblocks + 3) / 4));
+    const Q8ScratchDev q8 = q8_scratch_for_stream(stream);
     const auto* xp = static_cast<const __nv_bfloat16*>(x_bf16);
+    if (m > k_max_decode_m) {
+        const int m_padded = ((m + 7) / 8) * 8;
+        const dim3 qgrid(static_cast<unsigned>((m_padded * nblocks + 3) / 4));
+        if (needs_sum) {
+            quantize_x_q8_1_flat_batched_kernel<true>
+                <<<qgrid, 128, 0, stream>>>(xp, m, m_padded, cols, nblocks, q8.qs, q8.ds);
+        } else {
+            quantize_x_q8_1_flat_batched_kernel<false>
+                <<<qgrid, 128, 0, stream>>>(xp, m, m_padded, cols, nblocks, q8.qs, q8.ds);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    const dim3 qgrid(static_cast<unsigned>((m * nblocks + 3) / 4));
     dispatch_m(m, "dense::prepare_q8_1: m must be in 1..8", [&](auto mc) {
         constexpr int MM = std::decay_t<decltype(mc)>::value;
         if (needs_sum) {
@@ -2951,9 +4666,14 @@ void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dens
     }
     SEPPIA_CHECK(out_bf16 != nullptr, "dense::gemv_bf16_prepared: null output");
     validate_dense(w, cols, true);
-    const Q8ScratchDev q8 = q8_scratch_for_current_device();
+    const Q8ScratchDev q8 = q8_scratch_for_stream(stream);
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    if (m > k_max_decode_m) {
+        launch_dp4a_gemv_prepared_batched(w, m, q8, x_bf16, static_cast<uint16_t*>(out_bf16),
+                                          facts.sms, use_pdl, use_l2, stream);
+        return;
+    }
     dispatch_m(m, "dense::gemv_bf16_prepared: m must be in 1..8", [&](auto mc) {
         launch_dp4a_gemv_prepared<std::decay_t<decltype(mc)>::value>(
             w, q8, x_bf16, static_cast<uint16_t*>(out_bf16), facts.sms, use_pdl, use_l2, stream);
@@ -2976,12 +4696,17 @@ void gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weight
                  "dense::gemv_swiglu_bf16_prepared: unsupported weights");
     validate_dense(w_gate, cols, false);
     validate_dense(w_up, cols, false);
-    const Q8ScratchDev q8 = q8_scratch_for_current_device();
+    const Q8ScratchDev q8 = q8_scratch_for_stream(stream);
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     auto* out_u16 = static_cast<uint16_t*>(out_bf16);
     const int nchunks = cols >> 8;
     const int target = (facts.sms > 0 ? facts.sms : 82) * 4;
+    if (m > k_max_decode_m) {
+        launch_swiglu_dp4a_batched(w_gate, w_up, m, q8, out_u16, target, nchunks, use_pdl, use_l2,
+                                   stream);
+        return;
+    }
     dispatch_m(m, "dense::gemv_swiglu_bf16_prepared: m must be in 1..8", [&](auto mc) {
         launch_swiglu_dp4a<std::decay_t<decltype(mc)>::value>(w_gate, w_up, q8, out_u16, target,
                                                               nchunks, use_pdl, use_l2, stream);
@@ -3027,4 +4752,4 @@ void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int va
     }
 }
 
-}  // namespace seppia::kernels::dense
+}

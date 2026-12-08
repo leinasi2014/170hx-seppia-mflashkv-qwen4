@@ -80,6 +80,8 @@ class Job {
 struct SchedulerStats {
     int waiting = 0;
     bool running = false;
+    int running_slots = 0;
+    int max_batch = 1;
     int max_queue = 0;
 };
 
@@ -101,8 +103,22 @@ class Scheduler {
     void close();
 
   private:
+    struct ActiveJob {
+        std::shared_ptr<Job> job;
+        int slot_handle = -1;
+        int emitted = 0;
+        std::vector<int32_t> generated;
+        GenerateStats last_stats{};
+        bool has_stats = false;
+    };
+
     void worker_loop();
+    void run_continuous_loop();
     void run_job(Job& job);
+    void remove_active_job(const std::shared_ptr<Job>& job);
+    void notify_finished(const Job& job, const GenerateStats& st,
+                         std::span<const int32_t> generated) const;
+    static void emit_request_log(const Job& job, const GenerateStats& st);
 
     Engine& engine_;
     const std::vector<int32_t> stop_list_;
@@ -113,8 +129,9 @@ class Scheduler {
     std::condition_variable cv_;
     std::deque<std::shared_ptr<Job>> waiting_;
     std::shared_ptr<Job> active_;
+    std::vector<std::shared_ptr<Job>> active_batch_;
     bool closed_ = false;
     std::thread worker_;
 };
 
-}  // namespace seppia
+}

@@ -342,8 +342,8 @@ WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Paths& paths,
                                int experts) {
     (void)facts;
     (void)paths;
-    SEPPIA_CHECK(max_m >= 1 && max_m <= k_max_decode_m,
-                 "dense::workspace_bytes: max_m must be in 1..8");
+    SEPPIA_CHECK(max_m >= 1 && max_m <= k_max_batched_decode_m,
+                 "dense::workspace_bytes: max_m must be in 1..64");
     SEPPIA_CHECK(experts > 0, "dense::workspace_bytes: experts must be positive");
     return WorkspaceBytes{dense_scratch_bytes(max_m, experts), dense_counter_bytes()};
 }

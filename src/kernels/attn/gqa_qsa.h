@@ -10,6 +10,7 @@
 namespace seppia::kernels::attn {
 
 inline constexpr int k_gqa_max_m = 8;
+inline constexpr int k_max_batch_lanes = 8;
 inline constexpr int k_gqa_head_dim = 256;
 inline constexpr int k_gqa_seal_halves = 2;
 inline constexpr int k_gqa_max_splits = 64;
@@ -275,5 +276,194 @@ std::size_t gqa_prefill_scratch_bytes(kv::Format format, int kv_len,
                                       const GqaShape& shape = {},
                                       int max_tokens = 2048) noexcept;
 void gqa_prefill(const GqaPrefill& args, Stream stream);
+
+struct AttnSlotPointers {
+    void* k_cache = nullptr;
+    void* v_cache = nullptr;
+    void* aux_cache = nullptr;
+    void* k_sink = nullptr;
+    void* v_sink = nullptr;
+    void* k_win = nullptr;
+    void* v_win = nullptr;
+    void* qsa_pool_fp8 = nullptr;
+    float* qsa_k_tail = nullptr;
+    float* qsa_k_tail_snap = nullptr;
+};
+static_assert(std::is_trivially_copyable_v<AttnSlotPointers>);
+static_assert(!std::is_polymorphic_v<AttnSlotPointers>);
+
+struct AttnLaneControl {
+    int32_t phys_slot = 0;
+    int32_t active = 0;
+    int64_t pos0 = 0;
+    int64_t rope_pos = 0;
+    int32_t m_valid = 0;
+    int32_t qsa_blocks = 0;
+    int32_t eff_splits = 0;
+    int32_t accepted_idx = 0;
+};
+static_assert(std::is_trivially_copyable_v<AttnLaneControl>);
+static_assert(!std::is_polymorphic_v<AttnLaneControl>);
+
+void gqa_warmup_smem_attributes(kv::Format fmt, const GqaShape& shape = {});
+
+struct QsaQkvPrepBatched {
+    const void* q_in = nullptr;
+    const void* k_in = nullptr;
+    const void* v_in = nullptr;
+    int q_in_row_stride = 0;
+    int k_in_row_stride = 0;
+    int v_in_row_stride = 0;
+    int q_in_head_stride = 0;
+    int k_in_head_stride = 0;
+    int v_in_head_stride = 0;
+    const float* q_norm_weight = nullptr;
+    const float* k_norm_weight = nullptr;
+    float norm_eps = 1e-6f;
+    int rotary_dim = 64;
+    float rope_theta = 10000000.0f;
+    int b_bucket = 1;
+    int m_stride = 1;
+    const AttnLaneControl* lanes_dev = nullptr;
+    void* q_out = nullptr;
+    void* k_out = nullptr;
+    void* v_out = nullptr;
+    GqaShape shape{};
+};
+static_assert(std::is_trivially_copyable_v<QsaQkvPrepBatched>);
+static_assert(!std::is_polymorphic_v<QsaQkvPrepBatched>);
+
+void qsa_qkv_prep_batched(const QsaQkvPrepBatched& args, Stream stream);
+
+struct QsaIdxPrepBatched {
+    const void* q_in = nullptr;
+    const void* k_in = nullptr;
+    int q_in_row_stride = 0;
+    int k_in_row_stride = 0;
+    int q_in_head_stride = 0;
+    const float* q_norm_weight = nullptr;
+    float norm_eps = 1e-6f;
+    int q_heads = 4;
+    int head_dim = k_qsa_head_dim;
+    int rotary_dim = 64;
+    float rope_theta = 10000000.0f;
+    int b_bucket = 1;
+    int m_stride = 1;
+    const AttnLaneControl* lanes_dev = nullptr;
+    void* q_out = nullptr;
+    void* k_out = nullptr;
+};
+static_assert(std::is_trivially_copyable_v<QsaIdxPrepBatched>);
+static_assert(!std::is_polymorphic_v<QsaIdxPrepBatched>);
+
+void qsa_idx_prep_batched(const QsaIdxPrepBatched& args, Stream stream);
+
+struct GqaPackKvBatched {
+    kv::Format format = kv::Format::bf16;
+    const void* k = nullptr;
+    const void* v = nullptr;
+    int k_row_stride = 0;
+    int v_row_stride = 0;
+    int b_bucket = 1;
+    int m_stride = 1;
+    const AttnLaneControl* lanes_dev = nullptr;
+    const AttnSlotPointers* slots_dev = nullptr;
+    GqaShape shape{};
+};
+static_assert(std::is_trivially_copyable_v<GqaPackKvBatched>);
+static_assert(!std::is_polymorphic_v<GqaPackKvBatched>);
+
+void gqa_pack_kv_batched(const GqaPackKvBatched& args, Stream stream);
+
+struct QsaIndexAppendBatched {
+    const void* k_raw = nullptr;
+    int k_raw_row_stride = 0;
+    const float* k_norm_weight = nullptr;
+    float norm_eps = 1e-6f;
+    int rotary_dim = 64;
+    float rope_theta = 10000000.0f;
+    int head_dim = k_qsa_head_dim;
+    int compress_ratio = k_qsa_compress_ratio;
+    int b_bucket = 1;
+    int m_stride = 1;
+    const AttnLaneControl* lanes_dev = nullptr;
+    const AttnSlotPointers* slots_dev = nullptr;
+    bool record_tail_snap = false;
+};
+static_assert(std::is_trivially_copyable_v<QsaIndexAppendBatched>);
+static_assert(!std::is_polymorphic_v<QsaIndexAppendBatched>);
+
+void qsa_index_append_only_batched(const QsaIndexAppendBatched& args, Stream stream);
+
+struct QsaIndexSelectBatched {
+    const void* q_idx = nullptr;
+    int q_idx_row_stride = 0;
+    const void* k_raw = nullptr;
+    int k_raw_row_stride = 0;
+    const float* k_norm_weight = nullptr;
+    float norm_eps = 1e-6f;
+    int rotary_dim = 64;
+    float rope_theta = 10000000.0f;
+    int b_bucket = 1;
+    int m_stride = 1;
+    int q_heads = 4;
+    int head_dim = k_qsa_head_dim;
+    int compress_ratio = k_qsa_compress_ratio;
+    int budget_tokens = 2048;
+    int max_qsa_blocks = 0;
+    const AttnLaneControl* lanes_dev = nullptr;
+    const AttnSlotPointers* slots_dev = nullptr;
+    bool record_tail_snap = false;
+    void* scratch = nullptr;
+    std::size_t scratch_bytes = 0;
+    int32_t* selected_blocks = nullptr;
+    int32_t* selected_counts = nullptr;
+};
+static_assert(std::is_trivially_copyable_v<QsaIndexSelectBatched>);
+static_assert(!std::is_polymorphic_v<QsaIndexSelectBatched>);
+
+std::size_t qsa_batch_index_select_scratch_bytes(int max_batch, int max_m, int max_blocks) noexcept;
+void qsa_index_select_batched(const QsaIndexSelectBatched& args, Stream stream);
+
+struct GqaDecodeBatched {
+    const void* q = nullptr;
+    const void* gate = nullptr;
+    int gate_head_stride = 0;
+    int gate_row_stride = 0;
+    int b_bucket = 1;
+    int m_stride = 1;
+    kv::Format format = kv::Format::bf16;
+    const AttnLaneControl* lanes_dev = nullptr;
+    const AttnSlotPointers* slots_dev = nullptr;
+    int max_ctx_tokens = 0;
+    bool sparse_qsa = true;
+    const int32_t* selected_blocks = nullptr;
+    int top_blocks = 0;
+    int compress_ratio = k_qsa_compress_ratio;
+    int budget_tokens = 2048;
+    int max_splits = 0;
+    float scale = 0.0f;
+    void* scratch = nullptr;
+    std::size_t scratch_bytes = 0;
+    void* out = nullptr;
+    GqaShape shape{};
+    int32_t* out_q8_qs = nullptr;
+    float* out_q8_ds = nullptr;
+    void* sparse_union_scratch = nullptr;
+    std::size_t sparse_union_scratch_bytes = 0;
+};
+static_assert(std::is_trivially_copyable_v<GqaDecodeBatched>);
+static_assert(!std::is_polymorphic_v<GqaDecodeBatched>);
+
+constexpr std::size_t gqa_batch_sparse_union_scratch_bytes(int max_batch, int max_m,
+                                                           int max_top_blocks) noexcept {
+    if (max_batch <= 0) return 0;
+    return static_cast<std::size_t>(max_batch) *
+           gqa_sparse_union_scratch_bytes(max_m, max_top_blocks);
+}
+
+std::size_t gqa_batch_decode_scratch_bytes(int max_batch, int max_m,
+                                           const GqaShape& shape = {}) noexcept;
+void gqa_decode_batched(const GqaDecodeBatched& args, Stream stream);
 
 }

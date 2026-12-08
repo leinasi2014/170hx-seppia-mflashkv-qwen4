@@ -81,7 +81,7 @@ void test_scoped_device() {
 
 void test_peer_modes() {
     for (const cuda::PeerMode mode : {cuda::PeerMode::auto_pick, cuda::PeerMode::bounce}) {
-        for (const auto [a, b] : {std::pair{0, 1}, std::pair{1, 0}}) {
+        for (const auto& [a, b] : {std::pair{0, 1}, std::pair{1, 0}}) {
             cuda::PeerLink link(a, b, std::size_t{1} << 18, mode);
             if (mode == cuda::PeerMode::bounce) SEPPIA_TEST_CHECK(!link.direct());
             std::printf("peer link %d->%d mode=%s direct=%d\n", a, b,
@@ -170,7 +170,7 @@ void test_blas_handle_per_device() {
     SEPPIA_TEST_CHECK(std::memcmp(on1.data(), on1_again.data(), on1.size() * sizeof(float)) == 0);
 }
 
-}  // namespace
+}
 
 int main() {
     if (l0::skip_without_gpu()) return seppia::test::k_skip_code;

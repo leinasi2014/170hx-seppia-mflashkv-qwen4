@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -200,13 +201,16 @@ void test_classify_and_detect() {
     SEPPIA_TEST_CHECK(models::classify_arch("Qwen4MoeForConditionalGeneration") ==
                       models::ArchFamily::qwen4);
 
-    const std::filesystem::path real_meta = "/home/lurenss/inkling-lab/Qwen4-35B-A3B/meta";
-    if (std::filesystem::is_regular_file(real_meta / "config.json")) {
-        const models::DetectedModel det = models::detect_model(real_meta);
-        SEPPIA_TEST_CHECK(det.family == models::ArchFamily::qwen4);
-        verify_qwen4_config(det.config);
-        SEPPIA_TEST_EQ(det.config.ple_eos_token_id, 248044);
-        SEPPIA_TEST_EQ(det.config.ple_image_token_id, 248056);
+    if (const char* env_meta = std::getenv("SEPPIA_TEST_QWEN4_META_DIR");
+        env_meta != nullptr && env_meta[0] != '\0') {
+        const std::filesystem::path real_meta(env_meta);
+        if (std::filesystem::is_regular_file(real_meta / "config.json")) {
+            const models::DetectedModel det = models::detect_model(real_meta);
+            SEPPIA_TEST_CHECK(det.family == models::ArchFamily::qwen4);
+            verify_qwen4_config(det.config);
+            SEPPIA_TEST_EQ(det.config.ple_eos_token_id, 248044);
+            SEPPIA_TEST_EQ(det.config.ple_image_token_id, 248056);
+        }
     }
 
     const std::filesystem::path tmp =
@@ -512,7 +516,7 @@ void test_ple_malformed_metadata_rejected() {
     }
 }
 
-}  // namespace
+}
 
 int main() {
     test_classify_and_detect();

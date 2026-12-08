@@ -229,6 +229,149 @@ void launch_conv1d(const __nv_bfloat16* x, const WeightT* weight, const float* s
     }
 }
 
+template <class WeightT, int k_conv>
+__global__ void __launch_bounds__(k_threads)
+conv1d_batched_kernel(const __nv_bfloat16* __restrict__ x, const WeightT* __restrict__ weight,
+                      const BatchSlotPointers* __restrict__ slots_dev,
+                      const BatchLaneControl* __restrict__ lanes_dev,
+                      __nv_bfloat16* __restrict__ out, int m_stride, int channels,
+                      bool save_snapshots, bool update_state) {
+    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (c >= channels) return;
+
+    const int b = static_cast<int>(blockIdx.y);
+    const BatchLaneControl lane = lanes_dev[b];
+    const std::size_t lane_row_base =
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(m_stride);
+    if (!lane.active) {
+        if (out) {
+            const __nv_bfloat16 z = __float2bfloat16_rn(0.0f);
+            for (int r = 0; r < m_stride; ++r) {
+                out[(lane_row_base + static_cast<std::size_t>(r)) * channels + c] = z;
+            }
+        }
+        return;
+    }
+
+    const int valid = lane.m_valid < 0 ? 0 : (lane.m_valid > m_stride ? m_stride : lane.m_valid);
+    const BatchSlotPointers slot = slots_dev[lane.phys_slot];
+    float* const conv_state = slot.conv_state;
+    float* const conv_snap = save_snapshots ? slot.conv_snap : nullptr;
+
+    float w[k_conv];
+    load_weights<WeightT, k_conv>(weight, c, w);
+
+    float hist[k_conv - 1];
+#pragma unroll
+    for (int j = 0; j < k_conv - 1; ++j) {
+        hist[j] = conv_state ? conv_state[static_cast<std::size_t>(j) * channels + c] : 0.0f;
+    }
+
+    for (int r = 0; r < valid; ++r) {
+        const std::size_t idx = (lane_row_base + static_cast<std::size_t>(r)) * channels + c;
+        const float xt = __bfloat162float(x[idx]);
+        float acc = w[0] * hist[0];
+#pragma unroll
+        for (int j = 1; j < k_conv - 1; ++j) {
+            acc = fmaf(w[j], hist[j], acc);
+        }
+        acc = fmaf(w[k_conv - 1], xt, acc);
+        if (out) {
+            out[idx] = __float2bfloat16_rn(detail::silu_f32(acc));
+        }
+
+#pragma unroll
+        for (int j = 0; j < k_conv - 2; ++j) {
+            hist[j] = hist[j + 1];
+        }
+        hist[k_conv - 2] = xt;
+
+        if (conv_snap) {
+            const std::size_t snap_base =
+                static_cast<std::size_t>(r) * (k_conv - 1) * channels + c;
+#pragma unroll
+            for (int j = 0; j < k_conv - 1; ++j) {
+                conv_snap[snap_base + static_cast<std::size_t>(j) * channels] = hist[j];
+            }
+        }
+    }
+
+    if (out) {
+        const __nv_bfloat16 z = __float2bfloat16_rn(0.0f);
+        for (int r = valid; r < m_stride; ++r) {
+            out[(lane_row_base + static_cast<std::size_t>(r)) * channels + c] = z;
+        }
+    }
+
+    if (update_state && conv_state && valid > 0) {
+#pragma unroll
+        for (int j = 0; j < k_conv - 1; ++j) {
+            conv_state[static_cast<std::size_t>(j) * channels + c] = hist[j];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(k_threads)
+conv1d_commit_batched_kernel(const BatchSlotPointers* __restrict__ slots_dev,
+                             const BatchLaneControl* __restrict__ lanes_dev,
+                             const int32_t* __restrict__ accepted_idx_dev, int m_stride,
+                             std::size_t state_elems) {
+    const std::size_t idx =
+        static_cast<std::size_t>(blockIdx.x) * k_threads + static_cast<std::size_t>(threadIdx.x);
+    if (idx >= state_elems) return;
+
+    const int b = static_cast<int>(blockIdx.y);
+    const BatchLaneControl lane = lanes_dev[b];
+    if (!lane.active) return;
+    const int acc = accepted_idx_dev ? accepted_idx_dev[b] : lane.accepted_idx;
+    if (acc < 0) return;
+
+    const BatchSlotPointers slot = slots_dev[lane.phys_slot];
+    if (!slot.conv_state || !slot.conv_snap) return;
+
+    const int last_idx = acc < (m_stride - 1) ? acc : (m_stride - 1);
+    slot.conv_state[idx] =
+        slot.conv_snap[static_cast<std::size_t>(last_idx) * state_elems + idx];
+}
+
+template <class WeightT>
+void launch_conv1d_batched(const __nv_bfloat16* x, const WeightT* weight,
+                           const BatchSlotPointers* slots_dev, const BatchLaneControl* lanes_dev,
+                           __nv_bfloat16* out, int b_bucket, int m_stride, int channels, int conv_k,
+                           cudaStream_t stream, bool save_snapshots, bool update_state) {
+    if (b_bucket < 0 || m_stride <= 0 || channels <= 0) {
+        throw std::invalid_argument("gdn::conv1d_silu_batched: invalid batch, stride, or channels");
+    }
+    if (conv_k < 2 || conv_k > 4) {
+        throw std::invalid_argument("gdn::conv1d_silu_batched: conv_k must be in [2, 4]");
+    }
+    if (b_bucket == 0) return;
+    if (!x || !weight || !slots_dev || !lanes_dev) {
+        throw std::invalid_argument("gdn::conv1d_silu_batched: null pointer");
+    }
+
+    const dim3 grid(static_cast<unsigned>(math::ceil_div(channels, k_threads)),
+                    static_cast<unsigned>(b_bucket));
+    switch (conv_k) {
+        case 2:
+            conv1d_batched_kernel<WeightT, 2><<<grid, k_threads, 0, stream>>>(
+                x, weight, slots_dev, lanes_dev, out, m_stride, channels, save_snapshots,
+                update_state);
+            break;
+        case 3:
+            conv1d_batched_kernel<WeightT, 3><<<grid, k_threads, 0, stream>>>(
+                x, weight, slots_dev, lanes_dev, out, m_stride, channels, save_snapshots,
+                update_state);
+            break;
+        case 4:
+            conv1d_batched_kernel<WeightT, 4><<<grid, k_threads, 0, stream>>>(
+                x, weight, slots_dev, lanes_dev, out, m_stride, channels, save_snapshots,
+                update_state);
+            break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace
 
 void conv1d_silu(const __nv_bfloat16* x, const float* weight, const float* state_in,
@@ -243,6 +386,47 @@ void conv1d_silu(const __nv_bfloat16* x, const __nv_bfloat16* weight, const floa
                  cudaStream_t stream, float* state_snapshots, int commit_tokens) {
     launch_conv1d<__nv_bfloat16>(x, weight, state_in, state_out, out, tokens, channels, conv_k,
                                  stream, state_snapshots, commit_tokens);
+}
+
+void conv1d_silu_batched(const __nv_bfloat16* x, const float* weight,
+                         const BatchSlotPointers* slots_dev, const BatchLaneControl* lanes_dev,
+                         __nv_bfloat16* out, int b_bucket, int m_stride, int channels, int conv_k,
+                         cudaStream_t stream, bool save_snapshots, bool update_state) {
+    launch_conv1d_batched<float>(x, weight, slots_dev, lanes_dev, out, b_bucket, m_stride, channels,
+                                 conv_k, stream, save_snapshots, update_state);
+}
+
+void conv1d_silu_batched(const __nv_bfloat16* x, const __nv_bfloat16* weight,
+                         const BatchSlotPointers* slots_dev, const BatchLaneControl* lanes_dev,
+                         __nv_bfloat16* out, int b_bucket, int m_stride, int channels, int conv_k,
+                         cudaStream_t stream, bool save_snapshots, bool update_state) {
+    launch_conv1d_batched<__nv_bfloat16>(x, weight, slots_dev, lanes_dev, out, b_bucket, m_stride,
+                                         channels, conv_k, stream, save_snapshots, update_state);
+}
+
+void conv1d_commit_batched(const BatchSlotPointers* slots_dev, const BatchLaneControl* lanes_dev,
+                           int b_bucket, int m_stride, int channels, int conv_k,
+                           cudaStream_t stream, const int32_t* accepted_idx_dev) {
+    if (b_bucket < 0 || m_stride <= 0 || channels <= 0) {
+        throw std::invalid_argument(
+            "gdn::conv1d_commit_batched: invalid batch, stride, or channels");
+    }
+    if (conv_k < 2 || conv_k > 4) {
+        throw std::invalid_argument("gdn::conv1d_commit_batched: conv_k must be in [2, 4]");
+    }
+    if (b_bucket == 0) return;
+    if (!slots_dev || !lanes_dev) {
+        throw std::invalid_argument("gdn::conv1d_commit_batched: null pointer");
+    }
+    const std::size_t state_elems =
+        static_cast<std::size_t>(conv_k - 1) * static_cast<std::size_t>(channels);
+    const unsigned grid_x =
+        static_cast<unsigned>((state_elems + static_cast<std::size_t>(k_threads) - 1) /
+                              static_cast<std::size_t>(k_threads));
+    const dim3 grid(grid_x, static_cast<unsigned>(b_bucket));
+    conv1d_commit_batched_kernel<<<grid, k_threads, 0, stream>>>(
+        slots_dev, lanes_dev, accepted_idx_dev, m_stride, state_elems);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace seppia::kernels::gdn

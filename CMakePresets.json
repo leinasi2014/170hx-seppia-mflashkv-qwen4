@@ -31,6 +31,15 @@
       }
     },
     {
+      "name": "sm80",
+      "inherits": "dev",
+      "displayName": "NVIDIA A100 / CMP 170HX 64GB (sm_80)",
+      "binaryDir": "${sourceDir}/build/sm80",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "80"
+      }
+    },
+    {
       "name": "sm86",
       "inherits": "dev",
       "displayName": "RTX 3090 (sm_86)",
@@ -69,9 +78,10 @@
     {
       "name": "release",
       "inherits": "dev",
-      "displayName": "Release build (sm_86, sm_89, sm_120, CLI only)",
+      "displayName": "Release build (sm_80, sm_86, sm_89, sm_120, CLI only)",
       "binaryDir": "${sourceDir}/build/release",
       "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "80;86;89;120",
         "SEPPIA_BUILD_TESTS": "OFF"
       }
     }
@@ -84,6 +94,10 @@
     {
       "name": "dev",
       "configurePreset": "dev"
+    },
+    {
+      "name": "sm80",
+      "configurePreset": "sm80"
     },
     {
       "name": "sm86",

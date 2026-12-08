@@ -174,6 +174,11 @@ class HostRam final : public Store {
         return true;
     }
 
+    void note_skipped_park() noexcept override {
+        std::lock_guard lock(mu_);
+        slab_.note_skipped_park();
+    }
+
     void remove(uint64_t id) override {
         std::lock_guard lock(mu_);
         if (is_spill_id(id)) {

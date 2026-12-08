@@ -1077,10 +1077,13 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     hasVision = Boolean(s.has_vision);
     $('attach-btn').classList.toggle('hidden', !hasVision);
 
-    const run = Number(s.queue?.running || 0), wait = Number(s.queue?.waiting || 0);
-    const busy = Boolean(controller) || run > 0;
+    const runSlots = typeof s.queue?.running_slots === 'number' ? s.queue.running_slots : Number(Boolean(s.queue?.running));
+    const maxBatch = Number(s.queue?.max_batch || s.max_batch || 1);
+    const wait = Number(s.queue?.waiting || 0);
+    const busy = Boolean(controller) || Boolean(s.queue?.running) || runSlots > 0;
     setStatus(busy ? 'busy' : 'ready', busy ? 'generating' : 'ready');
-    txt('hw-queue', run || wait ? `${run} run · ${wait} wait` : 'idle');
+    const runLabel = maxBatch > 1 ? `${runSlots}/${maxBatch} run` : `${runSlots} run`;
+    txt('hw-queue', runSlots || wait ? `${runLabel} · ${wait} wait` : 'idle');
 
     const gpuFull = s.gpu?.name || '', gpuShort = shortGpu(gpuFull);
     const vramUsed = Number(s.gpu?.vram_used_bytes || 0), vramTot = Number(s.gpu?.vram_total_bytes || 0);
@@ -1133,7 +1136,8 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     $('hud-accept').classList.toggle('hidden', !showSpec);
     if (showSpec) txt('hud-accept', 'accept ' + lr.spec_tokens_per_round.toFixed(1) + '×');
 
-    const park = [s.parking?.host && `${s.parking.host.slots_used} (${fmtBytes(s.parking.host.used_bytes)})`, s.parking?.disk && `disk ${s.parking.disk.slots_used}`].filter(Boolean);
+    const diskPark = s.parking?.disk && (`disk ${s.parking.disk.slots_used}` + (s.parking.disk.bytes_written > 0 ? ` (${fmtBytes(s.parking.disk.bytes_written)} w)` : ''));
+    const park = [s.parking?.host && `${s.parking.host.slots_used} (${fmtBytes(s.parking.host.used_bytes)})`, diskPark].filter(Boolean);
     txt('hw-park', park.length ? park.join(' · ') : 'off');
     txt('hw-prec', s.precision || s.dense || '—');
     txt('hw-kv-fmt', s.kv?.format || '—');
@@ -1150,7 +1154,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
       const r = await fetch('/v1/stats', { cache: 'no-store' });
       if (r.ok) return applyStats(await r.json());
       const hr = await fetch('/health', { cache: 'no-store' });
-      if (hr.ok) { const j = await hr.json(); return applyStats({ model: j.model, queue: { running: j.running || 0, waiting: j.waiting || 0 } }); }
+      if (hr.ok) { const j = await hr.json(); return applyStats({ model: j.model, max_batch: j.max_batch, queue: { running: Boolean(j.running), running_slots: j.running_slots, max_batch: j.max_batch, waiting: j.waiting || 0 } }); }
     } catch (_) {}
     setStatus('error', 'offline'); txt('hw-queue', '—');
   }

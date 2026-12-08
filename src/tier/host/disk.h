@@ -16,7 +16,8 @@ using ProduceChunkFn = std::function<std::span<const std::byte>()>;
 using ConsumeChunkFn = std::function<void(std::span<const std::byte>)>;
 
 std::unique_ptr<Store> open(const std::filesystem::path& dir, std::size_t budget_bytes,
-                            const Fingerprint& fingerprint);
+                            const Fingerprint& fingerprint, int min_park_delta_tokens = 0,
+                            std::size_t min_park_tokens = 0);
 
 std::optional<uint64_t> put(Store& store, Entry entry, std::span<const std::byte> blob);
 std::optional<uint64_t> put_spans(Store& store, Entry entry,

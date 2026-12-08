@@ -751,7 +751,7 @@ bool launch_hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
         auto* hn_v = reinterpret_cast<Bf16x8*>(hc_norm_out);
         int32_t* qs_p = emit_q8 ? q8_qs : nullptr;
         auto* ds_p = emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr;
-        if (tokens >= 64 && hc_count == 4) {
+        if (tokens > k_hc_int8_max_m && hc_count == 4) {
             const unsigned grid = static_cast<unsigned>(tokens);
             hc_post_combine_hc4_vec8_kernel<HasShared, BlockIsF32, WithNorm,
                                             seppia::kernels::l2::Evict::first>
@@ -985,7 +985,6 @@ ple_gate_value_kernel(const __nv_bfloat16* __restrict__ key_normed,
     }
 }
 
-// Explicit 9-slot register shift avoids dynamic local-array indexing (zero spills on K=4, D=3).
 __global__ void __launch_bounds__(k_threads)
 ple_dilated_conv_k4d3_kernel(const __nv_bfloat16* __restrict__ x_norm,
                              const __nv_bfloat16* __restrict__ gated_val,
@@ -1132,6 +1131,105 @@ copy_f32_device_kernel(const float* __restrict__ src, float* __restrict__ dst, s
 }
 
 __global__ void __launch_bounds__(k_threads)
+ple_dilated_conv_k4d3_batched_kernel(const __nv_bfloat16* __restrict__ x_norm,
+                                     const __nv_bfloat16* __restrict__ gated_val,
+                                     const float* __restrict__ conv_w,
+                                     float* const* __restrict__ slot_states,
+                                     float* const* __restrict__ slot_snaps,
+                                     __nv_bfloat16* __restrict__ hc_state,
+                                     const Qwen4BatchLaneDesc* __restrict__ lanes, int m_stride,
+                                     int channels, bool record_snapshots,
+                                     std::size_t state_offset_elems,
+                                     std::size_t snap_offset_elems) {
+    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (c >= channels) return;
+
+    const int b = static_cast<int>(blockIdx.z);
+    const std::size_t C = static_cast<std::size_t>(channels);
+    const std::size_t lane_row0 =
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(m_stride);
+    const Qwen4BatchLaneDesc lane = lanes[b];
+    if (!lane.active || lane.phys_slot < 0) {
+        for (int t = 0; t < m_stride; ++t) {
+            hc_state[(lane_row0 + static_cast<std::size_t>(t)) * C + c] =
+                __float2bfloat16_rn(0.0f);
+        }
+        return;
+    }
+
+    const int eff_valid =
+        lane.m_valid <= 0 ? 0 : (lane.m_valid < m_stride ? lane.m_valid : m_stride);
+    float* const state = slot_states[lane.phys_slot] + state_offset_elems;
+    float* const snap_base =
+        (record_snapshots && slot_snaps != nullptr && slot_snaps[lane.phys_slot] != nullptr)
+            ? (slot_snaps[lane.phys_slot] + snap_offset_elems)
+            : nullptr;
+
+    const float w0 = conv_w[static_cast<std::size_t>(c) * 4 + 0];
+    const float w1 = conv_w[static_cast<std::size_t>(c) * 4 + 1];
+    const float w2 = conv_w[static_cast<std::size_t>(c) * 4 + 2];
+    const float w3 = conv_w[static_cast<std::size_t>(c) * 4 + 3];
+
+    float s0 = state[0 * C + c];
+    float s1 = state[1 * C + c];
+    float s2 = state[2 * C + c];
+    float s3 = state[3 * C + c];
+    float s4 = state[4 * C + c];
+    float s5 = state[5 * C + c];
+    float s6 = state[6 * C + c];
+    float s7 = state[7 * C + c];
+    float s8 = state[8 * C + c];
+
+    for (int t = 0; t < eff_valid; ++t) {
+        const std::size_t off = (lane_row0 + static_cast<std::size_t>(t)) * C + c;
+        const float xt = __bfloat162float(x_norm[off]);
+        const float acc = fmaf(w3, xt, fmaf(w2, s6, fmaf(w1, s3, w0 * s0)));
+        const float gv = __bfloat162float(gated_val[off]);
+        const float h = __bfloat162float(hc_state[off]);
+        hc_state[off] = __float2bfloat16_rn(h + gv + silu_f32(acc));
+
+        s0 = s1;
+        s1 = s2;
+        s2 = s3;
+        s3 = s4;
+        s4 = s5;
+        s5 = s6;
+        s6 = s7;
+        s7 = s8;
+        s8 = xt;
+
+        if (snap_base != nullptr) {
+            float* const snap = snap_base + static_cast<std::size_t>(t) * 9u * C;
+            snap[0 * C + c] = s0;
+            snap[1 * C + c] = s1;
+            snap[2 * C + c] = s2;
+            snap[3 * C + c] = s3;
+            snap[4 * C + c] = s4;
+            snap[5 * C + c] = s5;
+            snap[6 * C + c] = s6;
+            snap[7 * C + c] = s7;
+            snap[8 * C + c] = s8;
+        }
+    }
+
+    if (eff_valid > 0) {
+        state[0 * C + c] = s0;
+        state[1 * C + c] = s1;
+        state[2 * C + c] = s2;
+        state[3 * C + c] = s3;
+        state[4 * C + c] = s4;
+        state[5 * C + c] = s5;
+        state[6 * C + c] = s6;
+        state[7 * C + c] = s7;
+        state[8 * C + c] = s8;
+    }
+
+    for (int t = eff_valid; t < m_stride; ++t) {
+        hc_state[(lane_row0 + static_cast<std::size_t>(t)) * C + c] = __float2bfloat16_rn(0.0f);
+    }
+}
+
+__global__ void __launch_bounds__(k_threads)
 commit_snap_states_batched_kernel(const SnapCopyDesc* __restrict__ descs, int accepted_idx,
                                   const int32_t* __restrict__ accepted_idx_dev) {
     const int idx = accepted_idx_dev ? *accepted_idx_dev : accepted_idx;
@@ -1140,6 +1238,52 @@ commit_snap_states_batched_kernel(const SnapCopyDesc* __restrict__ descs, int ac
     const SnapCopyDesc desc = descs[blockIdx.y];
     const uint32_t elems = desc.elems;
     if (elems == 0u) return;
+
+    const float* const src = desc.snap_base + static_cast<std::size_t>(idx) * elems;
+    float* const dst = desc.dst;
+    const uint32_t tid = blockIdx.x * static_cast<uint32_t>(k_threads) + threadIdx.x;
+    const uint32_t stride = gridDim.x * static_cast<uint32_t>(k_threads);
+
+    const bool aligned = ((reinterpret_cast<std::uintptr_t>(src) & 15u) == 0u) &&
+                         ((reinterpret_cast<std::uintptr_t>(dst) & 15u) == 0u);
+    if (aligned) {
+        const uint32_t elems4 = elems >> 2;
+        const auto* const src4 = reinterpret_cast<const float4*>(src);
+        auto* const dst4 = reinterpret_cast<float4*>(dst);
+        for (uint32_t i = tid; i < elems4; i += stride) {
+            dst4[i] = src4[i];
+        }
+        const uint32_t tail_rem = elems & 3u;
+        if (tid < tail_rem) {
+            const uint32_t tail_start = elems4 << 2;
+            dst[tail_start + tid] = src[tail_start + tid];
+        }
+    } else {
+        for (uint32_t i = tid; i < elems; i += stride) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(k_threads)
+commit_snap_states_multi_slot_kernel(const SnapCopyDesc* __restrict__ slot_descs,
+                                     int descs_per_slot,
+                                     const Qwen4BatchLaneDesc* __restrict__ lanes,
+                                     const int32_t* __restrict__ accepted_idx_dev) {
+    const int b = static_cast<int>(blockIdx.z);
+    const Qwen4BatchLaneDesc lane = lanes[b];
+    if (!lane.active || lane.phys_slot < 0) return;
+
+    const int idx = accepted_idx_dev != nullptr ? accepted_idx_dev[b] : lane.accepted_idx;
+    if (idx < 0) return;
+    if (lane.m_valid > 0 && idx >= lane.m_valid) return;
+
+    const SnapCopyDesc desc =
+        slot_descs[static_cast<std::size_t>(lane.phys_slot) *
+                       static_cast<std::size_t>(descs_per_slot) +
+                   blockIdx.y];
+    const uint32_t elems = desc.elems;
+    if (elems == 0u || desc.snap_base == nullptr || desc.dst == nullptr) return;
 
     const float* const src = desc.snap_base + static_cast<std::size_t>(idx) * elems;
     float* const dst = desc.dst;
@@ -1228,19 +1372,18 @@ hc_down_inject_silu_int8_m1_kernel(const uint4* __restrict__ w_u4,
     }
 }
 
-template <int M, seppia::kernels::l2::Evict Evict>
+template <int M, bool MultiTile, seppia::kernels::l2::Evict Evict>
 __global__ void __launch_bounds__(256, 2)
 hc_down_inject_silu_int8_mma_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
                                     const __nv_bfloat16* __restrict__ x,
                                     __nv_bfloat16* __restrict__ lo_out,
-                                    float* __restrict__ inject_out, int rows, bool merged_inject,
-                                    float* __restrict__ split_partial,
+                                    float* __restrict__ inject_out, int rows, int total_tokens,
+                                    bool merged_inject, float* __restrict__ split_partial,
                                     uint32_t* __restrict__ split_done) {
     constexpr int k_wsk = 8;
     constexpr int k_gsk = 4;
     constexpr int k_ks = 8192 / (k_wsk * k_gsk);
     constexpr int k_nj = k_ks / 64;
-    // Stride 17 avoids 2-way bank conflicts during MMA store and reduction read.
     __shared__ float cs[k_wsk][8][17];
     __shared__ uint32_t sm_is_last;
 
@@ -1254,15 +1397,29 @@ hc_down_inject_silu_int8_mma_kernel(const uint8_t* __restrict__ w, const float* 
     const int r0 = bx * 16;
     if (r0 >= rows) return;
 
+    int m_off = 0;
+    int tile_m = M;
+    std::size_t tile_bx = static_cast<std::size_t>(bx);
+    if constexpr (MultiTile) {
+        const int m_tile = static_cast<int>(blockIdx.z);
+        m_off = m_tile * 8;
+        const int rem = total_tokens - m_off;
+        tile_m = rem < 8 ? rem : 8;
+        tile_bx = static_cast<std::size_t>(m_tile) * gridDim.x + static_cast<std::size_t>(bx);
+    } else {
+        (void)total_tokens;
+    }
+
     const int ra = r0 + g;
     const int rb = r0 + g + 8;
     const bool la = ra < rows;
     const bool lb = rb < rows;
-    const bool lx = g < M;
+    const bool lx = g < tile_m;
     const std::size_t c0 = static_cast<std::size_t>((gsk * k_wsk + warp) * k_ks + t * 16);
     const uint8_t* wa = w + static_cast<std::size_t>(la ? ra : 0) * 8192u + c0;
     const uint8_t* wb = w + static_cast<std::size_t>(lb ? rb : 0) * 8192u + c0;
-    const __nv_bfloat16* xp = x + static_cast<std::size_t>(lx ? g : 0) * 8192u + c0;
+    const __nv_bfloat16* xp =
+        x + static_cast<std::size_t>(m_off + (lx ? g : 0)) * 8192u + c0;
     const uint64_t wpol = seppia::kernels::l2::policy<Evict>();
 
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1304,52 +1461,50 @@ hc_down_inject_silu_int8_mma_kernel(const uint8_t* __restrict__ w, const float* 
     cs[warp][2 * t + 1][g + 8] = c[3];
     __syncthreads();
 
-    if (tid < 16 * M) {
+    constexpr std::size_t k_slot_elems = static_cast<std::size_t>(16 * M);
+    if (tid < 16 * tile_m) {
         const int pm = tid >> 4;
         const int pr = tid & 15;
         float s = 0.0f;
 #pragma unroll
         for (int k = 0; k < k_wsk; ++k) s += cs[k][pm][pr];
         __stcg(split_partial +
-                   (static_cast<std::size_t>(bx) * k_gsk + static_cast<std::size_t>(gsk)) *
-                       (16 * M) +
+                   (tile_bx * k_gsk + static_cast<std::size_t>(gsk)) * k_slot_elems +
                    static_cast<std::size_t>(pm) * 16 + pr,
                s);
     }
     __syncthreads();
     if (tid == 0) {
         uint32_t ticket;
-        // Acquire-release atomic orders prior split_partial stores before last-CTA __ldcg reads.
         asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
                      : "=r"(ticket)
-                     : "l"(split_done + bx)
+                     : "l"(split_done + tile_bx)
                      : "memory");
         sm_is_last = ((ticket & (k_gsk - 1u)) == (k_gsk - 1u)) ? 1u : 0u;
     }
     __syncthreads();
     if (sm_is_last == 0u) return;
 
-    if (tid < 16 * M) {
+    if (tid < 16 * tile_m) {
         const int pm = tid >> 4;
         const int pr = tid & 15;
         const int row = r0 + pr;
         if (row < rows) {
             float total = 0.0f;
-            const std::size_t base_off = static_cast<std::size_t>(bx) * k_gsk * (16 * M) +
+            const std::size_t base_off = tile_bx * k_gsk * k_slot_elems +
                                          static_cast<std::size_t>(pm) * 16 + pr;
 #pragma unroll
             for (int k = 0; k < k_gsk; ++k) {
-                total += __ldcg(split_partial + base_off + static_cast<std::size_t>(k) * (16 * M));
+                total += __ldcg(split_partial + base_off + static_cast<std::size_t>(k) * k_slot_elems);
             }
             const float raw = seppia::kernels::round_bf16(total * __ldg(scales + row) *
                                                           seppia::kernels::k_int8_sm_unit);
             const float v = raw * 0.25f;
+            const std::size_t out_m = static_cast<std::size_t>(m_off + pm);
             if (row < 256) {
-                lo_out[static_cast<std::size_t>(pm) * 256 + row] =
-                    __float2bfloat16_rn(silu_f32(v));
+                lo_out[out_m * 256 + row] = __float2bfloat16_rn(silu_f32(v));
             } else if (merged_inject && inject_out != nullptr) {
-                inject_out[static_cast<std::size_t>(pm) * 4 + (row - 256)] =
-                    2.0f * sigmoid_f32(v);
+                inject_out[out_m * 4 + (row - 256)] = 2.0f * sigmoid_f32(v);
             }
         }
     }
@@ -1437,16 +1592,15 @@ hc_up_pre_mix_int8_m1_kernel(const uint4* __restrict__ w_u4, const float* __rest
     }
 }
 
-template <int M, seppia::kernels::l2::Evict Evict>
+template <int M, bool MultiTile, seppia::kernels::l2::Evict Evict>
 __global__ void __launch_bounds__(256, 4)
 hc_up_pre_mix_int8_mma_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
                               const __nv_bfloat16* __restrict__ lo,
                               const __nv_bfloat16* __restrict__ xn,
-                              __nv_bfloat16* __restrict__ mixed, int hidden,
+                              __nv_bfloat16* __restrict__ mixed, int hidden, int total_tokens,
                               __nv_bfloat16* __restrict__ taps, int num_taps, int tap_slot,
                               int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds) {
     __shared__ uint4 s_lo[M][32];
-    // Stride 33 avoids bank conflicts when warps write 16-col halves and reduce across c=0..3.
     __shared__ float s_mix[4][M][33];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -1457,9 +1611,20 @@ hc_up_pre_mix_int8_mma_kernel(const uint8_t* __restrict__ w, const float* __rest
     const int blk = static_cast<int>(blockIdx.x);
     const uint64_t wpol = seppia::kernels::l2::policy<Evict>();
 
-    const auto* lo_u4 = reinterpret_cast<const uint4*>(lo);
-    if (tid < M * 32) {
-        s_lo[tid >> 5][tid & 31] = __ldg(lo_u4 + tid);
+    if constexpr (MultiTile) {
+        const int m_off_init = static_cast<int>(blockIdx.y) * 8;
+        const int rem_init = total_tokens - m_off_init;
+        const int tile_m_init = rem_init < 8 ? rem_init : 8;
+        const auto* lo_u4 =
+            reinterpret_cast<const uint4*>(lo + static_cast<std::size_t>(m_off_init) * 256u);
+        s_lo[warp][lane] =
+            (warp < tile_m_init) ? __ldg(lo_u4 + tid) : make_uint4(0u, 0u, 0u, 0u);
+    } else {
+        (void)total_tokens;
+        const auto* lo_u4 = reinterpret_cast<const uint4*>(lo);
+        if (tid < M * 32) {
+            s_lo[warp][lane] = __ldg(lo_u4 + tid);
+        }
     }
     __syncthreads();
 
@@ -1502,44 +1667,54 @@ hc_up_pre_mix_int8_mma_kernel(const uint8_t* __restrict__ w, const float* __rest
         }
     }
 
+    int m_off = 0;
+    int tile_m = M;
+    if constexpr (MultiTile) {
+        m_off = static_cast<int>(blockIdx.y) * 8;
+        const int rem = total_tokens - m_off;
+        tile_m = rem < 8 ? rem : 8;
+    }
+
     const float sa = __ldg(scales + row_a) * seppia::kernels::k_int8_sm_unit;
     const float sb = __ldg(scales + row_b) * seppia::kernels::k_int8_sm_unit;
     const std::size_t hc_dim = static_cast<std::size_t>(hidden) * 4u;
     const int m0 = 2 * t;
     const int m1 = 2 * t + 1;
-    if (m0 < M) {
+    if (m0 < tile_m) {
         const float ga0 = seppia::kernels::round_bf16(acc[0] * sa);
         const float gb0 = seppia::kernels::round_bf16(acc[2] * sb);
-        const float xa0 = __bfloat162float(__ldg(xn + static_cast<std::size_t>(m0) * hc_dim + row_a));
-        const float xb0 = __bfloat162float(__ldg(xn + static_cast<std::size_t>(m0) * hc_dim + row_b));
+        const std::size_t xn_base0 = static_cast<std::size_t>(m_off + m0) * hc_dim;
+        const float xa0 = __bfloat162float(__ldg(xn + xn_base0 + row_a));
+        const float xb0 = __bfloat162float(__ldg(xn + xn_base0 + row_b));
         s_mix[c_grp][m0][half * 16 + rg] = xa0 * sigmoid_f32(ga0);
         s_mix[c_grp][m0][half * 16 + rg + 8] = xb0 * sigmoid_f32(gb0);
     }
-    if (m1 < M) {
+    if (m1 < tile_m) {
         const float ga1 = seppia::kernels::round_bf16(acc[1] * sa);
         const float gb1 = seppia::kernels::round_bf16(acc[3] * sb);
-        const float xa1 = __bfloat162float(__ldg(xn + static_cast<std::size_t>(m1) * hc_dim + row_a));
-        const float xb1 = __bfloat162float(__ldg(xn + static_cast<std::size_t>(m1) * hc_dim + row_b));
+        const std::size_t xn_base1 = static_cast<std::size_t>(m_off + m1) * hc_dim;
+        const float xa1 = __bfloat162float(__ldg(xn + xn_base1 + row_a));
+        const float xb1 = __bfloat162float(__ldg(xn + xn_base1 + row_b));
         s_mix[c_grp][m1][half * 16 + rg] = xa1 * sigmoid_f32(ga1);
         s_mix[c_grp][m1][half * 16 + rg + 8] = xb1 * sigmoid_f32(gb1);
     }
     __syncthreads();
 
-    if (warp < M) {
+    if (warp < tile_m) {
         const int d = blk * 32 + lane;
+        const std::size_t out_m = static_cast<std::size_t>(m_off + warp);
         const float sum = (((s_mix[0][warp][lane] + s_mix[1][warp][lane]) + s_mix[2][warp][lane]) +
                            s_mix[3][warp][lane]) *
                           0.25f;
         const __nv_bfloat16 out_bf = __float2bfloat16_rn(sum);
-        mixed[static_cast<std::size_t>(warp) * hidden + d] = out_bf;
+        mixed[out_m * hidden + d] = out_bf;
         if (taps != nullptr) {
-            const std::size_t tap_off =
-                (static_cast<std::size_t>(warp) * num_taps + tap_slot) * hidden + d;
+            const std::size_t tap_off = (out_m * num_taps + tap_slot) * hidden + d;
             taps[tap_off] = out_bf;
         }
         if (q8_qs != nullptr) {
             const std::size_t blk_idx =
-                static_cast<std::size_t>(warp) * static_cast<std::size_t>(hidden >> 5) + blk;
+                out_m * static_cast<std::size_t>(hidden >> 5) + blk;
             emit_q8_1_warp32(__bfloat162float(out_bf), q8_qs + blk_idx * 8, q8_ds + blk_idx, lane);
         }
     }
@@ -1560,39 +1735,55 @@ void launch_hc_down_inject_silu_int8_evict(const weights::Dense& w, const __nv_b
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16), 4u);
-    switch (tokens) {
-        case 2:
-            hc_down_inject_silu_int8_mma_kernel<2, Evict><<<grid, 256, 0, stream>>>(
-                w_u8, sc, xn, lo_out, inject_out, w.rows, merged_inject, split_partial, split_done);
-            break;
-        case 3:
-            hc_down_inject_silu_int8_mma_kernel<3, Evict><<<grid, 256, 0, stream>>>(
-                w_u8, sc, xn, lo_out, inject_out, w.rows, merged_inject, split_partial, split_done);
-            break;
-        case 4:
-            hc_down_inject_silu_int8_mma_kernel<4, Evict><<<grid, 256, 0, stream>>>(
-                w_u8, sc, xn, lo_out, inject_out, w.rows, merged_inject, split_partial, split_done);
-            break;
-        case 5:
-            hc_down_inject_silu_int8_mma_kernel<5, Evict><<<grid, 256, 0, stream>>>(
-                w_u8, sc, xn, lo_out, inject_out, w.rows, merged_inject, split_partial, split_done);
-            break;
-        case 6:
-            hc_down_inject_silu_int8_mma_kernel<6, Evict><<<grid, 256, 0, stream>>>(
-                w_u8, sc, xn, lo_out, inject_out, w.rows, merged_inject, split_partial, split_done);
-            break;
-        case 7:
-            hc_down_inject_silu_int8_mma_kernel<7, Evict><<<grid, 256, 0, stream>>>(
-                w_u8, sc, xn, lo_out, inject_out, w.rows, merged_inject, split_partial, split_done);
-            break;
-        case 8:
-            hc_down_inject_silu_int8_mma_kernel<8, Evict><<<grid, 256, 0, stream>>>(
-                w_u8, sc, xn, lo_out, inject_out, w.rows, merged_inject, split_partial, split_done);
-            break;
-        default:
-            SEPPIA_CHECK(false, "qwen4::hc_down_inject_silu_int8: tokens out of range");
+    if (tokens <= 8) {
+        const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16), 4u, 1u);
+        switch (tokens) {
+            case 2:
+                hc_down_inject_silu_int8_mma_kernel<2, false, Evict><<<grid, 256, 0, stream>>>(
+                    w_u8, sc, xn, lo_out, inject_out, w.rows, tokens, merged_inject, split_partial,
+                    split_done);
+                break;
+            case 3:
+                hc_down_inject_silu_int8_mma_kernel<3, false, Evict><<<grid, 256, 0, stream>>>(
+                    w_u8, sc, xn, lo_out, inject_out, w.rows, tokens, merged_inject, split_partial,
+                    split_done);
+                break;
+            case 4:
+                hc_down_inject_silu_int8_mma_kernel<4, false, Evict><<<grid, 256, 0, stream>>>(
+                    w_u8, sc, xn, lo_out, inject_out, w.rows, tokens, merged_inject, split_partial,
+                    split_done);
+                break;
+            case 5:
+                hc_down_inject_silu_int8_mma_kernel<5, false, Evict><<<grid, 256, 0, stream>>>(
+                    w_u8, sc, xn, lo_out, inject_out, w.rows, tokens, merged_inject, split_partial,
+                    split_done);
+                break;
+            case 6:
+                hc_down_inject_silu_int8_mma_kernel<6, false, Evict><<<grid, 256, 0, stream>>>(
+                    w_u8, sc, xn, lo_out, inject_out, w.rows, tokens, merged_inject, split_partial,
+                    split_done);
+                break;
+            case 7:
+                hc_down_inject_silu_int8_mma_kernel<7, false, Evict><<<grid, 256, 0, stream>>>(
+                    w_u8, sc, xn, lo_out, inject_out, w.rows, tokens, merged_inject, split_partial,
+                    split_done);
+                break;
+            case 8:
+                hc_down_inject_silu_int8_mma_kernel<8, false, Evict><<<grid, 256, 0, stream>>>(
+                    w_u8, sc, xn, lo_out, inject_out, w.rows, tokens, merged_inject, split_partial,
+                    split_done);
+                break;
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
     }
+    SEPPIA_CHECK(tokens <= k_hc_int8_max_m,
+                 "qwen4::hc_down_inject_silu_int8: tokens out of range");
+    const unsigned m_tiles = static_cast<unsigned>((tokens + 7) / 8);
+    const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16), 4u, m_tiles);
+    hc_down_inject_silu_int8_mma_kernel<8, true, Evict><<<grid, 256, 0, stream>>>(
+        w_u8, sc, xn, lo_out, inject_out, w.rows, tokens, merged_inject, split_partial,
+        split_done);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1603,46 +1794,60 @@ void launch_hc_up_pre_mix_int8_evict(const weights::Dense& w_up, const __nv_bflo
                                      int32_t* q8_qs, float2* q8_ds, cudaStream_t stream) {
     const auto* w_u8 = static_cast<const uint8_t*>(w_up.data);
     const auto* sc = static_cast<const float*>(w_up.scales);
-    const unsigned grid = static_cast<unsigned>(hidden >> 5);
+    const unsigned grid_x = static_cast<unsigned>(hidden >> 5);
     if (tokens == 1) {
-        hc_up_pre_mix_int8_m1_kernel<Evict><<<grid, 512, 0, stream>>>(
+        hc_up_pre_mix_int8_m1_kernel<Evict><<<grid_x, 512, 0, stream>>>(
             reinterpret_cast<const uint4*>(w_u8), sc, lo, xn, mixed, hidden, taps, num_taps,
             tap_slot, q8_qs, q8_ds);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    switch (tokens) {
-        case 2:
-            hc_up_pre_mix_int8_mma_kernel<2, Evict><<<grid, 256, 0, stream>>>(
-                w_u8, sc, lo, xn, mixed, hidden, taps, num_taps, tap_slot, q8_qs, q8_ds);
-            break;
-        case 3:
-            hc_up_pre_mix_int8_mma_kernel<3, Evict><<<grid, 256, 0, stream>>>(
-                w_u8, sc, lo, xn, mixed, hidden, taps, num_taps, tap_slot, q8_qs, q8_ds);
-            break;
-        case 4:
-            hc_up_pre_mix_int8_mma_kernel<4, Evict><<<grid, 256, 0, stream>>>(
-                w_u8, sc, lo, xn, mixed, hidden, taps, num_taps, tap_slot, q8_qs, q8_ds);
-            break;
-        case 5:
-            hc_up_pre_mix_int8_mma_kernel<5, Evict><<<grid, 256, 0, stream>>>(
-                w_u8, sc, lo, xn, mixed, hidden, taps, num_taps, tap_slot, q8_qs, q8_ds);
-            break;
-        case 6:
-            hc_up_pre_mix_int8_mma_kernel<6, Evict><<<grid, 256, 0, stream>>>(
-                w_u8, sc, lo, xn, mixed, hidden, taps, num_taps, tap_slot, q8_qs, q8_ds);
-            break;
-        case 7:
-            hc_up_pre_mix_int8_mma_kernel<7, Evict><<<grid, 256, 0, stream>>>(
-                w_u8, sc, lo, xn, mixed, hidden, taps, num_taps, tap_slot, q8_qs, q8_ds);
-            break;
-        case 8:
-            hc_up_pre_mix_int8_mma_kernel<8, Evict><<<grid, 256, 0, stream>>>(
-                w_u8, sc, lo, xn, mixed, hidden, taps, num_taps, tap_slot, q8_qs, q8_ds);
-            break;
-        default:
-            SEPPIA_CHECK(false, "qwen4::hc_up_pre_mix_int8: tokens out of range");
+    if (tokens <= 8) {
+        switch (tokens) {
+            case 2:
+                hc_up_pre_mix_int8_mma_kernel<2, false, Evict><<<grid_x, 256, 0, stream>>>(
+                    w_u8, sc, lo, xn, mixed, hidden, tokens, taps, num_taps, tap_slot, q8_qs,
+                    q8_ds);
+                break;
+            case 3:
+                hc_up_pre_mix_int8_mma_kernel<3, false, Evict><<<grid_x, 256, 0, stream>>>(
+                    w_u8, sc, lo, xn, mixed, hidden, tokens, taps, num_taps, tap_slot, q8_qs,
+                    q8_ds);
+                break;
+            case 4:
+                hc_up_pre_mix_int8_mma_kernel<4, false, Evict><<<grid_x, 256, 0, stream>>>(
+                    w_u8, sc, lo, xn, mixed, hidden, tokens, taps, num_taps, tap_slot, q8_qs,
+                    q8_ds);
+                break;
+            case 5:
+                hc_up_pre_mix_int8_mma_kernel<5, false, Evict><<<grid_x, 256, 0, stream>>>(
+                    w_u8, sc, lo, xn, mixed, hidden, tokens, taps, num_taps, tap_slot, q8_qs,
+                    q8_ds);
+                break;
+            case 6:
+                hc_up_pre_mix_int8_mma_kernel<6, false, Evict><<<grid_x, 256, 0, stream>>>(
+                    w_u8, sc, lo, xn, mixed, hidden, tokens, taps, num_taps, tap_slot, q8_qs,
+                    q8_ds);
+                break;
+            case 7:
+                hc_up_pre_mix_int8_mma_kernel<7, false, Evict><<<grid_x, 256, 0, stream>>>(
+                    w_u8, sc, lo, xn, mixed, hidden, tokens, taps, num_taps, tap_slot, q8_qs,
+                    q8_ds);
+                break;
+            case 8:
+                hc_up_pre_mix_int8_mma_kernel<8, false, Evict><<<grid_x, 256, 0, stream>>>(
+                    w_u8, sc, lo, xn, mixed, hidden, tokens, taps, num_taps, tap_slot, q8_qs,
+                    q8_ds);
+                break;
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
     }
+    SEPPIA_CHECK(tokens <= k_hc_int8_max_m,
+                 "qwen4::hc_up_pre_mix_int8: tokens out of range");
+    const dim3 grid(grid_x, static_cast<unsigned>((tokens + 7) / 8));
+    hc_up_pre_mix_int8_mma_kernel<8, true, Evict><<<grid, 256, 0, stream>>>(
+        w_u8, sc, lo, xn, mixed, hidden, tokens, taps, num_taps, tap_slot, q8_qs, q8_ds);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1691,7 +1896,6 @@ __device__ __forceinline__ float dot4_f32(float4 a, float4 b) {
 __device__ __forceinline__ void rope_sincos_cody_waite(int pair, int64_t pos,
                                                        float neg_2_log_theta_over_d, float& s,
                                                        float& c) {
-    // Cody-Waite 2*pi reduction before hardware __sincosf avoids libm local-memory stack spills.
     constexpr float k_inv_two_pi = 0.15915494309189533577f;
     constexpr float k_two_pi_hi = 6.28318500518798828125f;
     constexpr float k_two_pi_lo = 3.019915982909033e-7f;
@@ -1826,6 +2030,122 @@ qsa_idx_prep_bf16_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
                                           neg_2_log_theta_over_d, pos, true, smem, s_rot);
 }
 
+__global__ void __launch_bounds__(k_threads)
+qsa_qkv_prep_bf16_batched_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride,
+                                 const __nv_bfloat16* k_src, int k_row_stride,
+                                 const __nv_bfloat16* __restrict__ v_src, int v_row_stride,
+                                 const float* __restrict__ q_norm_w,
+                                 const float* __restrict__ k_norm_w,
+                                 __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* k_out,
+                                 __nv_bfloat16* __restrict__ v_out,
+                                 const Qwen4BatchLaneDesc* __restrict__ lanes, int m_stride,
+                                 int q_heads, int kv_heads, int total_slots, int head_dim,
+                                 int rotary_dim, float eps, float neg_2_log_theta_over_d,
+                                 bool apply_rope) {
+    __shared__ float smem[k_threads >> 5];
+    __shared__ float s_rot[k_threads];
+
+    const int b = static_cast<int>(blockIdx.z);
+    const int blk = static_cast<int>(blockIdx.x);
+    const int m = blk / total_slots;
+    const int slot = blk - m * total_slots;
+    const int token = b * m_stride + m;
+    const int tid = static_cast<int>(threadIdx.x);
+    const Qwen4BatchLaneDesc lane = lanes[b];
+    const bool valid = (lane.active != 0) && (m < lane.m_valid);
+
+    if (slot >= q_heads + kv_heads) {
+        const int vh = slot - q_heads - kv_heads;
+        if (tid < head_dim) {
+            const std::size_t dst_off =
+                (static_cast<std::size_t>(token) * kv_heads + vh) * head_dim + tid;
+            if (valid) {
+                const std::size_t src_off = static_cast<std::size_t>(token) * v_row_stride +
+                                            static_cast<std::size_t>(vh) * head_dim + tid;
+                v_out[dst_off] = v_src[src_off];
+            } else {
+                v_out[dst_off] = __float2bfloat16_rn(0.0f);
+            }
+        }
+        return;
+    }
+
+    const __nv_bfloat16* src = nullptr;
+    __nv_bfloat16* dst = nullptr;
+    const float* norm_w = nullptr;
+    if (slot < q_heads) {
+        src = qg + static_cast<std::size_t>(token) * qg_row_stride +
+              static_cast<std::size_t>(slot) * (2 * head_dim);
+        dst = q_out + (static_cast<std::size_t>(token) * q_heads + slot) * head_dim;
+        norm_w = q_norm_w;
+    } else {
+        const int kh = slot - q_heads;
+        src = k_src + static_cast<std::size_t>(token) * k_row_stride +
+              static_cast<std::size_t>(kh) * head_dim;
+        dst = k_out + (static_cast<std::size_t>(token) * kv_heads + kh) * head_dim;
+        norm_w = k_norm_w;
+    }
+
+    if (!valid) {
+        if (tid < head_dim) dst[tid] = __float2bfloat16_rn(0.0f);
+        return;
+    }
+
+    const int64_t pos = lane.rope_pos + m;
+    rmsnorm_neox_rope_head<k_threads>(src, norm_w, dst, head_dim, rotary_dim, eps,
+                                      neg_2_log_theta_over_d, pos, apply_rope, smem, s_rot);
+}
+
+__global__ void __launch_bounds__(k_idx_threads)
+qsa_idx_prep_bf16_batched_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
+                                 const float* __restrict__ q_norm_w, __nv_bfloat16* q_out,
+                                 __nv_bfloat16* __restrict__ k_out,
+                                 const Qwen4BatchLaneDesc* __restrict__ lanes, int m_stride,
+                                 int idx_q_heads, int idx_kv_heads, int q_slots, int total_slots,
+                                 int head_dim, int rotary_dim, float eps,
+                                 float neg_2_log_theta_over_d) {
+    __shared__ float smem[k_idx_threads >> 5];
+    __shared__ float s_rot[k_idx_threads];
+
+    const int b = static_cast<int>(blockIdx.z);
+    const int blk = static_cast<int>(blockIdx.x);
+    const int m = blk / total_slots;
+    const int slot = blk - m * total_slots;
+    const int token = b * m_stride + m;
+    const int tid = static_cast<int>(threadIdx.x);
+    const Qwen4BatchLaneDesc lane = lanes[b];
+    const bool valid = (lane.active != 0) && (m < lane.m_valid);
+
+    if (slot >= q_slots) {
+        const int kh = slot - q_slots;
+        if (tid < head_dim) {
+            const std::size_t dst_off =
+                (static_cast<std::size_t>(token) * idx_kv_heads + kh) * head_dim + tid;
+            if (valid) {
+                const std::size_t src_off = static_cast<std::size_t>(token) * src_row_stride +
+                                            static_cast<std::size_t>(idx_q_heads + kh) * head_dim +
+                                            tid;
+                k_out[dst_off] = qk_src[src_off];
+            } else {
+                k_out[dst_off] = __float2bfloat16_rn(0.0f);
+            }
+        }
+        return;
+    }
+
+    const __nv_bfloat16* src = qk_src + static_cast<std::size_t>(token) * src_row_stride +
+                               static_cast<std::size_t>(slot) * head_dim;
+    __nv_bfloat16* dst = q_out + (static_cast<std::size_t>(token) * idx_q_heads + slot) * head_dim;
+    if (!valid) {
+        if (tid < head_dim) dst[tid] = __float2bfloat16_rn(0.0f);
+        return;
+    }
+
+    const int64_t pos = lane.rope_pos + m;
+    rmsnorm_neox_rope_head<k_idx_threads>(src, q_norm_w, dst, head_dim, rotary_dim, eps,
+                                          neg_2_log_theta_over_d, pos, true, smem, s_rot);
+}
+
 constexpr int k_gdn_prefill_tile_t = 32;
 constexpr int k_gdn_decode_max_tokens = 16;
 
@@ -1906,7 +2226,7 @@ gdn_conv1d_decode_strided_kernel(const __nv_bfloat16* __restrict__ x, int x_row_
 }
 
 template <int k_conv>
-__global__ void __launch_bounds__(k_threads)
+__global__ void __launch_bounds__(k_threads, 4)
 gdn_conv1d_prefill_strided_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
                                   const float* __restrict__ weight,
                                   const float* __restrict__ state_in,
@@ -1999,6 +2319,108 @@ void launch_gdn_conv1d_strided_k(const __nv_bfloat16* x, int x_row_stride, const
                                                eff_commit);
         CUDA_CHECK(cudaGetLastError());
     }
+}
+
+template <int k_conv>
+__global__ void __launch_bounds__(k_threads)
+gdn_conv1d_decode_strided_batched_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
+                                         const float* __restrict__ weight,
+                                         float* const* __restrict__ slot_states,
+                                         float* const* __restrict__ slot_snaps,
+                                         __nv_bfloat16* __restrict__ out,
+                                         const Qwen4BatchLaneDesc* __restrict__ lanes, int m_stride,
+                                         int channels, bool record_snapshots,
+                                         std::size_t state_offset_elems,
+                                         std::size_t snap_offset_elems) {
+    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (c >= channels) return;
+
+    const int b = static_cast<int>(blockIdx.z);
+    const std::size_t C = static_cast<std::size_t>(channels);
+    const std::size_t lane_row0 =
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(m_stride);
+    const Qwen4BatchLaneDesc lane = lanes[b];
+    if (!lane.active || lane.phys_slot < 0) {
+        if (out != nullptr) {
+            for (int t = 0; t < m_stride; ++t) {
+                out[(lane_row0 + static_cast<std::size_t>(t)) * C + c] =
+                    __float2bfloat16_rn(0.0f);
+            }
+        }
+        return;
+    }
+
+    const int eff_valid =
+        lane.m_valid <= 0 ? 0 : (lane.m_valid < m_stride ? lane.m_valid : m_stride);
+    float* const state = slot_states[lane.phys_slot] + state_offset_elems;
+    float* const snap_base =
+        (record_snapshots && slot_snaps != nullptr && slot_snaps[lane.phys_slot] != nullptr)
+            ? (slot_snaps[lane.phys_slot] + snap_offset_elems)
+            : nullptr;
+
+    float w[k_conv];
+    load_conv_w<k_conv>(weight, c, w);
+
+    float hist[k_conv - 1];
+#pragma unroll
+    for (int j = 0; j < k_conv - 1; ++j) {
+        hist[j] = state[static_cast<std::size_t>(j) * C + c];
+    }
+
+    for (int t = 0; t < eff_valid; ++t) {
+        const std::size_t row = lane_row0 + static_cast<std::size_t>(t);
+        const float xt = __bfloat162float(x[row * static_cast<std::size_t>(x_row_stride) + c]);
+        float acc = w[0] * hist[0];
+#pragma unroll
+        for (int j = 1; j < k_conv - 1; ++j) {
+            acc = fmaf(w[j], hist[j], acc);
+        }
+        acc = fmaf(w[k_conv - 1], xt, acc);
+        if (out != nullptr) {
+            out[row * C + c] = __float2bfloat16_rn(silu_f32(acc));
+        }
+
+#pragma unroll
+        for (int j = 0; j < k_conv - 2; ++j) hist[j] = hist[j + 1];
+        hist[k_conv - 2] = xt;
+
+        if (snap_base != nullptr) {
+            const std::size_t s_off = static_cast<std::size_t>(t) * (k_conv - 1) * C + c;
+#pragma unroll
+            for (int j = 0; j < k_conv - 1; ++j) {
+                snap_base[s_off + static_cast<std::size_t>(j) * C] = hist[j];
+            }
+        }
+    }
+
+    if (eff_valid > 0) {
+#pragma unroll
+        for (int j = 0; j < k_conv - 1; ++j) {
+            state[static_cast<std::size_t>(j) * C + c] = hist[j];
+        }
+    }
+
+    if (out != nullptr) {
+        for (int t = eff_valid; t < m_stride; ++t) {
+            out[(lane_row0 + static_cast<std::size_t>(t)) * C + c] = __float2bfloat16_rn(0.0f);
+        }
+    }
+}
+
+template <int k_conv>
+void launch_gdn_conv1d_strided_batched_k(const __nv_bfloat16* x, int x_row_stride,
+                                         const float* weight, float* const* slot_states_dev,
+                                         float* const* slot_snaps_dev, __nv_bfloat16* out,
+                                         const Qwen4BatchLaneDesc* lanes_dev, int b_bucket,
+                                         int m_stride, int channels, bool record_snapshots,
+                                         cudaStream_t stream, std::size_t state_offset_elems,
+                                         std::size_t snap_offset_elems) {
+    const dim3 grid(static_cast<unsigned>(math::ceil_div(channels, k_threads)), 1u,
+                    static_cast<unsigned>(b_bucket));
+    gdn_conv1d_decode_strided_batched_kernel<k_conv><<<grid, k_threads, 0, stream>>>(
+        x, x_row_stride, weight, slot_states_dev, slot_snaps_dev, out, lanes_dev, m_stride,
+        channels, record_snapshots, state_offset_elems, snap_offset_elems);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 __global__ void __launch_bounds__(k_threads)
@@ -2180,7 +2602,234 @@ void launch_scale_unpad(const SrcT* src, int src_ld, __nv_bfloat16* dst, int dst
     CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace
+constexpr uint32_t k_pen_count_mask = 0x7fffffffu;
+
+__device__ __forceinline__ float apply_token_penalty(float logit, uint32_t st, PenaltyParams p) {
+    if (st == 0u) return logit;
+    if (p.repeat_penalty > 0.0f && p.repeat_penalty != 1.0f) {
+        logit = (logit > 0.0f) ? (logit / p.repeat_penalty) : (logit * p.repeat_penalty);
+    }
+    const uint32_t count = st & k_pen_count_mask;
+    if (count > 0u) {
+        logit -= static_cast<float>(count) * p.frequency_penalty + p.presence_penalty;
+    }
+    return logit;
+}
+
+template <bool HasStepTokens>
+__global__ void __launch_bounds__(k_threads)
+apply_penalties_batched_vec4_kernel(float* __restrict__ logits,
+                                    const uint32_t* __restrict__ penalty_state,
+                                    const PenaltyParams* __restrict__ params,
+                                    const Qwen4BatchLaneDesc* __restrict__ lanes,
+                                    const int32_t* __restrict__ step_tokens, int m_stride,
+                                    int vocab_size, int vocab4, int step_token_start) {
+    const int b = static_cast<int>(blockIdx.z);
+    const Qwen4BatchLaneDesc lane = lanes[b];
+    if (!lane.active || lane.phys_slot < 0 || lane.m_valid <= 0) return;
+
+    const PenaltyParams p = params[b];
+    const bool has_rep = (p.repeat_penalty > 0.0f && p.repeat_penalty != 1.0f);
+    const bool has_freq = (p.frequency_penalty != 0.0f);
+    const bool has_pres = (p.presence_penalty != 0.0f);
+    if (!has_rep && !has_freq && !has_pres) return;
+
+    const int valid_m = lane.m_valid < m_stride ? lane.m_valid : m_stride;
+    __shared__ int32_t s_step_tok[64];
+    const int step_n = valid_m < 64 ? valid_m : 64;
+    if constexpr (HasStepTokens) {
+        if (static_cast<int>(threadIdx.x) < step_n) {
+            s_step_tok[threadIdx.x] =
+                step_tokens[static_cast<std::size_t>(b) * static_cast<std::size_t>(m_stride) +
+                            threadIdx.x];
+        }
+        __syncthreads();
+    } else {
+        (void)s_step_tok;
+        (void)step_n;
+        (void)step_tokens;
+        (void)step_token_start;
+    }
+
+    const int idx4 = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (idx4 >= vocab4) return;
+
+    const uint32_t* const slot_pen =
+        penalty_state +
+        static_cast<std::size_t>(lane.phys_slot) * static_cast<std::size_t>(vocab_size);
+    const uint4 base4 = reinterpret_cast<const uint4*>(slot_pen)[idx4];
+    const std::size_t lane_row0 =
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(m_stride);
+
+    if constexpr (!HasStepTokens) {
+        if ((base4.x | base4.y | base4.z | base4.w) == 0u) return;
+        for (int m = 0; m < valid_m; ++m) {
+            auto* const row4 = reinterpret_cast<float4*>(
+                logits +
+                (lane_row0 + static_cast<std::size_t>(m)) * static_cast<std::size_t>(vocab_size));
+            float4 lv = row4[idx4];
+            lv.x = apply_token_penalty(lv.x, base4.x, p);
+            lv.y = apply_token_penalty(lv.y, base4.y, p);
+            lv.z = apply_token_penalty(lv.z, base4.z, p);
+            lv.w = apply_token_penalty(lv.w, base4.w, p);
+            row4[idx4] = lv;
+        }
+    } else {
+        const int v0 = idx4 << 2;
+        const int eff_start = step_token_start > 0 ? step_token_start : 0;
+        uint32_t hit = (base4.x | base4.y | base4.z | base4.w);
+        if (hit == 0u) {
+            for (int j = eff_start; j < step_n; ++j) {
+                const uint32_t d = static_cast<uint32_t>(s_step_tok[j] - v0);
+                if (d < 4u) {
+                    hit = 1u;
+                    break;
+                }
+            }
+            if (hit == 0u) return;
+        }
+
+        uint32_t c0 = base4.x;
+        uint32_t c1 = base4.y;
+        uint32_t c2 = base4.z;
+        uint32_t c3 = base4.w;
+        for (int m = 0; m < valid_m; ++m) {
+            if (m == 0) {
+                for (int j = eff_start; j <= 0 && j < step_n; ++j) {
+                    const int32_t st = s_step_tok[j];
+                    if (st == v0) ++c0;
+                    else if (st == v0 + 1) ++c1;
+                    else if (st == v0 + 2) ++c2;
+                    else if (st == v0 + 3) ++c3;
+                }
+            } else if (m >= eff_start && m < step_n) {
+                const int32_t st = s_step_tok[m];
+                if (st == v0) ++c0;
+                else if (st == v0 + 1) ++c1;
+                else if (st == v0 + 2) ++c2;
+                else if (st == v0 + 3) ++c3;
+            }
+            if ((c0 | c1 | c2 | c3) != 0u) {
+                auto* const row4 = reinterpret_cast<float4*>(
+                    logits + (lane_row0 + static_cast<std::size_t>(m)) *
+                                 static_cast<std::size_t>(vocab_size));
+                float4 lv = row4[idx4];
+                lv.x = apply_token_penalty(lv.x, c0, p);
+                lv.y = apply_token_penalty(lv.y, c1, p);
+                lv.z = apply_token_penalty(lv.z, c2, p);
+                lv.w = apply_token_penalty(lv.w, c3, p);
+                row4[idx4] = lv;
+            }
+        }
+    }
+}
+
+template <bool HasStepTokens>
+__global__ void __launch_bounds__(k_threads)
+apply_penalties_batched_scalar_kernel(float* __restrict__ logits,
+                                      const uint32_t* __restrict__ penalty_state,
+                                      const PenaltyParams* __restrict__ params,
+                                      const Qwen4BatchLaneDesc* __restrict__ lanes,
+                                      const int32_t* __restrict__ step_tokens, int m_stride,
+                                      int vocab_size, int step_token_start) {
+    const int b = static_cast<int>(blockIdx.z);
+    const Qwen4BatchLaneDesc lane = lanes[b];
+    if (!lane.active || lane.phys_slot < 0 || lane.m_valid <= 0) return;
+
+    const PenaltyParams p = params[b];
+    const bool has_rep = (p.repeat_penalty > 0.0f && p.repeat_penalty != 1.0f);
+    const bool has_freq = (p.frequency_penalty != 0.0f);
+    const bool has_pres = (p.presence_penalty != 0.0f);
+    if (!has_rep && !has_freq && !has_pres) return;
+
+    const int valid_m = lane.m_valid < m_stride ? lane.m_valid : m_stride;
+    __shared__ int32_t s_step_tok[64];
+    const int step_n = valid_m < 64 ? valid_m : 64;
+    if constexpr (HasStepTokens) {
+        if (static_cast<int>(threadIdx.x) < step_n) {
+            s_step_tok[threadIdx.x] =
+                step_tokens[static_cast<std::size_t>(b) * static_cast<std::size_t>(m_stride) +
+                            threadIdx.x];
+        }
+        __syncthreads();
+    } else {
+        (void)s_step_tok;
+        (void)step_n;
+        (void)step_tokens;
+        (void)step_token_start;
+    }
+
+    const int v = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (v >= vocab_size) return;
+
+    const uint32_t base_c =
+        penalty_state[static_cast<std::size_t>(lane.phys_slot) *
+                          static_cast<std::size_t>(vocab_size) +
+                      v];
+    const std::size_t lane_row0 =
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(m_stride);
+
+    if constexpr (!HasStepTokens) {
+        if (base_c == 0u) return;
+        for (int m = 0; m < valid_m; ++m) {
+            const std::size_t off =
+                (lane_row0 + static_cast<std::size_t>(m)) * static_cast<std::size_t>(vocab_size) +
+                v;
+            logits[off] = apply_token_penalty(logits[off], base_c, p);
+        }
+    } else {
+        const int eff_start = step_token_start > 0 ? step_token_start : 0;
+        uint32_t c = base_c;
+        for (int m = 0; m < valid_m; ++m) {
+            if (m == 0) {
+                for (int j = eff_start; j <= 0 && j < step_n; ++j) {
+                    if (s_step_tok[j] == v) ++c;
+                }
+            } else if (m >= eff_start && m < step_n) {
+                if (s_step_tok[m] == v) ++c;
+            }
+            if (c != 0u) {
+                const std::size_t off = (lane_row0 + static_cast<std::size_t>(m)) *
+                                            static_cast<std::size_t>(vocab_size) +
+                                        v;
+                logits[off] = apply_token_penalty(logits[off], c, p);
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(k_threads)
+record_penalty_tokens_batched_kernel(uint32_t* __restrict__ penalty_state,
+                                     const int32_t* __restrict__ tokens,
+                                     const Qwen4BatchLaneDesc* __restrict__ lanes, int m_stride,
+                                     int vocab_size, bool clamp_to_accepted) {
+    const int b = static_cast<int>(blockIdx.x);
+    const Qwen4BatchLaneDesc lane = lanes[b];
+    if (!lane.active || lane.phys_slot < 0) return;
+
+    int limit = lane.m_valid;
+    if (clamp_to_accepted) {
+        if (lane.accepted_idx < 0) return;
+        const int acc_n = lane.accepted_idx + 1;
+        if (acc_n < limit) limit = acc_n;
+    }
+    if (limit > m_stride) limit = m_stride;
+    if (limit <= 0) return;
+
+    uint32_t* const slot_pen =
+        penalty_state +
+        static_cast<std::size_t>(lane.phys_slot) * static_cast<std::size_t>(vocab_size);
+    const std::size_t tok_base =
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(m_stride);
+    for (int m = static_cast<int>(threadIdx.x); m < limit; m += k_threads) {
+        const int32_t tok = tokens[tok_base + m];
+        if (tok >= 0 && tok < vocab_size) {
+            atomicAdd(slot_pen + tok, 1u);
+        }
+    }
+}
+
+}
 
 void broadcast_hc_init(const __nv_bfloat16* embed, __nv_bfloat16* hc_state, int tokens, int hidden,
                        int hc_count, cudaStream_t stream) {
@@ -2234,7 +2883,7 @@ bool hc_down_inject_silu_int8(const weights::Dense& w, const __nv_bfloat16* xn,
                               __nv_bfloat16* lo_out, float* inject_out, int tokens, int lo_dim,
                               int hc_count, bool merged_inject, bool evict_first,
                               float* split_partial, uint32_t* split_done, cudaStream_t stream) {
-    if (tokens <= 0 || tokens > 8 || lo_dim != 256 || hc_count != 4) return false;
+    if (tokens <= 0 || tokens > k_hc_int8_max_m || lo_dim != 256 || hc_count != 4) return false;
     if (w.format != weights::DenseFormat::int8 || w.row_map != nullptr || w.data == nullptr ||
         w.scales == nullptr || w.cols != 8192) {
         return false;
@@ -2257,7 +2906,8 @@ bool hc_up_pre_mix_int8(const weights::Dense& w_up, const __nv_bfloat16* lo,
                         const __nv_bfloat16* xn, __nv_bfloat16* mixed, int tokens, int hidden,
                         int hc_count, bool evict_first, cudaStream_t stream, uint16_t* taps,
                         int num_taps, int tap_slot, int32_t* q8_qs, float* q8_ds) {
-    if (tokens <= 0 || tokens > 8 || hc_count != 4 || hidden <= 0 || (hidden & 31) != 0) {
+    if (tokens <= 0 || tokens > k_hc_int8_max_m || hc_count != 4 || hidden <= 0 ||
+        (hidden & 31) != 0) {
         return false;
     }
     if (w_up.format != weights::DenseFormat::int8 || w_up.row_map != nullptr ||
@@ -2553,6 +3203,39 @@ void commit_snap_states_batched(const SnapCopyDesc* descs_dev, int count, int ac
     const dim3 grid(16u, static_cast<unsigned>(count));
     commit_snap_states_batched_kernel<<<grid, k_threads, 0, stream>>>(
         descs_dev, accepted_idx, accepted_idx_dev);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void commit_snap_states_batched(const SnapCopyDesc* slot_descs_dev, int descs_per_slot,
+                                const Qwen4BatchLaneDesc* lanes_dev, int b_bucket,
+                                cudaStream_t stream, const int32_t* accepted_idx_dev) {
+    if (descs_per_slot <= 0 || b_bucket <= 0) return;
+    SEPPIA_CHECK(slot_descs_dev != nullptr && lanes_dev != nullptr,
+                 "qwen4::commit_snap_states_batched: null device pointer");
+    const dim3 grid(16u, static_cast<unsigned>(descs_per_slot), static_cast<unsigned>(b_bucket));
+    commit_snap_states_multi_slot_kernel<<<grid, k_threads, 0, stream>>>(
+        slot_descs_dev, descs_per_slot, lanes_dev, accepted_idx_dev);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ple_dilated_conv1d_batched(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
+                                const float* conv_w, float* const* slot_states_dev,
+                                float* const* slot_snaps_dev, __nv_bfloat16* hc_state,
+                                const Qwen4BatchLaneDesc* lanes_dev, int b_bucket, int m_stride,
+                                int channels, int conv_k, int dilation, bool record_snapshots,
+                                cudaStream_t stream, std::size_t state_offset_elems,
+                                std::size_t snap_offset_elems) {
+    if (b_bucket <= 0 || m_stride <= 0 || channels <= 0) return;
+    SEPPIA_CHECK(conv_k == 4 && dilation == 3,
+                 "qwen4::ple_dilated_conv1d_batched requires conv_k=4, dilation=3");
+    SEPPIA_CHECK(x_norm != nullptr && gated_val != nullptr && conv_w != nullptr &&
+                     slot_states_dev != nullptr && hc_state != nullptr && lanes_dev != nullptr,
+                 "qwen4::ple_dilated_conv1d_batched: null pointer");
+    const dim3 grid(static_cast<unsigned>(math::ceil_div(channels, k_threads)), 1u,
+                    static_cast<unsigned>(b_bucket));
+    ple_dilated_conv_k4d3_batched_kernel<<<grid, k_threads, 0, stream>>>(
+        x_norm, gated_val, conv_w, slot_states_dev, slot_snaps_dev, hc_state, lanes_dev, m_stride,
+        channels, record_snapshots, state_offset_elems, snap_offset_elems);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2865,4 +3548,156 @@ void scale_i32_to_bf16_unpad(const int32_t* src, int src_ld, __nv_bfloat16* dst,
                        "qwen4::scale_i32_to_bf16_unpad: invalid arguments", stream);
 }
 
-}  // namespace seppia::models::qwen4::kernels_q4
+void qsa_qkv_prep_bf16_batched(const __nv_bfloat16* qg, int qg_row_stride,
+                               const __nv_bfloat16* k_src, int k_row_stride,
+                               const __nv_bfloat16* v_src, int v_row_stride,
+                               const float* q_norm_w, const float* k_norm_w,
+                               __nv_bfloat16* q_out, __nv_bfloat16* k_out,
+                               __nv_bfloat16* v_out, const Qwen4BatchLaneDesc* lanes_dev,
+                               int b_bucket, int m_stride, int q_heads, int kv_heads,
+                               int head_dim, int rotary_dim, float eps, float rope_theta,
+                               bool apply_rope, cudaStream_t stream) {
+    if (b_bucket <= 0 || m_stride <= 0) return;
+    SEPPIA_CHECK(qg != nullptr && k_src != nullptr && q_out != nullptr && k_out != nullptr &&
+                     lanes_dev != nullptr,
+                 "qwen4::qsa_qkv_prep_bf16_batched: null pointer");
+    SEPPIA_CHECK(head_dim > 0 && head_dim <= k_threads && rotary_dim >= 0 &&
+                     rotary_dim <= head_dim && (rotary_dim % 2) == 0,
+                 "qwen4::qsa_qkv_prep_bf16_batched: invalid head_dim or rotary_dim");
+    SEPPIA_CHECK(!apply_rope || rotary_dim == 0 || rope_theta > 1.0f,
+                 "qwen4::qsa_qkv_prep_bf16_batched: invalid rope_theta");
+    const bool copy_v = (v_out != nullptr && v_src != nullptr && v_out != v_src);
+    const int total_slots = q_heads + kv_heads + (copy_v ? kv_heads : 0);
+    const float neg_2_log_theta_over_d =
+        (apply_rope && rotary_dim > 0)
+            ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
+                                 static_cast<double>(rotary_dim))
+            : 0.0f;
+    const dim3 grid(static_cast<unsigned>(m_stride * total_slots), 1u,
+                    static_cast<unsigned>(b_bucket));
+    qsa_qkv_prep_bf16_batched_kernel<<<grid, k_threads, 0, stream>>>(
+        qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out,
+        k_out, v_out, lanes_dev, m_stride, q_heads, kv_heads, total_slots, head_dim, rotary_dim,
+        eps, neg_2_log_theta_over_d, apply_rope);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void qsa_idx_prep_bf16_batched(const __nv_bfloat16* qk_src, int src_row_stride,
+                               const float* q_norm_w, __nv_bfloat16* q_out,
+                               __nv_bfloat16* k_out, const Qwen4BatchLaneDesc* lanes_dev,
+                               int b_bucket, int m_stride, int idx_q_heads, int idx_kv_heads,
+                               int head_dim, int rotary_dim, float eps, float rope_theta,
+                               bool prepare_q, bool copy_k, cudaStream_t stream) {
+    if (b_bucket <= 0 || m_stride <= 0) return;
+    const int q_slots = prepare_q ? idx_q_heads : 0;
+    const int k_slots = copy_k ? idx_kv_heads : 0;
+    const int total_slots = q_slots + k_slots;
+    if (total_slots <= 0) return;
+    SEPPIA_CHECK(qk_src != nullptr && lanes_dev != nullptr && (!prepare_q || q_out != nullptr) &&
+                     (!copy_k || k_out != nullptr),
+                 "qwen4::qsa_idx_prep_bf16_batched: null pointer");
+    SEPPIA_CHECK(head_dim > 0 && head_dim <= k_idx_threads && rotary_dim >= 0 &&
+                     rotary_dim <= head_dim && (rotary_dim % 2) == 0,
+                 "qwen4::qsa_idx_prep_bf16_batched: invalid head_dim or rotary_dim");
+    SEPPIA_CHECK(!prepare_q || rotary_dim == 0 || rope_theta > 1.0f,
+                 "qwen4::qsa_idx_prep_bf16_batched: invalid rope_theta");
+    const float neg_2_log_theta_over_d =
+        (prepare_q && rotary_dim > 0)
+            ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
+                                 static_cast<double>(rotary_dim))
+            : 0.0f;
+    const dim3 grid(static_cast<unsigned>(m_stride * total_slots), 1u,
+                    static_cast<unsigned>(b_bucket));
+    qsa_idx_prep_bf16_batched_kernel<<<grid, k_idx_threads, 0, stream>>>(
+        qk_src, src_row_stride, q_norm_w, q_out, k_out, lanes_dev, m_stride, idx_q_heads,
+        idx_kv_heads, q_slots, total_slots, head_dim, rotary_dim, eps, neg_2_log_theta_over_d);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gdn_conv1d_silu_strided_batched(const __nv_bfloat16* x, int x_row_stride,
+                                     const float* weight, float* const* slot_states_dev,
+                                     float* const* slot_snaps_dev, __nv_bfloat16* out,
+                                     const Qwen4BatchLaneDesc* lanes_dev, int b_bucket,
+                                     int m_stride, int channels, int conv_k,
+                                     bool record_snapshots, cudaStream_t stream,
+                                     std::size_t state_offset_elems,
+                                     std::size_t snap_offset_elems) {
+    if (b_bucket <= 0 || m_stride <= 0 || channels <= 0) return;
+    SEPPIA_CHECK(x != nullptr && weight != nullptr && slot_states_dev != nullptr &&
+                     lanes_dev != nullptr && x_row_stride >= channels && conv_k >= 2 &&
+                     conv_k <= 4,
+                 "qwen4::gdn_conv1d_silu_strided_batched: invalid arguments");
+    switch (conv_k) {
+        case 2:
+            launch_gdn_conv1d_strided_batched_k<2>(
+                x, x_row_stride, weight, slot_states_dev, slot_snaps_dev, out, lanes_dev, b_bucket,
+                m_stride, channels, record_snapshots, stream, state_offset_elems,
+                snap_offset_elems);
+            break;
+        case 3:
+            launch_gdn_conv1d_strided_batched_k<3>(
+                x, x_row_stride, weight, slot_states_dev, slot_snaps_dev, out, lanes_dev, b_bucket,
+                m_stride, channels, record_snapshots, stream, state_offset_elems,
+                snap_offset_elems);
+            break;
+        case 4:
+            launch_gdn_conv1d_strided_batched_k<4>(
+                x, x_row_stride, weight, slot_states_dev, slot_snaps_dev, out, lanes_dev, b_bucket,
+                m_stride, channels, record_snapshots, stream, state_offset_elems,
+                snap_offset_elems);
+            break;
+    }
+}
+
+void apply_penalties_batched(float* logits, const uint32_t* penalty_state,
+                             const PenaltyParams* params_dev,
+                             const Qwen4BatchLaneDesc* lanes_dev, int b_bucket, int m_stride,
+                             int vocab_size, cudaStream_t stream,
+                             const int32_t* step_tokens_dev, int step_token_start) {
+    if (b_bucket <= 0 || m_stride <= 0 || vocab_size <= 0) return;
+    SEPPIA_CHECK(logits != nullptr && penalty_state != nullptr && params_dev != nullptr &&
+                     lanes_dev != nullptr,
+                 "qwen4::apply_penalties_batched: null pointer");
+    const bool use_vec4 =
+        ((vocab_size & 3) == 0) && is_aligned_16(logits) && is_aligned_16(penalty_state);
+    if (use_vec4) {
+        const int vocab4 = vocab_size >> 2;
+        const dim3 grid(static_cast<unsigned>(math::ceil_div(vocab4, k_threads)), 1u,
+                        static_cast<unsigned>(b_bucket));
+        if (step_tokens_dev != nullptr) {
+            apply_penalties_batched_vec4_kernel<true><<<grid, k_threads, 0, stream>>>(
+                logits, penalty_state, params_dev, lanes_dev, step_tokens_dev, m_stride,
+                vocab_size, vocab4, step_token_start);
+        } else {
+            apply_penalties_batched_vec4_kernel<false><<<grid, k_threads, 0, stream>>>(
+                logits, penalty_state, params_dev, lanes_dev, nullptr, m_stride, vocab_size,
+                vocab4, 0);
+        }
+    } else {
+        const dim3 grid(static_cast<unsigned>(math::ceil_div(vocab_size, k_threads)), 1u,
+                        static_cast<unsigned>(b_bucket));
+        if (step_tokens_dev != nullptr) {
+            apply_penalties_batched_scalar_kernel<true><<<grid, k_threads, 0, stream>>>(
+                logits, penalty_state, params_dev, lanes_dev, step_tokens_dev, m_stride,
+                vocab_size, step_token_start);
+        } else {
+            apply_penalties_batched_scalar_kernel<false><<<grid, k_threads, 0, stream>>>(
+                logits, penalty_state, params_dev, lanes_dev, nullptr, m_stride, vocab_size, 0);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void record_penalty_tokens_batched(uint32_t* penalty_state, const int32_t* tokens_dev,
+                                   const Qwen4BatchLaneDesc* lanes_dev, int b_bucket,
+                                   int m_stride, int vocab_size, cudaStream_t stream,
+                                   bool clamp_to_accepted) {
+    if (b_bucket <= 0 || m_stride <= 0 || vocab_size <= 0) return;
+    SEPPIA_CHECK(penalty_state != nullptr && tokens_dev != nullptr && lanes_dev != nullptr,
+                 "qwen4::record_penalty_tokens_batched: null pointer");
+    record_penalty_tokens_batched_kernel<<<static_cast<unsigned>(b_bucket), k_threads, 0, stream>>>(
+        penalty_state, tokens_dev, lanes_dev, m_stride, vocab_size, clamp_to_accepted);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+}

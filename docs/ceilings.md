@@ -1,12 +1,12 @@
 # RTX 4090 (`sm_89`) Silicon Ceilings & Inkling-2-Mini First-Principles Bounds
 
-> **Author:** `S0-01` (The Roofline Physicist) · **Machine:** `workstation-4090-remote` (NVIDIA GeForce RTX 4090 **only**)  
-> **Ground-Truth Model Sources:** `~/inkling-lab/Inkling-2-Mini/{config.json,hf_quant_config.json,model-00001-of-00001.safetensors,mtp.safetensors}` + `include/seppia/{arch.h,kv.h,weights.h}` + `src/model/cuda/{state.cpp,weights.cpp}` + `src/draft/cuda/dspark.cpp`.  
+> **Testbed:** `RTX 4090 24GB Testbed` (NVIDIA GeForce RTX 4090 **only**)  
+> **Ground-Truth Model Sources:** `/path/to/Inkling-2-Mini/{config.json,hf_quant_config.json,model-00001-of-00001.safetensors,mtp.safetensors}` + `include/seppia/{arch.h,kv.h,weights.h}` + `src/model/cuda/{state.cpp,weights.cpp}` + `src/draft/cuda/dspark.cpp`.  
 > **Units:** Bandwidth is decimal **GB/s** (`10^9 B/s`, matching NVIDIA nominal `1,008 GB/s`); capacity/VRAM is binary **MiB / GiB** (`2^20 / 2^30 B`); compute is decimal **TFLOPS / TOPS** (`10^12 op/s`).
 
 ---
 
-## 1. Hardware Telemetry (`workstation-4090-remote`)
+## 1. Hardware Telemetry (`RTX 4090 24GB Testbed`)
 
 | Property | Measured Value | Notes |
 |---|---|---|

@@ -11,6 +11,47 @@
 
 namespace seppia::models::qwen4::kernels_q4 {
 
+inline constexpr int k_max_batch = 8;
+inline constexpr int k_max_lane_m = 8;
+inline constexpr int k_hc_int8_max_m = k_max_batch * k_max_lane_m;
+inline constexpr int k_hc_down_max_rows = 260;
+inline constexpr int k_hc_down_max_row_blocks = (k_hc_down_max_rows + 15) / 16;
+inline constexpr int k_hc_down_split_k = 4;
+
+constexpr std::size_t hc_split_partial_bytes(int max_m) noexcept {
+    if (max_m <= 0) return 0;
+    const std::size_t m_tiles = static_cast<std::size_t>((max_m + 7) / 8);
+    return m_tiles * static_cast<std::size_t>(k_hc_down_max_row_blocks) *
+           static_cast<std::size_t>(k_hc_down_split_k) * 128u * sizeof(float);
+}
+
+constexpr std::size_t hc_split_done_bytes(int max_m) noexcept {
+    if (max_m <= 0) return 0;
+    const std::size_t m_tiles = static_cast<std::size_t>((max_m + 7) / 8);
+    return m_tiles * static_cast<std::size_t>(k_hc_down_max_row_blocks) * sizeof(uint32_t);
+}
+
+struct alignas(32) Qwen4BatchLaneDesc {
+    int32_t phys_slot = 0;
+    int32_t active = 0;
+    int64_t pos0 = 0;
+    int64_t rope_pos = 0;
+    int32_t m_valid = 0;
+    int32_t accepted_idx = -1;
+};
+static_assert(sizeof(Qwen4BatchLaneDesc) == 32);
+static_assert(std::is_trivially_copyable_v<Qwen4BatchLaneDesc>);
+static_assert(!std::is_polymorphic_v<Qwen4BatchLaneDesc>);
+
+struct alignas(16) PenaltyParams {
+    float repeat_penalty = 1.0f;
+    float frequency_penalty = 0.0f;
+    float presence_penalty = 0.0f;
+};
+static_assert(sizeof(PenaltyParams) == 16);
+static_assert(std::is_trivially_copyable_v<PenaltyParams>);
+static_assert(!std::is_polymorphic_v<PenaltyParams>);
+
 void broadcast_hc_init(const __nv_bfloat16* embed, __nv_bfloat16* hc_state, int tokens, int hidden,
                        int hc_count, cudaStream_t stream);
 
@@ -132,6 +173,56 @@ static_assert(!std::is_polymorphic_v<SnapCopyDesc>);
 void commit_snap_states_batched(const SnapCopyDesc* descs_dev, int count, int accepted_idx,
                                 const int32_t* accepted_idx_dev, cudaStream_t stream);
 
+void commit_snap_states_batched(const SnapCopyDesc* slot_descs_dev, int descs_per_slot,
+                                const Qwen4BatchLaneDesc* lanes_dev, int b_bucket,
+                                cudaStream_t stream,
+                                const int32_t* accepted_idx_dev = nullptr);
+
+void ple_dilated_conv1d_batched(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
+                                const float* conv_w, float* const* slot_states_dev,
+                                float* const* slot_snaps_dev, __nv_bfloat16* hc_state,
+                                const Qwen4BatchLaneDesc* lanes_dev, int b_bucket, int m_stride,
+                                int channels, int conv_k, int dilation, bool record_snapshots,
+                                cudaStream_t stream, std::size_t state_offset_elems = 0,
+                                std::size_t snap_offset_elems = 0);
+
+void qsa_qkv_prep_bf16_batched(const __nv_bfloat16* qg, int qg_row_stride,
+                               const __nv_bfloat16* k_src, int k_row_stride,
+                               const __nv_bfloat16* v_src, int v_row_stride,
+                               const float* q_norm_w, const float* k_norm_w,
+                               __nv_bfloat16* q_out, __nv_bfloat16* k_out,
+                               __nv_bfloat16* v_out, const Qwen4BatchLaneDesc* lanes_dev,
+                               int b_bucket, int m_stride, int q_heads, int kv_heads,
+                               int head_dim, int rotary_dim, float eps, float rope_theta,
+                               bool apply_rope, cudaStream_t stream);
+
+void qsa_idx_prep_bf16_batched(const __nv_bfloat16* qk_src, int src_row_stride,
+                               const float* q_norm_w, __nv_bfloat16* q_out,
+                               __nv_bfloat16* k_out, const Qwen4BatchLaneDesc* lanes_dev,
+                               int b_bucket, int m_stride, int idx_q_heads, int idx_kv_heads,
+                               int head_dim, int rotary_dim, float eps, float rope_theta,
+                               bool prepare_q, bool copy_k, cudaStream_t stream);
+
+void gdn_conv1d_silu_strided_batched(const __nv_bfloat16* x, int x_row_stride,
+                                     const float* weight, float* const* slot_states_dev,
+                                     float* const* slot_snaps_dev, __nv_bfloat16* out,
+                                     const Qwen4BatchLaneDesc* lanes_dev, int b_bucket,
+                                     int m_stride, int channels, int conv_k,
+                                     bool record_snapshots, cudaStream_t stream,
+                                     std::size_t state_offset_elems = 0,
+                                     std::size_t snap_offset_elems = 0);
+
+void apply_penalties_batched(float* logits, const uint32_t* penalty_state,
+                             const PenaltyParams* params_dev,
+                             const Qwen4BatchLaneDesc* lanes_dev, int b_bucket, int m_stride,
+                             int vocab_size, cudaStream_t stream,
+                             const int32_t* step_tokens_dev = nullptr, int step_token_start = 1);
+
+void record_penalty_tokens_batched(uint32_t* penalty_state, const int32_t* tokens_dev,
+                                   const Qwen4BatchLaneDesc* lanes_dev, int b_bucket,
+                                   int m_stride, int vocab_size, cudaStream_t stream,
+                                   bool clamp_to_accepted = false);
+
 void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* mrope_thw,
                             int tokens, int q_heads, int kv_heads, int head_dim, int rotary_dim,
                             float rope_theta, cudaStream_t stream);
@@ -144,4 +235,4 @@ void mtp_add_broadcast_bf16(const __nv_bfloat16* h_proj, const __nv_bfloat16* e_
                             __nv_bfloat16* out, int tokens, int hidden, int hc_count,
                             cudaStream_t stream);
 
-}  // namespace seppia::models::qwen4::kernels_q4
+}

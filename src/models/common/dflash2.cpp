@@ -48,6 +48,7 @@ struct DraftView {
     weights::Dense pred_codebook{};
     weights::Dense succ_codebook{};
     std::span<const LayerWeights> layers;
+    std::span<const LayerKvRing> kv_rings;
     DeviceParams* params = nullptr;
     const __nv_bfloat16* embed_stage_dev = nullptr;
 };
@@ -59,6 +60,7 @@ struct CommitView {
     nn::RmsNorm<__nv_bfloat16> hidden_norm{};
     nn::RoPE rope{};
     std::span<const LayerWeights> layers;
+    std::span<const LayerKvRing> kv_rings;
 };
 
 nn::Linear make_linear_desc(int rows, int cols, weights::DenseFormat fmt, const gpu::Facts* facts,
@@ -230,7 +232,8 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                     }
                 }
                 if (!c.is_measuring()) {
-                    kernels::block_attention(q.data, k.data, v_blk.data, ly.k_ring, ly.v_ring,
+                    const LayerKvRing& kr = v.kv_rings[static_cast<std::size_t>(l)];
+                    kernels::block_attention(q.data, k.data, v_blk.data, kr.k, kr.v,
                                              attn_out.data, blk, cfg.num_attention_heads,
                                              cfg.num_kv_heads, cfg.head_dim,
                                              &v.params->prefix_len, 0, v.ring_slots, sliding,
@@ -405,7 +408,8 @@ void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps
         auto kv = c.alloc<__nv_bfloat16>(rows, 2 * kv_dim);
         linear_forward(ly.kv_proj, c, ctx_hidden, kv);
         if (!c.is_measuring()) {
-            kernels::fused_kv_norm_rope_store(kv.data, ly.k_norm.weight, ly.k_ring, ly.v_ring,
+            const LayerKvRing& kr = v.kv_rings[static_cast<std::size_t>(l)];
+            kernels::fused_kv_norm_rope_store(kv.data, ly.k_norm.weight, kr.k, kr.v,
                                               rows, cfg.num_kv_heads, cfg.head_dim,
                                               cfg.rms_norm_eps, cfg.rope_theta, start_pos_dev,
                                               start_pos, v.ring_slots, c.stream);
@@ -561,14 +565,12 @@ class HybridDFlash2 final : public draft::Drafter {
                   const draft::SharedWeights& shared_weights, int max_ctx_tokens, Stream stream)
         : dflash2_(settings, facts, use_cuda_graphs, model_path, shared_weights, max_ctx_tokens,
                    stream),
-          suffix_(std::max(max_ctx_tokens, draft::k_suffix_hist_cap)) {
+          suffix_template_(std::max(max_ctx_tokens, draft::k_suffix_hist_cap)) {
         if (settings.suffix_corpus_path.has_value()) {
-            suffix_.load_corpus(*settings.suffix_corpus_path);
+            suffix_template_.load_corpus(*settings.suffix_corpus_path);
         }
-        uint64_t fp = math::fnv1a64("seppia.draft.hybrid_dflash2.v1");
-        fp = math::hash_combine(fp, dflash2_.fingerprint_hash());
-        fp = math::hash_combine(fp, suffix_.corpus_fingerprint());
-        fingerprint_hash_ = fp;
+        corpus_fingerprint_ = suffix_template_.corpus_fingerprint();
+        suffixes_.assign(1u, suffix_template_);
     }
 
     draft::Kind kind() const noexcept override { return draft::Kind::hybrid; }
@@ -578,77 +580,75 @@ class HybridDFlash2 final : public draft::Drafter {
         return dflash2_.requested_tap_layers();
     }
     int max_tokens() const noexcept override { return dflash2_.max_tokens(); }
-    uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
+    uint64_t fingerprint_hash() const noexcept override {
+        uint64_t fp = math::fnv1a64("seppia.draft.hybrid_dflash2.v1");
+        fp = math::hash_combine(fp, dflash2_.fingerprint_hash());
+        fp = math::hash_combine(fp, corpus_fingerprint_);
+        return fp;
+    }
     draft::Proposal proposal_buffers() const noexcept override {
         return dflash2_.proposal_buffers();
     }
 
-    void reset(Stream stream) override {
-        dflash2_.reset(stream);
-        suffix_.reset();
+    bool supports_multi_slot() const noexcept override { return true; }
+    int num_slots() const noexcept override { return dflash2_.num_slots(); }
+
+    void configure_slots(int slots, Stream stream) override {
+        const int prev_slots = dflash2_.num_slots();
+        const int prev_ring = dflash2_.ring_slots();
+        dflash2_.configure_slots(slots, stream);
+        if (slots != prev_slots || dflash2_.ring_slots() != prev_ring ||
+            static_cast<int>(suffixes_.size()) != slots) {
+            suffixes_.assign(static_cast<std::size_t>(slots), suffix_template_);
+        }
     }
+
+    std::size_t extra_slot_vram_bytes(int max_ctx_tokens) const noexcept override {
+        return dflash2_.extra_slot_vram_bytes(max_ctx_tokens);
+    }
+
+    draft::Proposal proposal_buffers_slot(int slot) const override {
+        check_slot(slot);
+        return dflash2_.proposal_buffers_slot(slot);
+    }
+
+    void reset(Stream stream) override { reset_slot(0, stream); }
 
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
                      int start_token_pos, Stream stream) override {
-        if (!tokens.empty()) suffix_.append(start_token_pos, tokens);
-        dflash2_.note_prompt(tokens, taps_bf16_dev, start_token_pos, stream);
+        note_prompt_slot(0, tokens, taps_bf16_dev, start_token_pos, stream);
     }
 
     draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
                             Stream stream) override {
-        const int32_t anchor_arr[1] = {draft::sanitize_token_id(anchor_token)};
-        suffix_.append(token_pos, anchor_arr);
-        if (auto match = strong_suffix_match(temperature)) {
-            return dflash2_.override_proposal(
-                std::span<const int32_t>(match->tokens, static_cast<std::size_t>(match->count)),
-                stream);
-        }
-        return dflash2_.propose(anchor_token, token_pos, temperature, seed, stream);
+        return propose_slot(0, anchor_token, token_pos, temperature, seed, stream);
     }
 
     draft::Proposal advance(std::span<const int32_t> verified_tokens,
                             const int32_t* verified_tokens_dev,
                             const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
                             float temperature, uint64_t seed, Stream stream) override {
-        SEPPIA_CHECK(!verified_tokens.empty(),
-                     "draft::hybrid_dflash2::advance: verified_tokens is empty");
-        suffix_.append(first_verified_pos, verified_tokens);
-        if (auto match = strong_suffix_match(temperature)) {
-            const int commit_rows = static_cast<int>(verified_tokens.size());
-            const int commit_start = first_verified_pos - 1;
-            dflash2_.commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
-            return dflash2_.override_proposal(
-                std::span<const int32_t>(match->tokens, static_cast<std::size_t>(match->count)),
-                stream);
-        }
-        return dflash2_.advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
-                                first_verified_pos, temperature, seed, stream);
+        return advance_slot(0, verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
+                            first_verified_pos, temperature, seed, stream);
     }
 
     void finish_round(std::span<const int32_t> accepted_tokens,
                       const int32_t* accepted_tokens_dev, const uint16_t* verified_taps_bf16_dev,
                       int first_accepted_pos, Stream stream) override {
-        if (!accepted_tokens.empty()) suffix_.append(first_accepted_pos, accepted_tokens);
-        dflash2_.finish_round(accepted_tokens, accepted_tokens_dev, verified_taps_bf16_dev,
-                              first_accepted_pos, stream);
+        finish_round_slot(0, accepted_tokens, accepted_tokens_dev, verified_taps_bf16_dev,
+                          first_accepted_pos, stream);
     }
 
-    void save_checkpoint(Stream stream) override {
-        dflash2_.save_checkpoint(stream);
-        suffix_.save_checkpoint();
-    }
+    void save_checkpoint(Stream stream) override { save_checkpoint_slot(0, stream); }
 
-    void restore_checkpoint(Stream stream) override {
-        dflash2_.restore_checkpoint(stream);
-        suffix_.restore_checkpoint();
-    }
+    void restore_checkpoint(Stream stream) override { restore_checkpoint_slot(0, stream); }
 
     std::vector<ConstDeviceSpan> checkpoint_read_spans() const override {
-        return dflash2_.checkpoint_read_spans();
+        return checkpoint_read_spans_slot(0);
     }
 
     std::vector<DeviceSpan> checkpoint_write_spans() override {
-        return dflash2_.checkpoint_write_spans();
+        return checkpoint_write_spans_slot(0);
     }
 
     std::span<const int32_t> context_tokens() const noexcept override {
@@ -656,23 +656,141 @@ class HybridDFlash2 final : public draft::Drafter {
     }
 
     void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override {
-        dflash2_.adopt_checkpoint(ctx_tokens, stream);
-        suffix_.reset();
-        suffix_.save_checkpoint();
+        adopt_checkpoint_slot(0, ctx_tokens, stream);
+    }
+
+    void reset_slot(int slot, Stream stream) override {
+        check_slot(slot);
+        dflash2_.reset_slot(slot, stream);
+        suffixes_[static_cast<std::size_t>(slot)].reset();
+    }
+
+    void note_prompt_slot(int slot, std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
+                          int start_token_pos, Stream stream) override {
+        check_slot(slot);
+        if (!tokens.empty()) {
+            suffixes_[static_cast<std::size_t>(slot)].append(start_token_pos, tokens);
+        }
+        dflash2_.note_prompt_slot(slot, tokens, taps_bf16_dev, start_token_pos, stream);
+    }
+
+    draft::Proposal propose_slot(int slot, int32_t anchor_token, int token_pos, float temperature,
+                                 uint64_t seed, Stream stream) override {
+        check_slot(slot);
+        auto& suffix = suffixes_[static_cast<std::size_t>(slot)];
+        const int32_t anchor_arr[1] = {draft::sanitize_token_id(anchor_token)};
+        suffix.append(token_pos, anchor_arr);
+        if (auto match = strong_suffix_match(suffix, temperature)) {
+            return dflash2_.override_proposal_slot(
+                slot,
+                std::span<const int32_t>(match->tokens, static_cast<std::size_t>(match->count)),
+                stream);
+        }
+        return dflash2_.propose_slot(slot, anchor_token, token_pos, temperature, seed, stream);
+    }
+
+    draft::Proposal advance_slot(int slot, std::span<const int32_t> verified_tokens,
+                                 const int32_t* verified_tokens_dev,
+                                 const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
+                                 float temperature, uint64_t seed, Stream stream) override {
+        check_slot(slot);
+        SEPPIA_CHECK(!verified_tokens.empty(),
+                     "draft::hybrid_dflash2::advance: verified_tokens is empty");
+        auto& suffix = suffixes_[static_cast<std::size_t>(slot)];
+        suffix.append(first_verified_pos, verified_tokens);
+        if (auto match = strong_suffix_match(suffix, temperature)) {
+            const int commit_rows = static_cast<int>(verified_tokens.size());
+            const int commit_start = first_verified_pos - 1;
+            dflash2_.commit_taps_only_slot(slot, verified_taps_bf16_dev, commit_rows, commit_start,
+                                           stream);
+            return dflash2_.override_proposal_slot(
+                slot,
+                std::span<const int32_t>(match->tokens, static_cast<std::size_t>(match->count)),
+                stream);
+        }
+        return dflash2_.advance_slot(slot, verified_tokens, verified_tokens_dev,
+                                     verified_taps_bf16_dev, first_verified_pos, temperature, seed,
+                                     stream);
+    }
+
+    void finish_round_slot(int slot, std::span<const int32_t> accepted_tokens,
+                           const int32_t* accepted_tokens_dev,
+                           const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
+                           Stream stream) override {
+        check_slot(slot);
+        if (!accepted_tokens.empty()) {
+            suffixes_[static_cast<std::size_t>(slot)].append(first_accepted_pos, accepted_tokens);
+        }
+        dflash2_.finish_round_slot(slot, accepted_tokens, accepted_tokens_dev,
+                                   verified_taps_bf16_dev, first_accepted_pos, stream);
+    }
+
+    void save_checkpoint_slot(int slot, Stream stream) override {
+        check_slot(slot);
+        dflash2_.save_checkpoint_slot(slot, stream);
+        suffixes_[static_cast<std::size_t>(slot)].save_checkpoint();
+    }
+
+    void restore_checkpoint_slot(int slot, Stream stream) override {
+        check_slot(slot);
+        dflash2_.restore_checkpoint_slot(slot, stream);
+        suffixes_[static_cast<std::size_t>(slot)].restore_checkpoint();
+    }
+
+    void clone_checkpoint_slot(int src_slot, int dst_slot, Stream stream) override {
+        check_slot(src_slot);
+        check_slot(dst_slot);
+        dflash2_.clone_checkpoint_slot(src_slot, dst_slot, stream);
+        if (src_slot != dst_slot) {
+            auto& dst = suffixes_[static_cast<std::size_t>(dst_slot)];
+            dst = suffixes_[static_cast<std::size_t>(src_slot)];
+            dst.restore_checkpoint();
+        }
+    }
+
+    std::vector<ConstDeviceSpan> checkpoint_read_spans_slot(int slot) const override {
+        check_slot(slot);
+        return dflash2_.checkpoint_read_spans_slot(slot);
+    }
+
+    std::vector<DeviceSpan> checkpoint_write_spans_slot(int slot) override {
+        check_slot(slot);
+        return dflash2_.checkpoint_write_spans_slot(slot);
+    }
+
+    std::span<const int32_t> context_tokens_slot(int slot) const override {
+        check_slot(slot);
+        return dflash2_.context_tokens_slot(slot);
+    }
+
+    void adopt_checkpoint_slot(int slot, std::span<const int32_t> ctx_tokens,
+                               Stream stream) override {
+        check_slot(slot);
+        dflash2_.adopt_checkpoint_slot(slot, ctx_tokens, stream);
+        auto& suffix = suffixes_[static_cast<std::size_t>(slot)];
+        suffix.reset();
+        suffix.save_checkpoint();
     }
 
   private:
-    std::optional<draft::SuffixMatch> strong_suffix_match(float temperature) const noexcept {
+    void check_slot(int slot) const {
+        SEPPIA_CHECK(slot >= 0 && slot < static_cast<int>(suffixes_.size()),
+                     "draft::hybrid_dflash2: slot out of range");
+    }
+
+    std::optional<draft::SuffixMatch> strong_suffix_match(const draft::SuffixIndex& suffix,
+                                                          float temperature) const noexcept {
         if (temperature > 0.0f) return std::nullopt;
-        const draft::SuffixMatch m = suffix_.lookup(dflash2_.max_tokens());
+        const draft::SuffixMatch m = suffix.lookup(dflash2_.max_tokens());
         const bool strong = m.from_corpus ? (m.match_len >= 8) : (m.match_len >= 7);
         if (m.count <= 0 || !strong) return std::nullopt;
         return m;
     }
 
     DFlash2 dflash2_;
-    draft::SuffixIndex suffix_;
-    uint64_t fingerprint_hash_ = 0;
+    draft::SuffixIndex suffix_template_;
+    std::vector<draft::SuffixIndex> suffixes_;
+    uint64_t corpus_fingerprint_ = 0;
 };
 
 }
@@ -686,6 +804,7 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
     const int conv_proj = cfg.conv_proj_out();
 
     std::vector<LayerWeights> layers(static_cast<std::size_t>(cfg.num_layers));
+    std::vector<LayerKvRing> kv_rings(static_cast<std::size_t>(cfg.num_layers));
     for (int l = 0; l < cfg.num_layers; ++l) {
         LayerWeights& ly = layers[static_cast<std::size_t>(l)];
         ly.input_norm = {nullptr, cfg.rms_norm_eps};
@@ -720,6 +839,7 @@ std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat 
     dv.rope.params.head_dim = cfg.head_dim;
     dv.selector_proj = make_linear_desc(cfg.selector_rank, hidden, weight_format, nullptr, nullptr);
     dv.layers = layers;
+    dv.kv_rings = kv_rings;
 
     nn::Ctx c = nn::Ctx::measure();
     run_draft_graph(dv, c);
@@ -733,6 +853,7 @@ std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat
     const int kv_dim = cfg.kv_dim();
 
     std::vector<LayerWeights> layers(static_cast<std::size_t>(cfg.num_layers));
+    std::vector<LayerKvRing> kv_rings(static_cast<std::size_t>(cfg.num_layers));
     for (int l = 0; l < cfg.num_layers; ++l) {
         LayerWeights& ly = layers[static_cast<std::size_t>(l)];
         ly.k_norm = {nullptr, cfg.rms_norm_eps};
@@ -747,6 +868,7 @@ std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat
     cv.rope.params.theta = cfg.rope_theta;
     cv.rope.params.head_dim = cfg.head_dim;
     cv.layers = layers;
+    cv.kv_rings = kv_rings;
 
     nn::Ctx c = nn::Ctx::measure();
     run_commit_graph(cv, c, nullptr, max_chunk_rows, nullptr, 0);
@@ -764,10 +886,10 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                                 ? weights::DenseFormat::int8
                                 : weights::DenseFormat::bf16)),
       min_confidence_(resolve_min_confidence(settings)),
+      max_ctx_tokens_(max_ctx_tokens),
       last_stream_(stream) {
     const std::filesystem::path dir = resolve_dflash2_path(settings, model_path);
     cfg_ = load_config(dir);
-    ring_slots_ = cfg_.effective_ring_slots(max_ctx_tokens);
     max_tokens_ = std::clamp(settings.max_tokens, 1, cfg_.num_draft_tokens());
 
     SEPPIA_CHECK(shared_weights.embed.data != nullptr && shared_weights.unembed.data != nullptr,
@@ -789,6 +911,11 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                  "dflash2: valid_vocab_size smaller than selector_top_k");
 
     shared_ = shared_weights;
+    embed_on_host_ = shared_weights.embed_on_host;
+    if (embed_on_host_) {
+        SEPPIA_CHECK(shared_weights.embed.format == weights::DenseFormat::bf16,
+                     "dflash2: host embedding requires bf16 format");
+    }
 
     rope_.params.theta = cfg_.rope_theta;
     rope_.params.head_dim = cfg_.head_dim;
@@ -799,10 +926,6 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     const std::size_t commit_ws =
         measure_commit_scratch_bytes(cfg_, weight_format_, k_ctx_chunk_rows);
     scratch_bytes_ = std::max(draft_ws, commit_ws);
-
-    const std::size_t layer_kv_bytes = static_cast<std::size_t>(ring_slots_) *
-                                       static_cast<std::size_t>(cfg_.kv_dim()) * sizeof(uint16_t);
-    kv_ring_bytes_ = static_cast<std::size_t>(cfg_.num_layers) * 2u * layer_kv_bytes;
 
     safetensors::Bundle bundle(dir);
     cuda::Uploader uploader;
@@ -866,31 +989,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         cfg_.selector_rank, codebook_fmt, heap_, stage, uploader, stream);
 
     layers_.resize(static_cast<std::size_t>(cfg_.num_layers));
-    kv_ring_base_ = static_cast<std::byte*>(heap_.alloc(kv_ring_bytes_, 256));
-    checkpoint_buf_ = static_cast<std::byte*>(heap_.alloc(kv_ring_bytes_, 256));
     scratch_base_ = heap_.alloc(scratch_bytes_, 256);
-    params_dev_ = static_cast<DeviceParams*>(heap_.alloc(sizeof(DeviceParams), 256));
-    commit_taps_stage_dev_ = static_cast<__nv_bfloat16*>(heap_.alloc(
-        static_cast<std::size_t>(cfg_.block_size) * static_cast<std::size_t>(tap_cols) *
-            sizeof(__nv_bfloat16),
-        256));
-    embed_on_host_ = shared_weights.embed_on_host;
-    if (embed_on_host_) {
-        SEPPIA_CHECK(shared_weights.embed.format == weights::DenseFormat::bf16,
-                     "dflash2: host embedding requires bf16 format");
-        const std::size_t row_bytes =
-            static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
-        embed_stage_dev_ = static_cast<__nv_bfloat16*>(
-            heap_.alloc(static_cast<std::size_t>(cfg_.block_size) * row_bytes, 256));
-        const auto* mask_row = static_cast<const std::byte*>(shared_weights.embed.data) +
-                               static_cast<std::size_t>(cfg_.mask_token_id) * row_bytes;
-        for (int b = 0; b < cfg_.block_size; ++b) {
-            CUDA_CHECK(cudaMemcpyAsync(
-                embed_stage_dev_ +
-                    static_cast<std::size_t>(b) * static_cast<std::size_t>(cfg_.hidden_size),
-                mask_row, row_bytes, cudaMemcpyHostToDevice, stream));
-        }
-    }
 
     for (int l = 0; l < cfg_.num_layers; ++l) {
         LayerWeights& ly = layers_[static_cast<std::size_t>(l)];
@@ -966,26 +1065,9 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                 require_tensor(bundle, pfx + "mlp_conv.kernel_projection.weight"), conv_proj_out,
                 hidden, weight_format_, heap_, stage, uploader, stream);
         }
-
-        const std::size_t off = static_cast<std::size_t>(l) * 2u * layer_kv_bytes;
-        ly.k_ring = reinterpret_cast<__nv_bfloat16*>(kv_ring_base_ + off);
-        ly.v_ring = reinterpret_cast<__nv_bfloat16*>(kv_ring_base_ + off + layer_kv_bytes);
     }
 
-    CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
-    CUDA_CHECK(cudaMemsetAsync(params_dev_, 0, sizeof(DeviceParams), stream));
-    cuda::sync_setup(stream);
-
-    uint64_t fp = math::fnv1a64("seppia.draft.dflash2.v1");
-    fp = math::hash_combine(fp, static_cast<uint64_t>(cfg_.num_layers));
-    fp = math::hash_combine(fp, static_cast<uint64_t>(cfg_.hidden_size));
-    fp = math::hash_combine(fp, static_cast<uint64_t>(cfg_.block_size));
-    fp = math::hash_combine(fp, static_cast<uint64_t>(cfg_.selector_rank));
-    fp = math::hash_combine(fp, static_cast<uint64_t>(ring_slots_));
-    fp = math::hash_combine(fp, static_cast<uint64_t>(weight_format_));
-    fingerprint_hash_ = fp;
-
-    if (use_cuda_graphs_) ensure_graph(stream);
+    allocate_slots(1, stream);
 
     char msg[200];
     std::snprintf(msg, sizeof(msg),
@@ -995,24 +1077,153 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                   static_cast<double>(min_confidence_), ring_slots_,
                   static_cast<int>(weights::name_of(weight_format_).size()),
                   weights::name_of(weight_format_).data(),
-                  static_cast<double>(heap_.used_bytes()) / (1024.0 * 1024.0));
+                  static_cast<double>(heap_.used_bytes() + slots_arena_.bytes()) /
+                      (1024.0 * 1024.0));
     log::info(msg);
 }
 
 DFlash2::~DFlash2() noexcept { cuda::drain_teardown(last_stream_); }
 
-draft::Proposal DFlash2::proposal_buffers() const noexcept {
+void DFlash2::check_slot(int slot) const {
+    SEPPIA_CHECK(slot >= 0 && slot < static_cast<int>(slots_.size()),
+                 "dflash2: slot out of range");
+}
+
+draft::Proposal DFlash2::make_proposal(const SlotState& s) const noexcept {
     draft::Proposal p{};
     p.mode = draft::Mode::greedy_only;
-    p.tokens_dev = params_dev_->draft_tokens;
-    p.confidences_dev = (min_confidence_ > 0.0f) ? params_dev_->draft_confidences : nullptr;
-    p.count_dev = &params_dev_->draft_count;
+    p.tokens_dev = s.params_dev->draft_tokens;
+    p.confidences_dev = (min_confidence_ > 0.0f) ? s.params_dev->draft_confidences : nullptr;
+    p.count_dev = &s.params_dev->draft_count;
     p.max_tokens = max_tokens_;
     p.host_count = -1;
     return p;
 }
 
-void DFlash2::run_draft_pass(nn::Ctx& c) const {
+void DFlash2::update_fingerprint() noexcept {
+    uint64_t fp = math::fnv1a64("seppia.draft.dflash2.v1");
+    fp = math::hash_combine(fp, static_cast<uint64_t>(cfg_.num_layers));
+    fp = math::hash_combine(fp, static_cast<uint64_t>(cfg_.hidden_size));
+    fp = math::hash_combine(fp, static_cast<uint64_t>(cfg_.block_size));
+    fp = math::hash_combine(fp, static_cast<uint64_t>(cfg_.selector_rank));
+    fp = math::hash_combine(fp, static_cast<uint64_t>(ring_slots_));
+    fp = math::hash_combine(fp, static_cast<uint64_t>(weight_format_));
+    fingerprint_hash_ = fp;
+}
+
+void DFlash2::allocate_slots(int slots, Stream stream) {
+    SEPPIA_CHECK(slots >= 1 && slots <= k_max_slots,
+                 "dflash2::configure_slots: slots must be in [1, 8]");
+    last_stream_ = stream;
+    cuda::sync_setup(stream);
+    slots_.clear();
+    slots_arena_ = cuda::DeviceBuffer{};
+
+    ring_slots_ = cfg_.effective_ring_slots(max_ctx_tokens_, slots);
+    kv_ring_bytes_ = per_slot_kv_ring_bytes(cfg_, max_ctx_tokens_, slots);
+    per_slot_bytes_ = seppia::dflash2::per_slot_state_bytes(cfg_, max_ctx_tokens_, slots,
+                                                            embed_on_host_);
+    update_fingerprint();
+
+    const std::size_t total_arena_bytes = static_cast<std::size_t>(slots) * per_slot_bytes_;
+    slots_arena_ = cuda::DeviceBuffer(total_arena_bytes);
+    CUDA_CHECK(cudaMemsetAsync(slots_arena_.data(), 0, total_arena_bytes, stream));
+
+    const std::size_t layer_kv_bytes = static_cast<std::size_t>(ring_slots_) *
+                                       static_cast<std::size_t>(cfg_.kv_dim()) * sizeof(uint16_t);
+    const std::size_t kv_aligned = align_slot_bytes(kv_ring_bytes_);
+    const std::size_t ckpt_aligned = align_slot_bytes(kv_ring_bytes_);
+    const std::size_t params_aligned = align_slot_bytes(sizeof(DeviceParams));
+    const std::size_t commit_taps_bytes = static_cast<std::size_t>(cfg_.block_size) *
+                                          static_cast<std::size_t>(cfg_.num_taps()) *
+                                          static_cast<std::size_t>(cfg_.hidden_size) *
+                                          sizeof(__nv_bfloat16);
+    const std::size_t commit_taps_aligned = align_slot_bytes(commit_taps_bytes);
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
+    const std::size_t embed_bytes =
+        embed_on_host_ ? (static_cast<std::size_t>(cfg_.block_size) * row_bytes) : 0u;
+    const std::size_t embed_aligned = align_slot_bytes(embed_bytes);
+
+    slots_ = std::vector<SlotState>(static_cast<std::size_t>(slots));
+    auto* arena_base = static_cast<std::byte*>(slots_arena_.data());
+    for (int s = 0; s < slots; ++s) {
+        SlotState& st = slots_[static_cast<std::size_t>(s)];
+        std::byte* base = arena_base + static_cast<std::size_t>(s) * per_slot_bytes_;
+        std::size_t off = 0;
+        st.kv_ring_base = base + off;
+        off += kv_aligned;
+        st.checkpoint_buf = base + off;
+        off += ckpt_aligned;
+        st.params_dev = reinterpret_cast<DeviceParams*>(base + off);
+        off += params_aligned;
+        st.commit_taps_stage_dev = reinterpret_cast<__nv_bfloat16*>(base + off);
+        off += commit_taps_aligned;
+        if (embed_on_host_) {
+            st.embed_stage_dev = reinterpret_cast<__nv_bfloat16*>(base + off);
+            off += embed_aligned;
+        }
+        SEPPIA_CHECK(off == per_slot_bytes_, "dflash2: slot arena layout mismatch");
+
+        st.layer_rings.resize(static_cast<std::size_t>(cfg_.num_layers));
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            const std::size_t loff = static_cast<std::size_t>(l) * 2u * layer_kv_bytes;
+            st.layer_rings[static_cast<std::size_t>(l)].k =
+                reinterpret_cast<__nv_bfloat16*>(st.kv_ring_base + loff);
+            st.layer_rings[static_cast<std::size_t>(l)].v =
+                reinterpret_cast<__nv_bfloat16*>(st.kv_ring_base + loff + layer_kv_bytes);
+        }
+    }
+
+    if (embed_on_host_) {
+        const auto* mask_row = static_cast<const std::byte*>(shared_.embed.data) +
+                               static_cast<std::size_t>(cfg_.mask_token_id) * row_bytes;
+        for (int b = 0; b < cfg_.block_size; ++b) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                slots_[0].embed_stage_dev +
+                    static_cast<std::size_t>(b) * static_cast<std::size_t>(cfg_.hidden_size),
+                mask_row, row_bytes, cudaMemcpyHostToDevice, stream));
+        }
+        for (int s = 1; s < slots; ++s) {
+            CUDA_CHECK(cudaMemcpyAsync(slots_[static_cast<std::size_t>(s)].embed_stage_dev,
+                                       slots_[0].embed_stage_dev, embed_bytes,
+                                       cudaMemcpyDeviceToDevice, stream));
+        }
+    }
+
+    cuda::sync_setup(stream);
+    if (use_cuda_graphs_) ensure_graphs(stream);
+}
+
+void DFlash2::configure_slots(int slots, Stream stream) {
+    SEPPIA_CHECK(slots >= 1 && slots <= k_max_slots,
+                 "dflash2::configure_slots: slots must be in [1, 8]");
+    const int want_ring = cfg_.effective_ring_slots(max_ctx_tokens_, slots);
+    if (slots == static_cast<int>(slots_.size()) && want_ring == ring_slots_) {
+        return;
+    }
+    allocate_slots(slots, stream);
+}
+
+std::size_t DFlash2::extra_slot_vram_bytes(int max_ctx_tokens) const noexcept {
+    const int ctx = max_ctx_tokens > 0 ? max_ctx_tokens : max_ctx_tokens_;
+    return seppia::dflash2::per_slot_state_bytes(cfg_, ctx, 2, embed_on_host_);
+}
+
+draft::Proposal DFlash2::proposal_buffers() const noexcept { return make_proposal(slots_[0]); }
+
+draft::Proposal DFlash2::proposal_buffers_slot(int slot) const {
+    check_slot(slot);
+    return make_proposal(slots_[static_cast<std::size_t>(slot)]);
+}
+
+int DFlash2::slot_length(int slot) const {
+    check_slot(slot);
+    return slots_[static_cast<std::size_t>(slot)].length;
+}
+
+void DFlash2::run_draft_pass(int slot, nn::Ctx& c) const {
+    const SlotState& st = slots_[static_cast<std::size_t>(slot)];
     DraftView dv{};
     dv.cfg = &cfg_;
     dv.ring_slots = ring_slots_;
@@ -1027,13 +1238,15 @@ void DFlash2::run_draft_pass(nn::Ctx& c) const {
     dv.pred_codebook = pred_codebook_;
     dv.succ_codebook = succ_codebook_;
     dv.layers = layers_;
-    dv.params = params_dev_;
-    dv.embed_stage_dev = embed_stage_dev_;
+    dv.kv_rings = st.layer_rings;
+    dv.params = st.params_dev;
+    dv.embed_stage_dev = st.embed_stage_dev;
     run_draft_graph(dv, c);
 }
 
-void DFlash2::run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
+void DFlash2::run_commit_chunk(int slot, nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                                const int64_t* start_pos_dev, int64_t start_pos) const {
+    const SlotState& st = slots_[static_cast<std::size_t>(slot)];
     CommitView cv{};
     cv.cfg = &cfg_;
     cv.ring_slots = ring_slots_;
@@ -1041,63 +1254,91 @@ void DFlash2::run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, i
     cv.hidden_norm = hidden_norm_;
     cv.rope = rope_;
     cv.layers = layers_;
+    cv.kv_rings = st.layer_rings;
     run_commit_graph(cv, c, taps_bf16_dev, rows, start_pos_dev, start_pos);
 }
 
-void DFlash2::ensure_graph(Stream stream) {
-    if (graph_ready_) return;
+void DFlash2::ensure_graphs(Stream stream) {
+    if (slots_.empty()) return;
+    bool all_ready = true;
+    for (const auto& st : slots_) {
+        if (!st.graph_ready) {
+            all_ready = false;
+            break;
+        }
+    }
+    if (all_ready) return;
+
     const std::size_t stage_bytes = static_cast<std::size_t>(cfg_.block_size) *
                                     static_cast<std::size_t>(cfg_.num_taps()) *
                                     static_cast<std::size_t>(cfg_.hidden_size) *
                                     sizeof(__nv_bfloat16);
-    CUDA_CHECK(cudaMemsetAsync(commit_taps_stage_dev_, 0, stage_bytes, stream));
-    kernels::set_advance_params(params_dev_, 0, nullptr, cfg_.mask_token_id, cfg_.block_size, 0, 0,
-                                0.0f, 0, stream);
+    SlotState& warm_slot = slots_[0];
+    CUDA_CHECK(cudaMemsetAsync(warm_slot.commit_taps_stage_dev, 0, stage_bytes, stream));
+    kernels::set_advance_params(warm_slot.params_dev, 0, nullptr, cfg_.mask_token_id,
+                                cfg_.block_size, 0, 0, 0.0f, 0, stream);
     for (int r = 1; r <= cfg_.block_size; ++r) {
         nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-        run_commit_chunk(warm, commit_taps_stage_dev_, r, &params_dev_->commit_start_pos, 0);
+        run_commit_chunk(0, warm, warm_slot.commit_taps_stage_dev, r,
+                         &warm_slot.params_dev->commit_start_pos, 0);
     }
     {
         nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-        run_draft_pass(warm);
+        run_draft_pass(0, warm);
     }
     cuda::sync_setup(stream);
 
-    for (int r = 1; r <= cfg_.block_size; ++r) {
-        commit_graphs_[static_cast<std::size_t>(r - 1)].capture(stream, [this, stream, r]() {
+    const int n_slots = static_cast<int>(slots_.size());
+    for (int s = 0; s < n_slots; ++s) {
+        SlotState& st = slots_[static_cast<std::size_t>(s)];
+        if (st.graph_ready) continue;
+        for (int r = 1; r <= cfg_.block_size; ++r) {
+            st.commit_graphs[static_cast<std::size_t>(r - 1)].capture(
+                stream, [this, s, stream, r]() {
+                    const SlotState& sr = slots_[static_cast<std::size_t>(s)];
+                    nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+                    run_commit_chunk(s, c, sr.commit_taps_stage_dev, r,
+                                     &sr.params_dev->commit_start_pos, 0);
+                });
+            st.commit_graphs[static_cast<std::size_t>(r - 1)].instantiate(stream);
+        }
+        st.draft_graph.capture(stream, [this, s, stream]() {
             nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-            run_commit_chunk(c, commit_taps_stage_dev_, r, &params_dev_->commit_start_pos, 0);
+            run_draft_pass(s, c);
         });
-        commit_graphs_[static_cast<std::size_t>(r - 1)].instantiate(stream);
+        st.draft_graph.instantiate(stream);
+        st.graph_ready = true;
     }
-    draft_graph_.capture(stream, [this, stream]() {
-        nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-        run_draft_pass(c);
-    });
-    draft_graph_.instantiate(stream);
-    CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
-    CUDA_CHECK(cudaMemsetAsync(params_dev_, 0, sizeof(DeviceParams), stream));
+
+    CUDA_CHECK(cudaMemsetAsync(warm_slot.kv_ring_base, 0, kv_ring_bytes_, stream));
+    CUDA_CHECK(cudaMemsetAsync(warm_slot.params_dev, 0, sizeof(DeviceParams), stream));
     cuda::sync_setup(stream);
-    graph_ready_ = true;
 }
 
 void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int start_pos,
                                Stream stream) {
+    commit_taps_only_slot(0, taps_bf16_dev, rows, start_pos, stream);
+}
+
+void DFlash2::commit_taps_only_slot(int slot, const uint16_t* taps_bf16_dev, int rows,
+                                    int start_pos, Stream stream) {
+    check_slot(slot);
     last_stream_ = stream;
     if (rows <= 0) return;
     SEPPIA_CHECK(taps_bf16_dev != nullptr, "dflash2::commit_taps: null taps");
     SEPPIA_CHECK(start_pos >= 0, "dflash2::commit_taps: negative start_pos");
 
+    SlotState& st = slots_[static_cast<std::size_t>(slot)];
     const std::size_t tap_stride =
         static_cast<std::size_t>(cfg_.num_taps()) * static_cast<std::size_t>(cfg_.hidden_size);
-    if (use_cuda_graphs_ && graph_ready_ && rows <= cfg_.block_size && rows <= ring_slots_) {
-        CUDA_CHECK(cudaMemcpyAsync(commit_taps_stage_dev_, taps_bf16_dev,
+    if (use_cuda_graphs_ && st.graph_ready && rows <= cfg_.block_size && rows <= ring_slots_) {
+        CUDA_CHECK(cudaMemcpyAsync(st.commit_taps_stage_dev, taps_bf16_dev,
                                    static_cast<std::size_t>(rows) * tap_stride *
                                        sizeof(__nv_bfloat16),
                                    cudaMemcpyDeviceToDevice, stream));
-        kernels::set_commit_pos(params_dev_, static_cast<int64_t>(start_pos), stream);
-        commit_graphs_[static_cast<std::size_t>(rows - 1)].launch(stream);
-        length_ = start_pos + rows;
+        kernels::set_commit_pos(st.params_dev, static_cast<int64_t>(start_pos), stream);
+        st.commit_graphs[static_cast<std::size_t>(rows - 1)].launch(stream);
+        st.length = start_pos + rows;
         return;
     }
 
@@ -1108,61 +1349,90 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
     for (int off = skip; off < rows; off += k_ctx_chunk_rows) {
         const int n = std::min(k_ctx_chunk_rows, rows - off);
         nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-        run_commit_chunk(c, base + static_cast<std::size_t>(off) * tap_stride, n, nullptr,
+        run_commit_chunk(slot, c, base + static_cast<std::size_t>(off) * tap_stride, n, nullptr,
                          static_cast<int64_t>(start_pos + off));
     }
-    length_ = start_pos + rows;
+    st.length = start_pos + rows;
 }
 
-void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
+void DFlash2::launch_draft(int slot, int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
                            float temperature, uint64_t seed, Stream stream) {
     last_stream_ = stream;
+    SlotState& st = slots_[static_cast<std::size_t>(slot)];
     if (embed_on_host_) {
         SEPPIA_CHECK(anchor_dev == nullptr, "dflash2: host embedding requires host anchor token");
         const std::size_t row_bytes =
             static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
         const auto* anchor_row = static_cast<const std::byte*>(shared_.embed.data) +
                                  static_cast<std::size_t>(anchor_token) * row_bytes;
-        CUDA_CHECK(cudaMemcpyAsync(embed_stage_dev_, anchor_row, row_bytes, cudaMemcpyHostToDevice,
-                                   stream));
+        CUDA_CHECK(cudaMemcpyAsync(st.embed_stage_dev, anchor_row, row_bytes,
+                                   cudaMemcpyHostToDevice, stream));
     }
-    kernels::set_params(params_dev_, anchor_token, anchor_dev, cfg_.mask_token_id, cfg_.block_size,
-                        static_cast<int64_t>(token_pos), temperature, seed, stream);
-    if (use_cuda_graphs_ && graph_ready_) {
-        draft_graph_.launch(stream);
+    kernels::set_params(st.params_dev, anchor_token, anchor_dev, cfg_.mask_token_id,
+                        cfg_.block_size, static_cast<int64_t>(token_pos), temperature, seed,
+                        stream);
+    if (use_cuda_graphs_ && st.graph_ready) {
+        st.draft_graph.launch(stream);
     } else {
         nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-        run_draft_pass(c);
+        run_draft_pass(slot, c);
     }
 }
 
-void DFlash2::reset(Stream stream) {
+void DFlash2::reset(Stream stream) { reset_slot(0, stream); }
+
+void DFlash2::reset_slot(int slot, Stream stream) {
+    check_slot(slot);
     last_stream_ = stream;
-    length_ = 0;
-    CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
+    SlotState& st = slots_[static_cast<std::size_t>(slot)];
+    st.length = 0;
+    CUDA_CHECK(cudaMemsetAsync(st.kv_ring_base, 0, kv_ring_bytes_, stream));
 }
 
 void DFlash2::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
                           int start_token_pos, Stream stream) {
+    note_prompt_slot(0, tokens, taps_bf16_dev, start_token_pos, stream);
+}
+
+void DFlash2::note_prompt_slot(int slot, std::span<const int32_t> tokens,
+                               const uint16_t* taps_bf16_dev, int start_token_pos, Stream stream) {
+    check_slot(slot);
     last_stream_ = stream;
     if (tokens.empty()) return;
-    commit_taps_only(taps_bf16_dev, static_cast<int>(tokens.size()), start_token_pos, stream);
+    commit_taps_only_slot(slot, taps_bf16_dev, static_cast<int>(tokens.size()), start_token_pos,
+                          stream);
 }
 
 draft::Proposal DFlash2::propose(int32_t anchor_token, int token_pos, float temperature,
                                  uint64_t seed, Stream stream) {
+    return propose_slot(0, anchor_token, token_pos, temperature, seed, stream);
+}
+
+draft::Proposal DFlash2::propose_slot(int slot, int32_t anchor_token, int token_pos,
+                                      float temperature, uint64_t seed, Stream stream) {
+    check_slot(slot);
     const int32_t safe_anchor = draft::sanitize_token_id(anchor_token);
     SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < cfg_.vocab_size,
                  "dflash2::propose: anchor out of range");
     SEPPIA_CHECK(token_pos >= 0, "dflash2::propose: negative token_pos");
-    launch_draft(safe_anchor, nullptr, token_pos, temperature, seed, stream);
-    return proposal_buffers();
+    launch_draft(slot, safe_anchor, nullptr, token_pos, temperature, seed, stream);
+    return make_proposal(slots_[static_cast<std::size_t>(slot)]);
 }
 
 draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
                                  const int32_t* verified_tokens_dev,
                                  const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
                                  float temperature, uint64_t seed, Stream stream) {
+    return advance_slot(0, verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
+                        first_verified_pos, temperature, seed, stream);
+}
+
+draft::Proposal DFlash2::advance_slot(int slot, std::span<const int32_t> verified_tokens,
+                                      const int32_t* verified_tokens_dev,
+                                      const uint16_t* verified_taps_bf16_dev,
+                                      int first_verified_pos, float temperature, uint64_t seed,
+                                      Stream stream) {
+    check_slot(slot);
     SEPPIA_CHECK(!verified_tokens.empty(), "dflash2::advance: verified_tokens is empty");
     SEPPIA_CHECK(first_verified_pos >= 1, "dflash2::advance: first_verified_pos must be >= 1");
     SEPPIA_CHECK(verified_taps_bf16_dev != nullptr, "dflash2::advance: null verified taps");
@@ -1171,17 +1441,18 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
     const int commit_start = first_verified_pos - 1;
     const int next_pos = commit_start + commit_rows;
     last_stream_ = stream;
+    SlotState& st = slots_[static_cast<std::size_t>(slot)];
 
-    if (use_cuda_graphs_ && graph_ready_ && commit_rows <= cfg_.block_size &&
+    if (use_cuda_graphs_ && st.graph_ready && commit_rows <= cfg_.block_size &&
         commit_rows <= ring_slots_) {
         const std::size_t tap_stride =
             static_cast<std::size_t>(cfg_.num_taps()) * static_cast<std::size_t>(cfg_.hidden_size);
-        CUDA_CHECK(cudaMemcpyAsync(commit_taps_stage_dev_, verified_taps_bf16_dev,
+        CUDA_CHECK(cudaMemcpyAsync(st.commit_taps_stage_dev, verified_taps_bf16_dev,
                                    static_cast<std::size_t>(commit_rows) * tap_stride *
                                        sizeof(__nv_bfloat16),
                                    cudaMemcpyDeviceToDevice, stream));
         if (verified_tokens_dev != nullptr && !embed_on_host_) {
-            kernels::set_advance_params(params_dev_, 0, verified_tokens_dev + (commit_rows - 1),
+            kernels::set_advance_params(st.params_dev, 0, verified_tokens_dev + (commit_rows - 1),
                                         cfg_.mask_token_id, cfg_.block_size,
                                         static_cast<int64_t>(commit_start),
                                         static_cast<int64_t>(next_pos), temperature, seed, stream);
@@ -1194,83 +1465,147 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
                     static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
                 const auto* anchor_row = static_cast<const std::byte*>(shared_.embed.data) +
                                          static_cast<std::size_t>(safe_anchor) * row_bytes;
-                CUDA_CHECK(cudaMemcpyAsync(embed_stage_dev_, anchor_row, row_bytes,
+                CUDA_CHECK(cudaMemcpyAsync(st.embed_stage_dev, anchor_row, row_bytes,
                                            cudaMemcpyHostToDevice, stream));
             }
-            kernels::set_advance_params(params_dev_, safe_anchor, nullptr, cfg_.mask_token_id,
+            kernels::set_advance_params(st.params_dev, safe_anchor, nullptr, cfg_.mask_token_id,
                                         cfg_.block_size, static_cast<int64_t>(commit_start),
                                         static_cast<int64_t>(next_pos), temperature, seed, stream);
         }
-        commit_graphs_[static_cast<std::size_t>(commit_rows - 1)].launch(stream);
-        draft_graph_.launch(stream);
-        length_ = next_pos;
-        return proposal_buffers();
+        st.commit_graphs[static_cast<std::size_t>(commit_rows - 1)].launch(stream);
+        st.draft_graph.launch(stream);
+        st.length = next_pos;
+        return make_proposal(st);
     }
 
-    commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
+    commit_taps_only_slot(slot, verified_taps_bf16_dev, commit_rows, commit_start, stream);
     if (verified_tokens_dev != nullptr && !embed_on_host_) {
-        launch_draft(0, verified_tokens_dev + (commit_rows - 1), next_pos, temperature, seed,
+        launch_draft(slot, 0, verified_tokens_dev + (commit_rows - 1), next_pos, temperature, seed,
                      stream);
     } else {
         const int32_t safe_anchor = draft::sanitize_token_id(verified_tokens.back());
         SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < cfg_.vocab_size,
                      "dflash2::advance: anchor out of range");
-        launch_draft(safe_anchor, nullptr, next_pos, temperature, seed, stream);
+        launch_draft(slot, safe_anchor, nullptr, next_pos, temperature, seed, stream);
     }
-    return proposal_buffers();
+    return make_proposal(st);
 }
 
 void DFlash2::finish_round(std::span<const int32_t> accepted_tokens,
                            const int32_t* accepted_tokens_dev,
                            const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
                            Stream stream) {
+    finish_round_slot(0, accepted_tokens, accepted_tokens_dev, verified_taps_bf16_dev,
+                      first_accepted_pos, stream);
+}
+
+void DFlash2::finish_round_slot(int slot, std::span<const int32_t> accepted_tokens,
+                                const int32_t* accepted_tokens_dev,
+                                const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
+                                Stream stream) {
     (void)accepted_tokens_dev;
+    check_slot(slot);
     SEPPIA_CHECK(first_accepted_pos >= 1, "dflash2::finish_round: first_accepted_pos must be >= 1");
     SEPPIA_CHECK(verified_taps_bf16_dev != nullptr, "dflash2::finish_round: null verified taps");
     const int commit_rows = static_cast<int>(accepted_tokens.size()) + 1;
     const int commit_start = first_accepted_pos - 1;
-    commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
+    commit_taps_only_slot(slot, verified_taps_bf16_dev, commit_rows, commit_start, stream);
 }
 
 draft::Proposal DFlash2::override_proposal(std::span<const int32_t> tokens, Stream stream) {
+    return override_proposal_slot(0, tokens, stream);
+}
+
+draft::Proposal DFlash2::override_proposal_slot(int slot, std::span<const int32_t> tokens,
+                                                Stream stream) {
+    check_slot(slot);
     last_stream_ = stream;
+    SlotState& st = slots_[static_cast<std::size_t>(slot)];
     const int count = std::min(static_cast<int>(tokens.size()), max_tokens_);
-    kernels::override_draft_tokens(params_dev_, tokens.data(), count, stream);
-    return proposal_buffers();
+    kernels::override_draft_tokens(st.params_dev, tokens.data(), count, stream);
+    return make_proposal(st);
 }
 
-void DFlash2::save_checkpoint(Stream stream) {
+void DFlash2::save_checkpoint(Stream stream) { save_checkpoint_slot(0, stream); }
+
+void DFlash2::save_checkpoint_slot(int slot, Stream stream) {
+    check_slot(slot);
     last_stream_ = stream;
-    CUDA_CHECK(
-        cudaMemcpyAsync(checkpoint_buf_, kv_ring_base_, kv_ring_bytes_, cudaMemcpyDeviceToDevice, stream));
-    checkpoint_length_ = length_;
-    ckpt_ctx_meta_ = {checkpoint_length_};
-    has_checkpoint_ = true;
+    SlotState& st = slots_[static_cast<std::size_t>(slot)];
+    CUDA_CHECK(cudaMemcpyAsync(st.checkpoint_buf, st.kv_ring_base, kv_ring_bytes_,
+                               cudaMemcpyDeviceToDevice, stream));
+    st.checkpoint_length = st.length;
+    st.ckpt_ctx_tokens = {st.checkpoint_length};
+    st.has_checkpoint = true;
 }
 
-void DFlash2::restore_checkpoint(Stream stream) {
+void DFlash2::restore_checkpoint(Stream stream) { restore_checkpoint_slot(0, stream); }
+
+void DFlash2::restore_checkpoint_slot(int slot, Stream stream) {
+    check_slot(slot);
     last_stream_ = stream;
-    SEPPIA_CHECK(has_checkpoint_, "dflash2::restore_checkpoint: no saved checkpoint");
-    CUDA_CHECK(
-        cudaMemcpyAsync(kv_ring_base_, checkpoint_buf_, kv_ring_bytes_, cudaMemcpyDeviceToDevice, stream));
-    length_ = checkpoint_length_;
+    SlotState& st = slots_[static_cast<std::size_t>(slot)];
+    SEPPIA_CHECK(st.has_checkpoint, "dflash2::restore_checkpoint: no saved checkpoint");
+    CUDA_CHECK(cudaMemcpyAsync(st.kv_ring_base, st.checkpoint_buf, kv_ring_bytes_,
+                               cudaMemcpyDeviceToDevice, stream));
+    st.length = st.checkpoint_length;
+}
+
+void DFlash2::clone_checkpoint_slot(int src_slot, int dst_slot, Stream stream) {
+    check_slot(src_slot);
+    check_slot(dst_slot);
+    last_stream_ = stream;
+    const SlotState& src = slots_[static_cast<std::size_t>(src_slot)];
+    SEPPIA_CHECK(src.has_checkpoint, "dflash2::clone_checkpoint_slot: no saved checkpoint");
+    if (src_slot == dst_slot) return;
+    SlotState& dst = slots_[static_cast<std::size_t>(dst_slot)];
+    CUDA_CHECK(cudaMemcpyAsync(dst.checkpoint_buf, src.checkpoint_buf, kv_ring_bytes_,
+                               cudaMemcpyDeviceToDevice, stream));
+    dst.checkpoint_length = src.checkpoint_length;
+    dst.ckpt_ctx_tokens = src.ckpt_ctx_tokens;
+    dst.has_checkpoint = true;
 }
 
 std::vector<ConstDeviceSpan> DFlash2::checkpoint_read_spans() const {
-    return {ConstDeviceSpan{checkpoint_buf_, kv_ring_bytes_, 0, 1}};
+    return checkpoint_read_spans_slot(0);
+}
+
+std::vector<ConstDeviceSpan> DFlash2::checkpoint_read_spans_slot(int slot) const {
+    check_slot(slot);
+    const SlotState& st = slots_[static_cast<std::size_t>(slot)];
+    return {ConstDeviceSpan{st.checkpoint_buf, kv_ring_bytes_, 0, 1}};
 }
 
 std::vector<DeviceSpan> DFlash2::checkpoint_write_spans() {
-    return {DeviceSpan{checkpoint_buf_, kv_ring_bytes_, 0, 1}};
+    return checkpoint_write_spans_slot(0);
 }
 
-std::span<const int32_t> DFlash2::context_tokens() const noexcept { return ckpt_ctx_meta_; }
+std::vector<DeviceSpan> DFlash2::checkpoint_write_spans_slot(int slot) {
+    check_slot(slot);
+    SlotState& st = slots_[static_cast<std::size_t>(slot)];
+    return {DeviceSpan{st.checkpoint_buf, kv_ring_bytes_, 0, 1}};
+}
+
+std::span<const int32_t> DFlash2::context_tokens() const noexcept {
+    return slots_[0].ckpt_ctx_tokens;
+}
+
+std::span<const int32_t> DFlash2::context_tokens_slot(int slot) const {
+    check_slot(slot);
+    return slots_[static_cast<std::size_t>(slot)].ckpt_ctx_tokens;
+}
 
 void DFlash2::adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) {
+    adopt_checkpoint_slot(0, ctx_tokens, stream);
+}
+
+void DFlash2::adopt_checkpoint_slot(int slot, std::span<const int32_t> ctx_tokens, Stream stream) {
+    check_slot(slot);
     last_stream_ = stream;
-    checkpoint_length_ = ctx_tokens.empty() ? 0 : std::max(0, ctx_tokens[0]);
-    ckpt_ctx_meta_.assign(ctx_tokens.begin(), ctx_tokens.end());
-    has_checkpoint_ = true;
+    SlotState& st = slots_[static_cast<std::size_t>(slot)];
+    st.checkpoint_length = ctx_tokens.empty() ? 0 : std::max(0, ctx_tokens[0]);
+    st.ckpt_ctx_tokens.assign(ctx_tokens.begin(), ctx_tokens.end());
+    st.has_checkpoint = true;
 }
 
 std::unique_ptr<draft::Drafter> make_dflash2(const draft::Settings& settings,

@@ -10,6 +10,8 @@
 #include <sys/socket.h>
 #endif
 
+#include <algorithm>
+#include <cstddef>
 #include <exception>
 #include <optional>
 #include <string>
@@ -65,12 +67,21 @@ std::optional<std::string_view> extract_response_id(std::string_view path) noexc
     return std::nullopt;
 }
 
-}  // namespace
+}
 
 struct Server::Impl {
     Impl(Engine& engine, const text::ChatFormat& fmt, ServerOptions options)
         : chat(engine, fmt, std::move(options)) {
-        http.new_task_queue = [] { return new httplib::ThreadPool(8, 1024); };
+        const SchedulerStats st = chat.scheduler().stats();
+        const int eff_max_batch = std::max(1, std::max(engine.max_batch(), st.max_batch));
+        const int eff_max_queue = std::max(0, st.max_queue);
+        const std::size_t pool_threads =
+            static_cast<std::size_t>(std::max(16, eff_max_batch + eff_max_queue + 4));
+        const std::size_t max_queued_requests =
+            std::max<std::size_t>(1024, pool_threads * 4);
+        http.new_task_queue = [pool_threads, max_queued_requests] {
+            return new httplib::ThreadPool(pool_threads, max_queued_requests);
+        };
         http.set_socket_options(configure_socket);
         http.set_exception_handler([](const httplib::Request&, httplib::Response& res,
                                       std::exception_ptr ep) {
@@ -196,4 +207,4 @@ int Server::max_model_len() const noexcept { return impl_->chat.max_model_len();
 
 Scheduler& Server::scheduler() noexcept { return impl_->chat.scheduler(); }
 
-}  // namespace seppia::serve
+}

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -93,7 +94,7 @@ class SuffixIndex {
     std::vector<int32_t> ckpt_hist_;
     int ckpt_origin_pos_ = 0;
 
-    os::MappedFile corpus_file_;
+    std::shared_ptr<const os::MappedFile> corpus_file_;
     const int32_t* corpus_tokens_ = nullptr;
     const uint32_t* corpus_sa_ = nullptr;
     uint64_t corpus_tokens_n_ = 0;
@@ -124,4 +125,4 @@ inline void sanitize_tokens(
     }
 }
 
-}  // namespace seppia::draft
+}

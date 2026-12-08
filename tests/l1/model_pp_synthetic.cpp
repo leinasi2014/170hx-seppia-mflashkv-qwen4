@@ -3,7 +3,7 @@
 #include "core/cuda/peer.h"
 #include "core/host/convert.h"
 #include "core/host/math.h"
-#include "engine/cuda/session.h"
+#include "engine/cuda/slot_pool.h"
 #include "engine/cuda/validate.h"
 #include "engine/host/options.h"
 #include "l1_common.h"
@@ -704,7 +704,7 @@ void compare_taps_and_spec_rollback(const std::filesystem::path& dir) {
                 pp.stats.rounds, pp.stats.accepted_tokens, k_gen - 1);
 }
 
-}  // namespace
+}
 
 int main() {
     int count = 0;

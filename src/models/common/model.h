@@ -15,8 +15,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -76,6 +78,8 @@ struct RuntimeConfig {
     bool use_cuda_graphs = true;
     bool use_pruned_unembed = true;
     bool enable_spec = false;
+    int max_batch = 1;
+    int prefill_slice_tokens = 4096;
 };
 
 struct PrefillRequest {
@@ -99,6 +103,33 @@ struct SpecStats {
     int accepted_tokens = 0;
     bool drafter_synced = true;
     FinishReason finish = FinishReason::stop;
+};
+
+struct PrefillSliceStatus {
+    int processed_tokens = 0;
+    int cursor = 0;
+    int total_tokens = 0;
+    bool done = false;
+    bool cancelled = false;
+};
+
+struct SlotStepResult {
+    std::array<int32_t, 16> tokens{};
+    int token_count = 0;
+    int draft_proposed = 0;
+    int draft_accepted = 0;
+    int rounds = 0;
+    int new_pos = 0;
+    bool finished = false;
+    FinishReason finish = FinishReason::stop;
+    bool decode_graph_on = true;
+    bool spec_graph_on = true;
+    const char* graph_off_reason = nullptr;
+    bool drafter_synced = true;
+
+    constexpr std::span<const int32_t> emitted() const noexcept {
+        return std::span<const int32_t>(tokens.data(), static_cast<std::size_t>(token_count));
+    }
 };
 
 constexpr FinishReason finish_reason_of(bool cancelled, bool hit_stop, bool hit_len,
@@ -173,6 +204,121 @@ class ModelRuntime {
     virtual const float* checkpoint_logits_dev() const noexcept = 0;
 
     virtual void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const = 0;
+
+    virtual bool supports_continuous_batch() const noexcept { return false; }
+    virtual int num_slots() const noexcept { return 1; }
+    virtual std::size_t multi_slot_overhead_bytes(int slots) const noexcept {
+        (void)slots;
+        return 0;
+    }
+
+    virtual void reset_slot(int slot) {
+        require_single_slot(slot, "ModelRuntime::reset_slot: slot out of range");
+        reset_state();
+    }
+
+    virtual void save_slot_checkpoint(int slot) {
+        require_single_slot(slot, "ModelRuntime::save_slot_checkpoint: slot out of range");
+        save_device_checkpoint();
+    }
+
+    virtual void restore_slot_checkpoint(int slot) {
+        require_single_slot(slot, "ModelRuntime::restore_slot_checkpoint: slot out of range");
+        restore_device_checkpoint();
+    }
+
+    virtual void clone_slot_checkpoint(int src_slot, int dst_slot, int prefix_tokens) {
+        (void)prefix_tokens;
+        if (src_slot != 0 || dst_slot != 0) {
+            throw std::runtime_error(
+                "ModelRuntime::clone_slot_checkpoint: multi-slot cloning not supported");
+        }
+        restore_device_checkpoint();
+    }
+
+    virtual void clone_slot_live(int src_slot, int dst_slot, int prefix_tokens) {
+        (void)prefix_tokens;
+        if (src_slot != 0 || dst_slot != 0) {
+            throw std::runtime_error(
+                "ModelRuntime::clone_slot_live: multi-slot cloning not supported");
+        }
+    }
+
+    virtual std::vector<ConstDeviceSpan> slot_checkpoint_read_spans(int slot,
+                                                                    int prefix_tokens) const {
+        require_single_slot(slot, "ModelRuntime::slot_checkpoint_read_spans: slot out of range");
+        return park_read_spans(prefix_tokens);
+    }
+
+    virtual std::vector<DeviceSpan> slot_checkpoint_write_spans(int slot, int prefix_tokens) {
+        require_single_slot(slot, "ModelRuntime::slot_checkpoint_write_spans: slot out of range");
+        return park_write_spans(prefix_tokens);
+    }
+
+    virtual void adopt_slot_checkpoint(int slot, int prefix_tokens) {
+        require_single_slot(slot, "ModelRuntime::adopt_slot_checkpoint: slot out of range");
+        (void)prefix_tokens;
+        restore_device_checkpoint();
+    }
+
+    virtual const float* slot_checkpoint_logits_dev(int slot) const {
+        require_single_slot(slot, "ModelRuntime::slot_checkpoint_logits_dev: slot out of range");
+        return checkpoint_logits_dev();
+    }
+
+    virtual void begin_slot_prefill(int slot, const PrefillRequest& req,
+                                    draft::Drafter* drafter = nullptr) {
+        (void)slot;
+        (void)req;
+        (void)drafter;
+        throw std::runtime_error(
+            "ModelRuntime::begin_slot_prefill: continuous batching not supported");
+    }
+
+    virtual PrefillSliceStatus advance_slot_prefill(int slot, int max_slice_tokens,
+                                                    CancelToken cancel = {}) {
+        (void)slot;
+        (void)max_slice_tokens;
+        (void)cancel;
+        throw std::runtime_error(
+            "ModelRuntime::advance_slot_prefill: continuous batching not supported");
+    }
+
+    virtual SlotStepResult begin_slot_decode(int slot, int max_new_tokens,
+                                             const Sampling& sampling,
+                                             std::span<const int32_t> prompt_ids,
+                                             std::span<const int32_t> stop_ids,
+                                             draft::Drafter* drafter = nullptr,
+                                             CancelToken cancel = {}) {
+        (void)slot;
+        (void)max_new_tokens;
+        (void)sampling;
+        (void)prompt_ids;
+        (void)stop_ids;
+        (void)drafter;
+        (void)cancel;
+        throw std::runtime_error(
+            "ModelRuntime::begin_slot_decode: continuous batching not supported");
+    }
+
+    virtual void step_decode_batch(std::span<const int> active_slots,
+                                   std::span<SlotStepResult> results) {
+        (void)active_slots;
+        (void)results;
+        throw std::runtime_error(
+            "ModelRuntime::step_decode_batch: continuous batching not supported");
+    }
+
+    virtual void abort_slot(int slot, draft::Drafter* drafter = nullptr) {
+        require_single_slot(slot, "ModelRuntime::abort_slot: slot out of range");
+        reset_state();
+        if (drafter != nullptr) drafter->reset_slot(0, stream());
+    }
+
+  private:
+    static void require_single_slot(int slot, const char* msg) {
+        if (slot != 0) throw std::runtime_error(msg);
+    }
 };
 
 }

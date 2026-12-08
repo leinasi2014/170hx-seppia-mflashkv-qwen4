@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1721,7 +1722,179 @@ void test_qwen4_dual_mode_sampling_defaults() {
     }
 }
 
-}  // namespace
+void test_continuous_batch_http_streaming_and_ssd_stats() {
+    const text::ChatFormat fmt = make_qwen4_http_format();
+
+    std::mutex step_mu;
+    std::condition_variable step_cv;
+    bool all_four_active = false;
+    bool release_steps = false;
+
+    FakeConfig cfg;
+    cfg.model_id = "qwen4-batch4-http";
+    cfg.max_ctx_tokens = 32768;
+    cfg.max_batch = 4;
+    cfg.continuous_batch = true;
+    cfg.chunk_tokens = 1;
+    cfg.has_vision = false;
+
+    tier::Usage host_usage{2, 8192, 65536};
+    host_usage.bytes_written = 16384;
+    host_usage.bytes_read = 4096;
+    host_usage.park_ops = 3;
+    host_usage.restore_ops = 1;
+    host_usage.skipped_parks = 2;
+    cfg.initial_stats.parking.host = host_usage;
+
+    tier::Usage disk_usage{5, 1048576, 16777216};
+    disk_usage.bytes_written = 4194304;
+    disk_usage.bytes_read = 2097152;
+    disk_usage.park_ops = 9;
+    disk_usage.restore_ops = 4;
+    disk_usage.skipped_parks = 7;
+    cfg.initial_stats.parking.disk = disk_usage;
+
+    cfg.responder = [&](const Prompt& p) {
+        const std::string prompt_str = fmt.tokenizer().decode(p.ids);
+        std::string tag = "X";
+        for (const char* candidate : {"REQ0", "REQ1", "REQ2", "REQ3"}) {
+            if (prompt_str.find(candidate) != std::string::npos) {
+                tag = candidate;
+                break;
+            }
+        }
+        return fmt.tokenizer().encode("reply-" + tag + "-0123456789abcdef<|im_end|>", true);
+    };
+    cfg.on_step = [&](std::span<const int> handles) {
+        std::unique_lock lk(step_mu);
+        if (!all_four_active && handles.size() < 4) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            return;
+        }
+        if (handles.size() == 4) {
+            all_four_active = true;
+            step_cv.notify_all();
+        }
+        step_cv.wait(lk, [&] { return release_steps; });
+    };
+
+    FakeEngine engine(std::move(cfg));
+    serve::ServerOptions opts;
+    opts.model_id = "qwen4-batch4-http";
+    opts.max_queue = 2;
+    serve::Server server(engine, fmt, opts);
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+
+    httplib::Client probe_cli("127.0.0.1", server.port());
+    probe_cli.set_read_timeout(5, 0);
+
+    {
+        const auto st_res = probe_cli.Get("/v1/stats");
+        SEPPIA_TEST_CHECK(st_res != nullptr && st_res->status == 200);
+        const Json j = Json::parse(st_res->body);
+        SEPPIA_TEST_EQ(j.at("active_slots").get<int>(), 0);
+        SEPPIA_TEST_EQ(j.at("max_batch").get<int>(), 4);
+        const Json& q = j.at("queue");
+        SEPPIA_TEST_CHECK(q.at("running").is_boolean());
+        SEPPIA_TEST_CHECK(!q.at("running").get<bool>());
+        SEPPIA_TEST_EQ(q.at("running_slots").get<int>(), 0);
+        SEPPIA_TEST_EQ(q.at("max_batch").get<int>(), 4);
+        SEPPIA_TEST_EQ(q.at("max_queue").get<int>(), 2);
+        SEPPIA_TEST_EQ(q.at("waiting").get<int>(), 0);
+
+        const Json& host_j = j.at("parking").at("host");
+        SEPPIA_TEST_EQ(host_j.at("slots_used").get<int>(), 2);
+        SEPPIA_TEST_EQ(host_j.at("bytes_written").get<uint64_t>(), uint64_t{16384});
+        SEPPIA_TEST_EQ(host_j.at("bytes_read").get<uint64_t>(), uint64_t{4096});
+        SEPPIA_TEST_EQ(host_j.at("park_ops").get<uint64_t>(), uint64_t{3});
+        SEPPIA_TEST_EQ(host_j.at("restore_ops").get<uint64_t>(), uint64_t{1});
+        SEPPIA_TEST_EQ(host_j.at("skipped_parks").get<uint64_t>(), uint64_t{2});
+
+        const Json& disk_j = j.at("parking").at("disk");
+        SEPPIA_TEST_EQ(disk_j.at("slots_used").get<int>(), 5);
+        SEPPIA_TEST_EQ(disk_j.at("bytes_written").get<uint64_t>(), uint64_t{4194304});
+        SEPPIA_TEST_EQ(disk_j.at("bytes_read").get<uint64_t>(), uint64_t{2097152});
+        SEPPIA_TEST_EQ(disk_j.at("park_ops").get<uint64_t>(), uint64_t{9});
+        SEPPIA_TEST_EQ(disk_j.at("restore_ops").get<uint64_t>(), uint64_t{4});
+        SEPPIA_TEST_EQ(disk_j.at("skipped_parks").get<uint64_t>(), uint64_t{7});
+    }
+
+    std::array<SseResult, 4> results;
+    std::array<std::thread, 4> clients;
+    for (int idx = 0; idx < 4; ++idx) {
+        clients[static_cast<std::size_t>(idx)] = std::thread([&, idx] {
+            httplib::Client c("127.0.0.1", server.port());
+            c.set_read_timeout(5, 0);
+            const Json body = {
+                {"model", "qwen4-batch4-http"},
+                {"messages", Json::array({{{"role", "user"}, {"content", "REQ" + std::to_string(idx)}}})},
+                {"enable_thinking", false},
+                {"stream", true},
+                {"stream_options", {{"include_usage", true}}},
+            };
+            const auto res = c.Post("/v1/chat/completions", body.dump(), "application/json");
+            SEPPIA_TEST_CHECK(res != nullptr);
+            SEPPIA_TEST_EQ(res->status, 200);
+            results[static_cast<std::size_t>(idx)] = parse_sse_response(res->body);
+        });
+    }
+
+    {
+        std::unique_lock lk(step_mu);
+        step_cv.wait(lk, [&] { return all_four_active; });
+    }
+
+    {
+        const auto live_res = probe_cli.Get("/v1/stats");
+        SEPPIA_TEST_CHECK(live_res != nullptr && live_res->status == 200);
+        const Json sj = Json::parse(live_res->body);
+        SEPPIA_TEST_EQ(sj.at("active_slots").get<int>(), 4);
+        SEPPIA_TEST_EQ(sj.at("max_batch").get<int>(), 4);
+        const Json& q = sj.at("queue");
+        SEPPIA_TEST_CHECK(q.at("running").is_boolean());
+        SEPPIA_TEST_CHECK(q.at("running").get<bool>());
+        SEPPIA_TEST_EQ(q.at("running_slots").get<int>(), 4);
+        SEPPIA_TEST_EQ(q.at("max_batch").get<int>(), 4);
+
+        const auto h_res = probe_cli.Get("/health");
+        SEPPIA_TEST_CHECK(h_res != nullptr && h_res->status == 200);
+        const Json hj = Json::parse(h_res->body);
+        SEPPIA_TEST_CHECK(hj.at("running").is_boolean() && hj.at("running").get<bool>());
+        SEPPIA_TEST_EQ(hj.at("running_slots").get<int>(), 4);
+        SEPPIA_TEST_EQ(hj.at("max_batch").get<int>(), 4);
+    }
+
+    {
+        std::lock_guard lk(step_mu);
+        release_steps = true;
+    }
+    step_cv.notify_all();
+
+    for (auto& t : clients) t.join();
+    for (int idx = 0; idx < 4; ++idx) {
+        const SseResult& r = results[static_cast<std::size_t>(idx)];
+        SEPPIA_TEST_CHECK(r.saw_done && r.saw_usage);
+        SEPPIA_TEST_EQ(r.finish, std::string("stop"));
+        SEPPIA_TEST_EQ(r.content, "reply-REQ" + std::to_string(idx) + "-0123456789abcdef");
+    }
+
+    wait_until_idle(probe_cli);
+    {
+        const auto idle_res = probe_cli.Get("/v1/stats");
+        SEPPIA_TEST_CHECK(idle_res != nullptr && idle_res->status == 200);
+        const Json ij = Json::parse(idle_res->body);
+        SEPPIA_TEST_EQ(ij.at("active_slots").get<int>(), 0);
+        SEPPIA_TEST_CHECK(!ij.at("queue").at("running").get<bool>());
+        SEPPIA_TEST_EQ(ij.at("queue").at("running_slots").get<int>(), 0);
+        SEPPIA_TEST_EQ(ij.at("last_request").at("max_batch").get<int>(), 4);
+        SEPPIA_TEST_CHECK(ij.at("last_request").at("avg_active_batch").get<double>() >= 1.0);
+    }
+
+    server.stop();
+}
+
+}
 
 int main() {
     return seppia::test::run("serve_stats_http", [] {
@@ -1734,5 +1907,6 @@ int main() {
         test_http_prompt_cache_hit_usage();
         test_stats_last_request_finish_reasons();
         test_qwen4_dual_mode_sampling_defaults();
+        test_continuous_batch_http_streaming_and_ssd_stats();
     });
 }

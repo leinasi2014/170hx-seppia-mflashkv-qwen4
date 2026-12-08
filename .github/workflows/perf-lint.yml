@@ -19,5 +19,5 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Run static perf-lint
-        run: python3 scripts/perf_lint.py
+      - name: Run static perf-lint (--strict)
+        run: python3 scripts/perf_lint.py --strict

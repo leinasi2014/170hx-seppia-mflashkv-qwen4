@@ -18,6 +18,7 @@
 #ifdef SEPPIA_HAS_CUDA
 #include "core/cuda/graph.h"
 #include "core/cuda/heap.h"
+#include "core/cuda/memory.h"
 #include "nn/linear.h"
 #include "nn/mlp.h"
 #include "nn/norm.h"
@@ -34,6 +35,13 @@ inline constexpr int k_max_conv_taps = 4;
 inline constexpr int k_ctx_chunk_rows = 256;
 inline constexpr int k_topk_chunks = 32;
 inline constexpr int k_q6k_topk_max_blocks = 512;
+inline constexpr int k_max_slots = 8;
+inline constexpr int k_multi_slot_max_ring = 2048;
+inline constexpr std::size_t k_slot_align = 256;
+
+constexpr std::size_t align_slot_bytes(std::size_t bytes) noexcept {
+    return (bytes + (k_slot_align - 1u)) & ~(k_slot_align - 1u);
+}
 
 constexpr int q6k_topk_blocks(int valid_vocab) noexcept {
     if (valid_vocab <= 0) return 0;
@@ -83,13 +91,32 @@ struct Config {
     }
     int conv_proj_out() const noexcept { return 2 * conv_kernel_size * conv_num_groups(); }
     int effective_ring_slots(int max_ctx_tokens) const noexcept;
+    int effective_ring_slots(int max_ctx_tokens, int num_slots) const noexcept;
     void validate() const;
 };
+
+struct DeviceParams {
+    int32_t block_ids[k_max_block_size];
+    int64_t prefix_len;
+    int64_t commit_start_pos;
+    float temperature;
+    uint64_t seed;
+    int32_t draft_tokens[k_max_block_size];
+    float draft_confidences[k_max_block_size];
+    int32_t draft_count;
+};
+
+static_assert(std::is_trivially_copyable_v<DeviceParams>);
+static_assert(!std::is_polymorphic_v<DeviceParams>);
 
 Config parse_config_json(std::string_view json_text);
 Config load_config(const std::filesystem::path& checkpoint_dir);
 std::optional<std::filesystem::path> resolve_checkpoint_dir(const std::filesystem::path& path);
 bool is_dflash2_checkpoint(const std::filesystem::path& path);
+std::size_t per_slot_kv_ring_bytes(const Config& cfg, int max_ctx_tokens,
+                                   int num_slots = 1) noexcept;
+std::size_t per_slot_state_bytes(const Config& cfg, int max_ctx_tokens, int num_slots = 1,
+                                 bool embed_on_host = false) noexcept;
 
 inline constexpr float resolve_min_confidence(const draft::Settings& settings) noexcept {
     float v = 0.0f;
@@ -117,26 +144,18 @@ struct LayerWeights {
     nn::Linear mlp_conv_proj{};
     const __nv_bfloat16* attn_conv_base = nullptr;
     const __nv_bfloat16* mlp_conv_base = nullptr;
-    __nv_bfloat16* k_ring = nullptr;
-    __nv_bfloat16* v_ring = nullptr;
 };
 
 static_assert(std::is_trivially_copyable_v<LayerWeights>);
 static_assert(!std::is_polymorphic_v<LayerWeights>);
 
-struct DeviceParams {
-    int32_t block_ids[k_max_block_size];
-    int64_t prefix_len;
-    int64_t commit_start_pos;
-    float temperature;
-    uint64_t seed;
-    int32_t draft_tokens[k_max_block_size];
-    float draft_confidences[k_max_block_size];
-    int32_t draft_count;
+struct LayerKvRing {
+    __nv_bfloat16* k = nullptr;
+    __nv_bfloat16* v = nullptr;
 };
 
-static_assert(std::is_trivially_copyable_v<DeviceParams>);
-static_assert(!std::is_polymorphic_v<DeviceParams>);
+static_assert(std::is_trivially_copyable_v<LayerKvRing>);
+static_assert(!std::is_polymorphic_v<LayerKvRing>);
 
 namespace kernels {
 
@@ -235,6 +254,30 @@ std::size_t measure_commit_scratch_bytes(const Config& cfg, weights::DenseFormat
 
 class DFlash2 final : public draft::Drafter {
   public:
+    struct SlotState {
+        std::byte* kv_ring_base = nullptr;
+        std::byte* checkpoint_buf = nullptr;
+        DeviceParams* params_dev = nullptr;
+        __nv_bfloat16* embed_stage_dev = nullptr;
+        __nv_bfloat16* commit_taps_stage_dev = nullptr;
+        std::vector<LayerKvRing> layer_rings;
+
+        int length = 0;
+        int checkpoint_length = 0;
+        bool has_checkpoint = false;
+        std::vector<int32_t> ckpt_ctx_tokens;
+
+        cuda::Graph draft_graph{};
+        std::array<cuda::Graph, k_max_block_size> commit_graphs{};
+        bool graph_ready = false;
+    };
+
+    static std::size_t per_slot_state_bytes(const Config& cfg, int max_ctx_tokens,
+                                            int num_slots = 1,
+                                            bool embed_on_host = false) noexcept {
+        return seppia::dflash2::per_slot_state_bytes(cfg, max_ctx_tokens, num_slots, embed_on_host);
+    }
+
     DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
             const std::filesystem::path& model_path, const draft::SharedWeights& shared_weights,
             int max_ctx_tokens, Stream stream);
@@ -251,6 +294,12 @@ class DFlash2 final : public draft::Drafter {
     int max_tokens() const noexcept override { return max_tokens_; }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     draft::Proposal proposal_buffers() const noexcept override;
+
+    bool supports_multi_slot() const noexcept override { return true; }
+    int num_slots() const noexcept override { return static_cast<int>(slots_.size()); }
+    void configure_slots(int slots, Stream stream) override;
+    std::size_t extra_slot_vram_bytes(int max_ctx_tokens) const noexcept override;
+    draft::Proposal proposal_buffers_slot(int slot) const override;
 
     void reset(Stream stream) override;
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
@@ -272,22 +321,55 @@ class DFlash2 final : public draft::Drafter {
     std::span<const int32_t> context_tokens() const noexcept override;
     void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
 
+    void reset_slot(int slot, Stream stream) override;
+    void note_prompt_slot(int slot, std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
+                          int start_token_pos, Stream stream) override;
+    draft::Proposal propose_slot(int slot, int32_t anchor_token, int token_pos, float temperature,
+                                 uint64_t seed, Stream stream) override;
+    draft::Proposal advance_slot(int slot, std::span<const int32_t> verified_tokens,
+                                 const int32_t* verified_tokens_dev,
+                                 const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
+                                 float temperature, uint64_t seed, Stream stream) override;
+    void finish_round_slot(int slot, std::span<const int32_t> accepted_tokens,
+                           const int32_t* accepted_tokens_dev,
+                           const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
+                           Stream stream) override;
+
+    void save_checkpoint_slot(int slot, Stream stream) override;
+    void restore_checkpoint_slot(int slot, Stream stream) override;
+    void clone_checkpoint_slot(int src_slot, int dst_slot, Stream stream) override;
+    std::vector<ConstDeviceSpan> checkpoint_read_spans_slot(int slot) const override;
+    std::vector<DeviceSpan> checkpoint_write_spans_slot(int slot) override;
+    std::span<const int32_t> context_tokens_slot(int slot) const override;
+    void adopt_checkpoint_slot(int slot, std::span<const int32_t> ctx_tokens,
+                               Stream stream) override;
+
     const Config& config() const noexcept { return cfg_; }
+    int ring_slots() const noexcept { return ring_slots_; }
     std::size_t kv_ring_bytes() const noexcept { return kv_ring_bytes_; }
+    std::size_t slot_vram_bytes() const noexcept { return per_slot_bytes_; }
     std::size_t scratch_bytes() const noexcept { return scratch_bytes_; }
-    int length() const noexcept { return length_; }
+    int length() const noexcept { return slots_.empty() ? 0 : slots_[0].length; }
+    int slot_length(int slot) const;
 
     void commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int start_pos, Stream stream);
+    void commit_taps_only_slot(int slot, const uint16_t* taps_bf16_dev, int rows, int start_pos,
+                               Stream stream);
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
+    draft::Proposal override_proposal_slot(int slot, std::span<const int32_t> tokens,
+                                           Stream stream);
 
   private:
-
-    void run_draft_pass(nn::Ctx& c) const;
-    void run_commit_chunk(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
+    void check_slot(int slot) const;
+    draft::Proposal make_proposal(const SlotState& s) const noexcept;
+    void update_fingerprint() noexcept;
+    void allocate_slots(int slots, Stream stream);
+    void run_draft_pass(int slot, nn::Ctx& c) const;
+    void run_commit_chunk(int slot, nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                           const int64_t* start_pos_dev, int64_t start_pos) const;
-    void launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
+    void launch_draft(int slot, int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
                       float temperature, uint64_t seed, Stream stream);
-    void ensure_graph(Stream stream);
+    void ensure_graphs(Stream stream);
 
     Config cfg_{};
     gpu::Facts facts_{};
@@ -295,13 +377,10 @@ class DFlash2 final : public draft::Drafter {
     bool use_cuda_graphs_ = true;
     weights::DenseFormat weight_format_ = weights::DenseFormat::bf16;
     float min_confidence_ = 0.0f;
+    int max_ctx_tokens_ = 0;
     int ring_slots_ = 0;
     int max_tokens_ = 0;
     int valid_vocab_ = 0;
-    int length_ = 0;
-    int checkpoint_length_ = 0;
-    bool has_checkpoint_ = false;
-    std::vector<int32_t> ckpt_ctx_meta_;
     uint64_t fingerprint_hash_ = 0;
     Stream last_stream_ = nullptr;
 
@@ -316,19 +395,14 @@ class DFlash2 final : public draft::Drafter {
     weights::Dense succ_codebook_{};
     std::vector<LayerWeights> layers_;
 
-    std::byte* kv_ring_base_ = nullptr;
-    std::size_t kv_ring_bytes_ = 0;
-    std::byte* checkpoint_buf_ = nullptr;
     void* scratch_base_ = nullptr;
     std::size_t scratch_bytes_ = 0;
-    DeviceParams* params_dev_ = nullptr;
-    __nv_bfloat16* embed_stage_dev_ = nullptr;
-    __nv_bfloat16* commit_taps_stage_dev_ = nullptr;
+    std::size_t kv_ring_bytes_ = 0;
+    std::size_t per_slot_bytes_ = 0;
     bool embed_on_host_ = false;
 
-    cuda::Graph draft_graph_{};
-    std::array<cuda::Graph, k_max_block_size> commit_graphs_{};
-    bool graph_ready_ = false;
+    cuda::DeviceBuffer slots_arena_;
+    std::vector<SlotState> slots_;
 };
 
 std::unique_ptr<draft::Drafter> make_dflash2(const draft::Settings& settings,

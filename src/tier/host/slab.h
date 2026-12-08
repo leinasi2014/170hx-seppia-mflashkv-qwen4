@@ -46,6 +46,7 @@ class Slab {
     std::optional<SlabAllocation> lookup(uint64_t id) const;
     std::shared_ptr<const Meta> meta(uint64_t id) const;
     void touch(uint64_t id);
+    void note_skipped_park() noexcept { ++skipped_parks_; }
 
     Usage usage() const noexcept;
     std::size_t budget_bytes() const noexcept { return budget_bytes_; }
@@ -67,6 +68,11 @@ class Slab {
     std::size_t budget_bytes_ = 0;
     std::size_t align_bytes_ = 256;
     std::size_t used_bytes_ = 0;
+    uint64_t bytes_written_ = 0;
+    uint64_t bytes_read_ = 0;
+    uint64_t park_ops_ = 0;
+    uint64_t restore_ops_ = 0;
+    uint64_t skipped_parks_ = 0;
     uint64_t next_id_ = 1;
     uint64_t clock_ = 0;
     std::vector<Slot> slots_;

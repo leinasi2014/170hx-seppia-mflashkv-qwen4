@@ -63,6 +63,11 @@ struct Usage {
     int slots_used = 0;
     std::size_t used_bytes = 0;
     std::size_t budget_bytes = 0;
+    uint64_t bytes_written = 0;
+    uint64_t bytes_read = 0;
+    uint64_t park_ops = 0;
+    uint64_t restore_ops = 0;
+    uint64_t skipped_parks = 0;
 };
 
 struct Stats {
@@ -75,7 +80,8 @@ struct Settings {
     std::size_t host_budget_bytes = 0;
     std::optional<std::filesystem::path> disk_dir;
     std::optional<std::size_t> disk_budget_bytes;
-    int min_park_tokens = 256;
+    int min_park_tokens = 4096;
+    int min_park_delta_tokens = 4096;
 };
 
 class Store {
@@ -94,6 +100,7 @@ class Store {
     virtual std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob) = 0;
     virtual bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) = 0;
 
+    virtual void note_skipped_park() noexcept {}
     virtual void remove(uint64_t id) = 0;
     virtual void clear() = 0;
     virtual Stats stats() const = 0;

@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -40,6 +42,7 @@ constexpr uint64_t k_max_tokens = uint64_t{1} << 22;
 constexpr uint64_t k_max_drafter_context = uint64_t{1} << 20;
 constexpr std::size_t k_direct_align_bytes = 4096;
 constexpr std::size_t k_io_slab_bytes = std::size_t{8} << 20;
+constexpr auto k_mtime_touch_interval = std::chrono::seconds(300);
 
 static_assert((k_io_slab_bytes % k_direct_align_bytes) == 0);
 
@@ -653,8 +656,13 @@ std::size_t sum_span_bytes(std::span<const std::span<ByteT>> spans, const char* 
 
 class DiskStore final : public Store {
   public:
-    DiskStore(std::filesystem::path dir, std::size_t budget_bytes, Fingerprint fingerprint)
-        : dir_(std::move(dir)), budget_bytes_(budget_bytes), fingerprint_(fingerprint) {
+    DiskStore(std::filesystem::path dir, std::size_t budget_bytes, Fingerprint fingerprint,
+              int min_park_delta_tokens = 0, std::size_t min_park_tokens = 0)
+        : dir_(std::move(dir)),
+          budget_bytes_(budget_bytes),
+          fingerprint_(fingerprint),
+          min_park_delta_tokens_(std::max(0, min_park_delta_tokens)),
+          min_park_tokens_(min_park_tokens) {
         if (dir_.empty()) {
             throw std::invalid_argument("tier::disk::open: directory path must not be empty");
         }
@@ -715,6 +723,52 @@ class DiskStore final : public Store {
         }
         if (payload_bytes > budget_bytes_) return std::nullopt;
 
+        if (min_park_tokens_ > 0 && entry.tokens.size() < min_park_tokens_) {
+            Slot* best_cover = nullptr;
+            for (Slot& s : slots_) {
+                const auto& existing_tokens = s.meta->entry.tokens;
+                if (existing_tokens.size() > entry.tokens.size()) continue;
+                if (!std::equal(existing_tokens.begin(), existing_tokens.end(),
+                                entry.tokens.begin())) {
+                    continue;
+                }
+                if (!best_cover ||
+                    existing_tokens.size() > best_cover->meta->entry.tokens.size()) {
+                    best_cover = &s;
+                }
+            }
+            if (best_cover != nullptr) {
+                best_cover->last_used_tick = ++clock_;
+                skipped_parks_.fetch_add(1, std::memory_order_relaxed);
+                return best_cover->id;
+            }
+            skipped_parks_.fetch_add(1, std::memory_order_relaxed);
+            return std::nullopt;
+        }
+
+        if (min_park_delta_tokens_ > 0) {
+            const auto min_delta = static_cast<std::size_t>(min_park_delta_tokens_);
+            Slot* best_cover = nullptr;
+            for (Slot& s : slots_) {
+                const auto& existing_tokens = s.meta->entry.tokens;
+                if (existing_tokens.size() > entry.tokens.size()) continue;
+                if ((entry.tokens.size() - existing_tokens.size()) >= min_delta) continue;
+                if (!std::equal(existing_tokens.begin(), existing_tokens.end(),
+                                entry.tokens.begin())) {
+                    continue;
+                }
+                if (!best_cover ||
+                    existing_tokens.size() > best_cover->meta->entry.tokens.size()) {
+                    best_cover = &s;
+                }
+            }
+            if (best_cover != nullptr) {
+                best_cover->last_used_tick = ++clock_;
+                skipped_parks_.fetch_add(1, std::memory_order_relaxed);
+                return best_cover->id;
+            }
+        }
+
         const std::filesystem::path target = entry_path(entry.tokens);
         for (std::size_t i = slots_.size(); i > 0; --i) {
             const std::size_t idx = i - 1;
@@ -748,6 +802,7 @@ class DiskStore final : public Store {
 
         const uint64_t payload_offset = k_header_bytes + entry.tokens.size() * sizeof(int32_t) +
                                         entry.drafter_context.size() * sizeof(int32_t);
+        const uint64_t total_file_bytes = payload_offset + payload_bytes;
         const uint64_t id = next_id_++;
         auto m = std::make_shared<const Meta>(Meta{
             id,
@@ -755,8 +810,11 @@ class DiskStore final : public Store {
             payload_bytes,
             Location::disk,
         });
-        slots_.push_back(Slot{id, target, payload_offset, tick, std::move(m)});
+        slots_.push_back(
+            Slot{id, target, payload_offset, tick, std::chrono::steady_clock::now(), std::move(m)});
         used_bytes_ += payload_bytes;
+        bytes_written_ += total_file_bytes;
+        ++park_ops_;
         return id;
     }
 
@@ -789,9 +847,15 @@ class DiskStore final : public Store {
         }
 
         it->last_used_tick = ++clock_;
-        std::error_code ec;
-        std::filesystem::last_write_time(
-            it->file_path, std::filesystem::file_time_type::clock::now(), ec);
+        const auto now = std::chrono::steady_clock::now();
+        if (now - it->last_mtime_touch >= k_mtime_touch_interval) {
+            std::error_code ec;
+            std::filesystem::last_write_time(
+                it->file_path, std::filesystem::file_time_type::clock::now(), ec);
+            it->last_mtime_touch = now;
+        }
+        bytes_read_ += static_cast<uint64_t>(delivered);
+        ++restore_ops_;
         return true;
     }
 
@@ -813,6 +877,10 @@ class DiskStore final : public Store {
             os::copy_stream(out_blob.data() + off, chunk.data(), chunk.size());
             off += chunk.size();
         });
+    }
+
+    void note_skipped_park() noexcept override {
+        skipped_parks_.fetch_add(1, std::memory_order_relaxed);
     }
 
     void remove(uint64_t id) override {
@@ -838,7 +906,16 @@ class DiskStore final : public Store {
     Stats stats() const override {
         std::lock_guard lock(mu_);
         Stats s{};
-        s.disk = Usage{static_cast<int>(slots_.size()), used_bytes_, budget_bytes_};
+        s.disk = Usage{
+            static_cast<int>(slots_.size()),
+            used_bytes_,
+            budget_bytes_,
+            bytes_written_,
+            bytes_read_,
+            park_ops_,
+            restore_ops_,
+            skipped_parks_.load(std::memory_order_relaxed),
+        };
         return s;
     }
 
@@ -848,6 +925,7 @@ class DiskStore final : public Store {
         std::filesystem::path file_path;
         uint64_t payload_offset_bytes = 0;
         uint64_t last_used_tick = 0;
+        std::chrono::steady_clock::time_point last_mtime_touch{};
         std::shared_ptr<const Meta> meta;
     };
 
@@ -972,6 +1050,7 @@ class DiskStore final : public Store {
             return a.file_path.filename().string() < b.file_path.filename().string();
         });
 
+        const auto scan_now = std::chrono::steady_clock::now();
         for (LoadedEntry& item : found) {
             const uint64_t id = next_id_++;
             const uint64_t tick = ++clock_;
@@ -983,7 +1062,7 @@ class DiskStore final : public Store {
             });
             used_bytes_ += item.payload_bytes;
             slots_.push_back(Slot{id, std::move(item.file_path), item.payload_offset_bytes, tick,
-                                  std::move(m)});
+                                  scan_now, std::move(m)});
         }
 
         while (used_bytes_ > budget_bytes_) {
@@ -995,7 +1074,14 @@ class DiskStore final : public Store {
     std::filesystem::path dir_;
     std::size_t budget_bytes_ = 0;
     Fingerprint fingerprint_{};
+    int min_park_delta_tokens_ = 0;
+    std::size_t min_park_tokens_ = 0;
     std::size_t used_bytes_ = 0;
+    uint64_t bytes_written_ = 0;
+    uint64_t bytes_read_ = 0;
+    uint64_t park_ops_ = 0;
+    uint64_t restore_ops_ = 0;
+    std::atomic<uint64_t> skipped_parks_{0};
     uint64_t next_id_ = 1;
     uint64_t clock_ = 0;
     std::vector<Slot> slots_;
@@ -1013,8 +1099,10 @@ DiskStore& require_disk_store(Store& store, const char* fn) {
 }  // namespace
 
 std::unique_ptr<Store> open(const std::filesystem::path& dir, std::size_t budget_bytes,
-                            const Fingerprint& fingerprint) {
-    return std::make_unique<DiskStore>(dir, budget_bytes, fingerprint);
+                            const Fingerprint& fingerprint, int min_park_delta_tokens,
+                            std::size_t min_park_tokens) {
+    return std::make_unique<DiskStore>(dir, budget_bytes, fingerprint, min_park_delta_tokens,
+                                       min_park_tokens);
 }
 
 std::optional<uint64_t> put(Store& store, Entry entry, std::span<const std::byte> blob) {

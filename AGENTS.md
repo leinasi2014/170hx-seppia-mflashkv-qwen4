@@ -6,7 +6,7 @@ Before editing `src/`, `include/`, or `tests/`, follow the core engineering guid
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): six-layer architecture, adding a new LLM family under `src/models/<family>/`, and build/test/spill commands.
 - [docs/CODING_STYLE.md](docs/CODING_STYLE.md): C++20/CUDA architecture, zero-stutter naming, `nn::Ctx` single-source scratch sizing, Rewrite Never Wrap, Windows MSVC `/W4` plus CUDA 12.8 rules, RAII GPU resources, and zero prose comments.
 - [docs/PERF_ENGINEERING.md](docs/PERF_ENGINEERING.md): runtime `[seppia:perf]` telemetry, static `perf_lint` CI rules, and Nsight Systems profiling.
-- [docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md](docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md): first-try implementation standard for all production C++20/CUDA work.
+- [docs/HOUSE/FIRST_TRY_BUILDER.md](docs/HOUSE/FIRST_TRY_BUILDER.md): first-try implementation standard for all production C++20/CUDA work.
 - [docs/HOUSE/BIG_CHIEF_UNSLOP.md](docs/HOUSE/BIG_CHIEF_UNSLOP.md): mandatory persona for `unslop` audits and refactors. Unless specified otherwise, every `unslop` pass MUST be run by `BIG_CHIEF_UNSLOP`.
 - [docs/HOUSE/GENERAL_OF_PRS.md](docs/HOUSE/GENERAL_OF_PRS.md): mandatory persona for PR reviews scoring 0 to 10 across four gates.
 

@@ -5,7 +5,7 @@
 #include "core/host/check.h"
 #include "core/host/math.h"
 #include "core/host/perf.h"
-#include "engine/cuda/session.h"
+#include "engine/cuda/slot_pool.h"
 #include "engine/host/options.h"
 #include "models/common/dflash2.h"
 #include "models/common/model.h"
@@ -14,10 +14,12 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -32,6 +34,8 @@ namespace {
 constexpr std::size_t k_auto_fit_margin_bytes = std::size_t{320} << 20;
 constexpr std::size_t k_vision_fit_margin_bytes = std::size_t{256} << 20;
 constexpr int k_image_tile_px = 40;
+constexpr int k_srpf_starvation_slices = 4;
+constexpr int k_interleaved_decode_burst = 2;
 
 double seconds_since(std::chrono::steady_clock::time_point t0) noexcept {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -45,9 +49,11 @@ int image_tile_tokens(const PromptImage& img, int tile_px) noexcept {
     return rows * cols;
 }
 
-void validate_prompt_images(const Prompt& prompt, bool has_vision, int tile_px) {
+void validate_prompt_images(const Prompt& prompt, bool has_vision, int tile_px,
+                            const char* caller) {
     if (!prompt.images.empty() && !has_vision) {
-        throw std::invalid_argument("LiveEngine::generate: prompt has images but vision is disabled");
+        throw std::invalid_argument(std::string(caller) +
+                                    ": prompt has images but vision is disabled");
     }
     const int64_t n = static_cast<int64_t>(prompt.ids.size());
     int64_t end = 0;
@@ -56,11 +62,12 @@ void validate_prompt_images(const Prompt& prompt, bool has_vision, int tile_px) 
         if (!img.rgb || img.height_px <= 0 || img.width_px <= 0 ||
             img.rgb->size() != static_cast<std::size_t>(img.height_px) *
                                    static_cast<std::size_t>(img.width_px) * 3) {
-            throw std::invalid_argument("LiveEngine::generate: invalid prompt image dimensions");
+            throw std::invalid_argument(std::string(caller) + ": invalid prompt image dimensions");
         }
         const int tokens = image_tile_tokens(img, tile_px);
         if (img.token_pos < end || static_cast<int64_t>(img.token_pos) + tokens > n) {
-            throw std::invalid_argument("LiveEngine::generate: prompt images overlap or out of bounds");
+            throw std::invalid_argument(std::string(caller) +
+                                        ": prompt images overlap or out of bounds");
         }
         end = static_cast<int64_t>(img.token_pos) + tokens;
         total_img_tokens += tokens;
@@ -78,8 +85,8 @@ void validate_prompt_images(const Prompt& prompt, bool has_vision, int tile_px) 
         }
     }
     if (!covered) {
-        throw std::invalid_argument(
-            "LiveEngine::generate: negative token ids do not match prompt image spans");
+        throw std::invalid_argument(std::string(caller) +
+                                    ": negative token ids do not match prompt image spans");
     }
 }
 
@@ -112,6 +119,7 @@ class LiveEngine final : public Engine {
         }
         CUDA_CHECK(cudaSetDevice(front_device));
         const ResolvedOptions resolved = resolve_options(options, facts);
+        prefill_slice_tokens_ = resolved.options.prefill_slice_tokens;
 
 #ifdef NDEBUG
         for (const int dev : devices) {
@@ -180,6 +188,11 @@ class LiveEngine final : public Engine {
                                    resolved.options.use_cuda_graphs, resolved.options.model_path,
                                    &shared_weights, resolved.profile.ctx.tokens, runtime_->stream());
         }
+        if (resolved.options.max_batch > 1 && drafter_ != nullptr &&
+            !drafter_->supports_multi_slot()) {
+            throw std::invalid_argument(
+                "selected drafter does not support --max-batch > 1; use dflash2, hybrid, or --drafter none");
+        }
         runtime_->bind_drafter(drafter_.get());
 
         gpu::Profile fit_profile = resolved.profile;
@@ -192,8 +205,22 @@ class LiveEngine final : public Engine {
         }
         const std::size_t fit_margin =
             k_auto_fit_margin_bytes + (runtime_->has_vision() ? k_vision_fit_margin_bytes : 0);
-        runtime_->finalize_ctx_and_graphs(
-            fit_ctx_or_throw(fit_profile, fit_margin, "open_engine", fit_model, shares));
+        const int fit_slots =
+            runtime_->supports_continuous_batch() ? std::max(1, resolved.options.max_batch) : 1;
+        const std::size_t extra_drafter_bytes =
+            (fit_slots > 1 && drafter_ != nullptr)
+                ? static_cast<std::size_t>(fit_slots - 1) *
+                      drafter_->extra_slot_vram_bytes(fit_profile.ctx.tokens)
+                : 0;
+        const std::size_t multi_slot_overhead =
+            fit_slots > 1 ? (runtime_->multi_slot_overhead_bytes(fit_slots) + extra_drafter_bytes)
+                          : 0;
+        const int fitted_ctx = fit_ctx_or_throw(fit_profile, fit_margin, "open_engine", fit_model,
+                                                shares, fit_slots, multi_slot_overhead);
+        if (fit_slots > 1 && drafter_ != nullptr) {
+            drafter_->configure_slots(fit_slots, runtime_->stream());
+        }
+        runtime_->finalize_ctx_and_graphs(fitted_ctx);
 
         const weights::Policy& resolved_policy = runtime_->resolved_policy();
         gpu::Precision precision = resolved.profile.precision;
@@ -212,7 +239,7 @@ class LiveEngine final : public Engine {
 
         std::size_t drafter_ckpt_bytes = 0;
         if (drafter_) {
-            for (const ConstDeviceSpan& sp : drafter_->checkpoint_read_spans()) {
+            for (const ConstDeviceSpan& sp : drafter_->checkpoint_read_spans_slot(0)) {
                 drafter_ckpt_bytes += sp.packed_bytes();
             }
         }
@@ -236,8 +263,8 @@ class LiveEngine final : public Engine {
             }
         }
         store_ = tier::make(tier_settings, fp, full_snapshot_bytes);
-        session_ = std::make_unique<Session>(*runtime_, drafter_.get(), store_.get(),
-                                             resolved.options.tier.min_park_tokens);
+        slot_pool_ = std::make_unique<SlotPool>(*runtime_, drafter_.get(), store_.get(),
+                                                resolved.options.tier.min_park_tokens);
 
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
@@ -272,6 +299,8 @@ class LiveEngine final : public Engine {
         st.edit_kind = runtime_->edit_plan().kind;
         st.has_vision = runtime_->has_vision();
         st.parking = store_ ? store_->stats() : tier::Stats{};
+        st.active_slots = 0;
+        st.max_batch = slot_pool_->num_slots();
 
         std::lock_guard lock(stats_mu_);
         cached_stats_ = std::move(st);
@@ -289,6 +318,10 @@ class LiveEngine final : public Engine {
     bool has_vision() const noexcept override { return runtime_->has_vision(); }
     int vision_tile_px() const noexcept override { return runtime_->vision_tile_px(); }
     int head_device() const noexcept override { return head_device_; }
+    int max_batch() const noexcept override { return slot_pool_ ? slot_pool_->num_slots() : 1; }
+    bool supports_continuous_batch() const noexcept override {
+        return runtime_->supports_continuous_batch();
+    }
 
     LiveStats live_stats() const override {
         LiveStats out;
@@ -300,28 +333,300 @@ class LiveEngine final : public Engine {
         return out;
     }
 
+    int begin_request(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
+                      std::span<const int32_t> stop_ids, CancelToken cancel,
+                      std::atomic<int>* reused_tokens_out) override {
+        if (!runtime_->supports_continuous_batch()) {
+            throw std::runtime_error("LiveEngine::begin_request: continuous batching not supported");
+        }
+        validate_generation_args(prompt, max_new_tokens, "LiveEngine::begin_request");
+        CUDA_CHECK(cudaSetDevice(head_device_));
+
+        const int prompt_tokens = static_cast<int>(prompt.ids.size());
+        const int max_ctx = runtime_->max_ctx_tokens();
+        const DecodePlan plan = plan_decode(prompt_tokens, max_ctx, max_new_tokens,
+                                            sampling.forced.size(), drafter_ != nullptr);
+
+        const auto t_req = std::chrono::steady_clock::now();
+        const SlotPool::AcquiredSlot acq = slot_pool_->acquire(prompt.ids);
+        const int slot = acq.slot;
+        if (reused_tokens_out != nullptr) {
+            reused_tokens_out->store(acq.reused_tokens, std::memory_order_release);
+        }
+
+        try {
+            ActiveRequest& req = active_requests_[static_cast<std::size_t>(slot)];
+            req = ActiveRequest{};
+            req.slot = slot;
+            req.prompt_ids.assign(prompt.ids.begin(), prompt.ids.end());
+            req.prompt_images.assign(prompt.images.begin(), prompt.images.end());
+            req.stop_ids.assign(stop_ids.begin(), stop_ids.end());
+            req.forced_ids.assign(sampling.forced.begin(), sampling.forced.end());
+            req.sampling = sampling;
+            req.sampling.forced = req.forced_ids;
+            req.cancel = cancel;
+            req.budget = plan.budget;
+            req.hit_ctx_cap = plan.hit_ctx_cap;
+            req.use_spec = plan.use_spec;
+            req.committed_pos = acq.reused_tokens;
+            req.t_start = t_req;
+            req.t_decode_start = t_req;
+            if (plan.budget > 0) {
+                req.generated_tokens_buf.reserve(
+                    static_cast<std::size_t>(std::min(plan.budget, 4096)));
+            }
+
+            req.stats.prompt_tokens = prompt_tokens;
+            req.stats.reused_tokens = acq.reused_tokens;
+            req.stats.reuse = acq.reuse;
+            req.stats.max_batch = max_batch();
+            req.stats.avg_active_batch = 1.0;
+
+            if (acq.reused_tokens < prompt_tokens) {
+                req.remaining_prefill_tokens = prompt_tokens - acq.reused_tokens;
+                req.phase = RequestPhase::prefill;
+                const models::PrefillRequest prefill_req{
+                    .tokens = std::span<const int32_t>(req.prompt_ids)
+                                  .subspan(static_cast<std::size_t>(acq.reused_tokens)),
+                    .images = req.prompt_images,
+                    .start_pos = acq.reused_tokens,
+                    .record_taps = drafter_ != nullptr && drafter_->has_taps(),
+                    .cancel = req.cancel,
+                };
+                runtime_->begin_slot_prefill(slot, prefill_req, drafter_.get());
+            } else {
+                req.remaining_prefill_tokens = 0;
+                req.committed_pos = prompt_tokens;
+                req.phase = RequestPhase::ready_for_decode;
+            }
+            sync_live_slot_counts();
+            return slot;
+        } catch (...) {
+            slot_pool_->forget_slot(slot);
+            active_requests_[static_cast<std::size_t>(slot)] = ActiveRequest{};
+            refresh_vram_cache();
+            throw;
+        }
+    }
+
+    void step_requests(std::span<const int> slot_handles,
+                       std::vector<EngineSlotStep>& out) override {
+        if (!runtime_->supports_continuous_batch()) {
+            throw std::runtime_error("LiveEngine::step_requests: continuous batching not supported");
+        }
+        out.assign(slot_handles.size(), EngineSlotStep{});
+        if (slot_handles.empty()) return;
+
+        CUDA_CHECK(cudaSetDevice(head_device_));
+
+        std::array<int, k_max_batch_limit> slot_to_out{};
+        slot_to_out.fill(-1);
+        int active_count = 0;
+
+        for (std::size_t i = 0; i < slot_handles.size(); ++i) {
+            const int h = slot_handles[i];
+            out[i].slot_handle = h;
+            if (h < 0 || h >= max_batch() || slot_to_out[static_cast<std::size_t>(h)] >= 0) {
+                out[i].failure = "LiveEngine::step_requests: invalid or duplicate slot_handle";
+                out[i].finished = true;
+                continue;
+            }
+            ActiveRequest& req = active_requests_[static_cast<std::size_t>(h)];
+            if (req.phase == RequestPhase::idle) {
+                out[i].failure = "LiveEngine::step_requests: slot_handle is not active";
+                out[i].finished = true;
+                continue;
+            }
+            slot_to_out[static_cast<std::size_t>(h)] = static_cast<int>(i);
+            if (req.phase == RequestPhase::finished) {
+                out[i].prefill_done = (req.remaining_prefill_tokens == 0);
+                out[i].finished = true;
+                out[i].stats = req.stats;
+                continue;
+            }
+            ++active_count;
+        }
+
+        if (active_count == 0) return;
+
+        for (std::size_t i = 0; i < slot_handles.size(); ++i) {
+            const int h = slot_handles[i];
+            if (h < 0 || h >= max_batch() ||
+                slot_to_out[static_cast<std::size_t>(h)] != static_cast<int>(i)) {
+                continue;
+            }
+            ActiveRequest& req = active_requests_[static_cast<std::size_t>(h)];
+            if (req.phase != RequestPhase::finished && req.cancel.is_requested()) {
+                complete_cancelled_slot(req, out[i]);
+            }
+        }
+
+        for (std::size_t i = 0; i < slot_handles.size(); ++i) {
+            const int h = slot_handles[i];
+            if (h < 0 || h >= max_batch() ||
+                slot_to_out[static_cast<std::size_t>(h)] != static_cast<int>(i)) {
+                continue;
+            }
+            ActiveRequest& req = active_requests_[static_cast<std::size_t>(h)];
+            if (req.phase == RequestPhase::ready_for_decode) {
+                transition_slot_to_decode(req, out[i], active_count);
+            }
+        }
+
+        bool has_prefill = false;
+        for (std::size_t i = 0; i < slot_handles.size(); ++i) {
+            const int h = slot_handles[i];
+            if (h >= 0 && h < max_batch() &&
+                slot_to_out[static_cast<std::size_t>(h)] == static_cast<int>(i) &&
+                active_requests_[static_cast<std::size_t>(h)].phase == RequestPhase::prefill) {
+                has_prefill = true;
+                break;
+            }
+        }
+
+        const int burst_limit = has_prefill ? k_interleaved_decode_burst : 1;
+        for (int burst = 0; burst < burst_limit; ++burst) {
+            std::array<int, k_max_batch_limit> decode_slots{};
+            int decode_count = 0;
+            for (std::size_t i = 0; i < slot_handles.size(); ++i) {
+                const int h = slot_handles[i];
+                if (h < 0 || h >= max_batch() ||
+                    slot_to_out[static_cast<std::size_t>(h)] != static_cast<int>(i)) {
+                    continue;
+                }
+                ActiveRequest& req = active_requests_[static_cast<std::size_t>(h)];
+                if (req.phase != RequestPhase::decode) continue;
+                if (req.cancel.is_requested()) {
+                    complete_cancelled_slot(req, out[i]);
+                    continue;
+                }
+                decode_slots[static_cast<std::size_t>(decode_count++)] = h;
+            }
+            if (decode_count == 0) break;
+
+            std::array<models::SlotStepResult, k_max_batch_limit> results{};
+            try {
+                runtime_->step_decode_batch(
+                    std::span<const int>(decode_slots.data(),
+                                         static_cast<std::size_t>(decode_count)),
+                    std::span<models::SlotStepResult>(results.data(),
+                                                      static_cast<std::size_t>(decode_count)));
+            } catch (const std::exception& e) {
+                for (int k = 0; k < decode_count; ++k) {
+                    const int s = decode_slots[static_cast<std::size_t>(k)];
+                    fail_slot(s, out[static_cast<std::size_t>(slot_to_out[static_cast<std::size_t>(s)])],
+                              e.what());
+                }
+                refresh_vram_cache();
+                break;
+            }
+
+            const int batch_now = count_active_handles(slot_handles, slot_to_out);
+            for (int k = 0; k < decode_count; ++k) {
+                const int s = decode_slots[static_cast<std::size_t>(k)];
+                ActiveRequest& req = active_requests_[static_cast<std::size_t>(s)];
+                EngineSlotStep& step_out =
+                    out[static_cast<std::size_t>(slot_to_out[static_cast<std::size_t>(s)])];
+                apply_decode_step_result(req, results[static_cast<std::size_t>(k)], step_out,
+                                         std::max(1, batch_now));
+            }
+        }
+
+        const int prefill_slot = pick_srpf_prefill_slot(slot_handles, slot_to_out);
+        if (prefill_slot >= 0) {
+            for (std::size_t i = 0; i < slot_handles.size(); ++i) {
+                const int h = slot_handles[i];
+                if (h < 0 || h >= max_batch() ||
+                    slot_to_out[static_cast<std::size_t>(h)] != static_cast<int>(i)) {
+                    continue;
+                }
+                ActiveRequest& other = active_requests_[static_cast<std::size_t>(h)];
+                if (other.phase == RequestPhase::prefill) {
+                    if (h == prefill_slot) {
+                        other.age_slices = 0;
+                    } else {
+                        ++other.age_slices;
+                    }
+                }
+            }
+
+            ActiveRequest& req = active_requests_[static_cast<std::size_t>(prefill_slot)];
+            EngineSlotStep& step_out = out[static_cast<std::size_t>(
+                slot_to_out[static_cast<std::size_t>(prefill_slot)])];
+            const int batch_now = std::max(1, count_active_handles(slot_handles, slot_to_out));
+            run_one_prefill_slice(req, step_out, batch_now);
+        }
+
+        sync_live_slot_counts();
+    }
+
+    void release_request(int slot_handle, bool cancelled) noexcept override {
+        try {
+            if (slot_handle < 0 || slot_handle >= max_batch()) return;
+            ActiveRequest& req = active_requests_[static_cast<std::size_t>(slot_handle)];
+            if (req.phase == RequestPhase::idle) return;
+
+            const cuda::ScopedDevice guard(head_device_);
+            if (!req.decoded_committed && slot_pool_->is_prefill_completed(slot_handle)) {
+                const int mat = std::clamp(req.committed_pos - req.stats.prompt_tokens, 0,
+                                           static_cast<int>(req.generated_tokens_buf.size()));
+                const bool incomplete = cancelled || req.phase != RequestPhase::finished;
+                const bool synced = (drafter_ == nullptr) || (!incomplete && req.stats.drafter_synced);
+                req.stats.materialized_tokens = mat;
+                req.stats.drafter_synced = synced;
+                slot_pool_->note_decoded(
+                    slot_handle,
+                    std::span<const int32_t>(req.generated_tokens_buf.data(),
+                                             static_cast<std::size_t>(mat)),
+                    synced);
+                req.decoded_committed = true;
+            }
+
+            if (!req.metrics_emitted) {
+                if (req.saw_first_token) {
+                    req.stats.decode_s =
+                        req.stats.generated_tokens > 1 ? seconds_since(req.t_decode_start) : 0.0;
+                } else {
+                    req.stats.prefill_s = seconds_since(req.t_start);
+                    req.stats.ttft_s = req.stats.prefill_s;
+                    req.stats.decode_s = 0.0;
+                }
+                if (cancelled) req.stats.finish = FinishReason::cancelled;
+                req.stats.avg_active_batch =
+                    req.batch_step_count > 0
+                        ? static_cast<double>(req.batch_width_sum) /
+                              static_cast<double>(req.batch_step_count)
+                        : 1.0;
+                finalize_slot_metrics(req);
+            }
+
+            slot_pool_->release_slot(slot_handle, cancelled);
+            req = ActiveRequest{};
+            refresh_vram_cache();
+        } catch (...) {
+            slot_pool_->forget_slot(slot_handle);
+            if (slot_handle >= 0 && slot_handle < k_max_batch_limit) {
+                active_requests_[static_cast<std::size_t>(slot_handle)] = ActiveRequest{};
+            }
+            refresh_vram_cache();
+        }
+    }
+
     GenerateStats generate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
                            std::span<const int32_t> stop_ids,
                            const std::function<bool(std::span<const int32_t>)>& on_tokens,
                            CancelToken cancel,
                            std::atomic<int>* reused_tokens_out) override {
-        if (prompt.ids.empty()) {
-            throw std::invalid_argument("LiveEngine::generate: prompt is empty");
+        if (supports_continuous_batch() && max_batch() > 1) {
+            return generate_via_slots(prompt, max_new_tokens, sampling, stop_ids, on_tokens, cancel,
+                                      reused_tokens_out);
         }
-        if (max_new_tokens < 0) {
-            throw std::invalid_argument("LiveEngine::generate: max_new_tokens must be non-negative");
-        }
-        validate_prompt_images(prompt, runtime_->has_vision(), runtime_->vision_tile_px());
+
+        validate_generation_args(prompt, max_new_tokens, "LiveEngine::generate");
         CUDA_CHECK(cudaSetDevice(head_device_));
 
         const int prompt_tokens = static_cast<int>(prompt.ids.size());
         const int max_ctx = runtime_->max_ctx_tokens();
-        if (prompt_tokens >= max_ctx) {
-            throw std::invalid_argument("LiveEngine::generate: prompt of " +
-                                        std::to_string(prompt_tokens) +
-                                        " tokens does not fit max_ctx " + std::to_string(max_ctx));
-        }
-
         const DecodePlan plan =
             plan_decode(prompt_tokens, max_ctx, max_new_tokens, sampling.forced.size(),
                         drafter_ != nullptr);
@@ -334,7 +639,8 @@ class LiveEngine final : public Engine {
         const auto t_req = std::chrono::steady_clock::now();
 
         try {
-            const Session::PrefillOutcome pre = session_->prepare_and_prefill(prompt, cancel);
+            const SlotPool::PrefillOutcome pre = slot_pool_->prepare_and_prefill(prompt, cancel);
+            sync_live_slot_counts();
             stats.reuse = pre.reuse;
             stats.reused_tokens = pre.reused_tokens;
             if (reused_tokens_out != nullptr) {
@@ -345,7 +651,6 @@ class LiveEngine final : public Engine {
                 stats.prefill_s = seconds_since(t_req);
                 stats.ttft_s = stats.prefill_s;
                 stats.finish = FinishReason::cancelled;
-                session_->forget_state();
                 finalize_request_metrics(stats);
                 return stats;
             }
@@ -355,6 +660,7 @@ class LiveEngine final : public Engine {
                 stats.prefill_s = seconds_since(t_req);
                 stats.ttft_s = stats.prefill_s;
                 stats.finish = hit_ctx_cap ? FinishReason::ctx_limit : FinishReason::length;
+                slot_pool_->release_slot(pre.slot, false);
                 finalize_request_metrics(stats);
                 return stats;
             }
@@ -404,18 +710,412 @@ class LiveEngine final : public Engine {
             const bool drafter_synced = (drafter_ == nullptr) || dec.drafter_synced;
             stats.materialized_tokens = dec.materialized_tokens;
             stats.drafter_synced = drafter_synced;
-            session_->note_decoded(std::span<const int32_t>(generated.data(), materialized),
-                                   drafter_synced);
+            slot_pool_->note_decoded(pre.slot,
+                                     std::span<const int32_t>(generated.data(), materialized),
+                                     drafter_synced);
+            slot_pool_->release_slot(pre.slot, stats.finish == FinishReason::cancelled);
             finalize_request_metrics(stats);
             return stats;
         } catch (...) {
-            session_->forget_state();
+            slot_pool_->forget_slot(0);
             refresh_vram_cache();
             throw;
         }
     }
 
   private:
+    enum class RequestPhase : uint8_t {
+        idle,
+        prefill,
+        ready_for_decode,
+        decode,
+        finished,
+    };
+
+    struct ActiveRequest {
+        RequestPhase phase = RequestPhase::idle;
+        int slot = -1;
+        std::vector<int32_t> prompt_ids;
+        std::vector<PromptImage> prompt_images;
+        std::vector<int32_t> stop_ids;
+        std::vector<int32_t> forced_ids;
+        std::vector<int32_t> generated_tokens_buf;
+        Sampling sampling{};
+        CancelToken cancel{};
+        int budget = 0;
+        bool hit_ctx_cap = false;
+        bool use_spec = false;
+        int remaining_prefill_tokens = 0;
+        int age_slices = 0;
+        int committed_pos = 0;
+        bool saw_first_token = false;
+        bool decoded_committed = false;
+        bool metrics_emitted = false;
+        std::chrono::steady_clock::time_point t_start{};
+        std::chrono::steady_clock::time_point t_decode_start{};
+        uint64_t batch_width_sum = 0;
+        uint64_t batch_step_count = 0;
+        GenerateStats stats{};
+    };
+
+    void validate_generation_args(const Prompt& prompt, int max_new_tokens,
+                                  const char* caller) const {
+        if (prompt.ids.empty()) {
+            throw std::invalid_argument(std::string(caller) + ": prompt is empty");
+        }
+        if (max_new_tokens < 0) {
+            throw std::invalid_argument(std::string(caller) +
+                                        ": max_new_tokens must be non-negative");
+        }
+        validate_prompt_images(prompt, runtime_->has_vision(), runtime_->vision_tile_px(), caller);
+        const int prompt_tokens = static_cast<int>(prompt.ids.size());
+        const int max_ctx = runtime_->max_ctx_tokens();
+        if (prompt_tokens >= max_ctx) {
+            throw std::invalid_argument(std::string(caller) + ": prompt of " +
+                                        std::to_string(prompt_tokens) +
+                                        " tokens does not fit max_ctx " + std::to_string(max_ctx));
+        }
+    }
+
+    int count_active_handles(
+        std::span<const int> slot_handles,
+        const std::array<int, k_max_batch_limit>& slot_to_out) const noexcept {
+        int count = 0;
+        for (std::size_t i = 0; i < slot_handles.size(); ++i) {
+            const int h = slot_handles[i];
+            if (h >= 0 && h < max_batch() &&
+                slot_to_out[static_cast<std::size_t>(h)] == static_cast<int>(i)) {
+                const RequestPhase ph = active_requests_[static_cast<std::size_t>(h)].phase;
+                if (ph != RequestPhase::idle && ph != RequestPhase::finished) ++count;
+            }
+        }
+        return count;
+    }
+
+    int pick_srpf_prefill_slot(
+        std::span<const int> slot_handles,
+        const std::array<int, k_max_batch_limit>& slot_to_out) const noexcept {
+        int best_aged = -1;
+        for (std::size_t i = 0; i < slot_handles.size(); ++i) {
+            const int h = slot_handles[i];
+            if (h < 0 || h >= max_batch() ||
+                slot_to_out[static_cast<std::size_t>(h)] != static_cast<int>(i)) {
+                continue;
+            }
+            const ActiveRequest& req = active_requests_[static_cast<std::size_t>(h)];
+            if (req.phase != RequestPhase::prefill || req.age_slices < k_srpf_starvation_slices) {
+                continue;
+            }
+            if (best_aged < 0) {
+                best_aged = h;
+                continue;
+            }
+            const ActiveRequest& cur = active_requests_[static_cast<std::size_t>(best_aged)];
+            if (req.age_slices > cur.age_slices ||
+                (req.age_slices == cur.age_slices &&
+                 req.remaining_prefill_tokens < cur.remaining_prefill_tokens) ||
+                (req.age_slices == cur.age_slices &&
+                 req.remaining_prefill_tokens == cur.remaining_prefill_tokens &&
+                 req.t_start < cur.t_start)) {
+                best_aged = h;
+            }
+        }
+        if (best_aged >= 0) return best_aged;
+
+        int best_srpf = -1;
+        for (std::size_t i = 0; i < slot_handles.size(); ++i) {
+            const int h = slot_handles[i];
+            if (h < 0 || h >= max_batch() ||
+                slot_to_out[static_cast<std::size_t>(h)] != static_cast<int>(i)) {
+                continue;
+            }
+            const ActiveRequest& req = active_requests_[static_cast<std::size_t>(h)];
+            if (req.phase != RequestPhase::prefill) continue;
+            if (best_srpf < 0) {
+                best_srpf = h;
+                continue;
+            }
+            const ActiveRequest& cur = active_requests_[static_cast<std::size_t>(best_srpf)];
+            if (req.remaining_prefill_tokens < cur.remaining_prefill_tokens ||
+                (req.remaining_prefill_tokens == cur.remaining_prefill_tokens &&
+                 req.age_slices > cur.age_slices) ||
+                (req.remaining_prefill_tokens == cur.remaining_prefill_tokens &&
+                 req.age_slices == cur.age_slices && req.t_start < cur.t_start)) {
+                best_srpf = h;
+            }
+        }
+        return best_srpf;
+    }
+
+    void fail_slot(int slot, EngineSlotStep& step_out, std::string message) noexcept {
+        slot_pool_->forget_slot(slot);
+        ActiveRequest& req = active_requests_[static_cast<std::size_t>(slot)];
+        req.decoded_committed = true;
+        req.metrics_emitted = true;
+        req.phase = RequestPhase::finished;
+        step_out.failure = std::move(message);
+        step_out.finished = true;
+    }
+
+    void complete_cancelled_slot(ActiveRequest& req, EngineSlotStep& step_out) {
+        if (req.saw_first_token) {
+            req.stats.decode_s =
+                req.stats.generated_tokens > 1 ? seconds_since(req.t_decode_start) : 0.0;
+        } else {
+            req.stats.prefill_s = seconds_since(req.t_start);
+            req.stats.ttft_s = req.stats.prefill_s;
+            req.stats.decode_s = 0.0;
+        }
+        req.stats.finish = FinishReason::cancelled;
+        req.stats.avg_active_batch =
+            req.batch_step_count > 0
+                ? static_cast<double>(req.batch_width_sum) /
+                      static_cast<double>(req.batch_step_count)
+                : 1.0;
+
+        if (!req.decoded_committed && slot_pool_->is_prefill_completed(req.slot)) {
+            const int mat = std::clamp(req.committed_pos - req.stats.prompt_tokens, 0,
+                                       static_cast<int>(req.generated_tokens_buf.size()));
+            const bool synced = (drafter_ == nullptr) || (mat == 0 && req.stats.drafter_synced);
+            req.stats.materialized_tokens = mat;
+            req.stats.drafter_synced = synced;
+            slot_pool_->note_decoded(req.slot,
+                                     std::span<const int32_t>(req.generated_tokens_buf.data(),
+                                                              static_cast<std::size_t>(mat)),
+                                     synced);
+            req.decoded_committed = true;
+        }
+
+        req.phase = RequestPhase::finished;
+        step_out.prefill_done = slot_pool_->is_prefill_completed(req.slot);
+        step_out.finished = true;
+        step_out.stats = req.stats;
+        finalize_slot_metrics(req);
+    }
+
+    void apply_decode_step_result(ActiveRequest& req, const models::SlotStepResult& res,
+                                  EngineSlotStep& step_out, int batch_now) {
+        perf::state().decode_graph.hit(res.decode_graph_on, res.graph_off_reason);
+        if (req.use_spec) {
+            perf::state().spec_graph.hit(res.spec_graph_on, res.graph_off_reason);
+        }
+
+        req.batch_width_sum += static_cast<uint64_t>(batch_now);
+        ++req.batch_step_count;
+
+        const std::span<const int32_t> emitted = res.emitted();
+        if (!emitted.empty()) {
+            if (!req.saw_first_token) {
+                const auto t_first = std::chrono::steady_clock::now();
+                req.stats.ttft_s = std::chrono::duration<double>(t_first - req.t_start).count();
+                req.stats.prefill_s = req.stats.ttft_s;
+                req.t_decode_start = t_first;
+                req.saw_first_token = true;
+            }
+            step_out.tokens.insert(step_out.tokens.end(), emitted.begin(), emitted.end());
+            req.generated_tokens_buf.insert(req.generated_tokens_buf.end(), emitted.begin(),
+                                            emitted.end());
+            req.stats.generated_tokens += res.token_count;
+        }
+
+        if (req.use_spec) {
+            req.stats.spec_rounds += res.rounds;
+            req.stats.spec_accepted_tokens += res.draft_accepted;
+        }
+        if (res.new_pos >= req.stats.prompt_tokens) {
+            req.committed_pos = res.new_pos;
+        }
+        req.stats.drafter_synced = (drafter_ == nullptr) || res.drafter_synced;
+        step_out.prefill_done = true;
+
+        if (res.finished || req.cancel.is_requested()) {
+            cuda::sync_download(runtime_->stream());
+            if (req.saw_first_token) {
+                req.stats.decode_s =
+                    req.stats.generated_tokens > 1 ? seconds_since(req.t_decode_start) : 0.0;
+            } else {
+                req.stats.prefill_s = seconds_since(req.t_start);
+                req.stats.ttft_s = req.stats.prefill_s;
+                req.stats.decode_s = 0.0;
+            }
+            if (!res.finished && req.cancel.is_requested()) {
+                req.stats.finish = FinishReason::cancelled;
+                if (drafter_ != nullptr) req.stats.drafter_synced = false;
+            } else {
+                req.stats.finish = (req.hit_ctx_cap && res.finish == FinishReason::length)
+                                       ? FinishReason::ctx_limit
+                                       : res.finish;
+            }
+
+            const int mat = std::clamp(req.committed_pos - req.stats.prompt_tokens, 0,
+                                       static_cast<int>(req.generated_tokens_buf.size()));
+            req.stats.materialized_tokens = mat;
+            req.stats.avg_active_batch =
+                req.batch_step_count > 0
+                    ? static_cast<double>(req.batch_width_sum) /
+                          static_cast<double>(req.batch_step_count)
+                    : 1.0;
+
+            slot_pool_->note_decoded(req.slot,
+                                     std::span<const int32_t>(req.generated_tokens_buf.data(),
+                                                              static_cast<std::size_t>(mat)),
+                                     req.stats.drafter_synced);
+            req.decoded_committed = true;
+            req.phase = RequestPhase::finished;
+            step_out.finished = true;
+            step_out.stats = req.stats;
+            finalize_slot_metrics(req);
+        }
+    }
+
+    void transition_slot_to_decode(ActiveRequest& req, EngineSlotStep& step_out, int batch_now) {
+        step_out.prefill_done = true;
+        if (req.budget == 0) {
+            cuda::sync_download(runtime_->stream());
+            req.stats.prefill_s = seconds_since(req.t_start);
+            req.stats.ttft_s = req.stats.prefill_s;
+            req.stats.decode_s = 0.0;
+            req.stats.finish = req.hit_ctx_cap ? FinishReason::ctx_limit : FinishReason::length;
+            req.stats.drafter_synced = true;
+            req.stats.avg_active_batch =
+                req.batch_step_count > 0
+                    ? static_cast<double>(req.batch_width_sum) /
+                          static_cast<double>(req.batch_step_count)
+                    : static_cast<double>(std::max(1, batch_now));
+            req.decoded_committed = true;
+            req.phase = RequestPhase::finished;
+            step_out.finished = true;
+            step_out.stats = req.stats;
+            finalize_slot_metrics(req);
+            return;
+        }
+
+        try {
+            draft::Drafter* slot_drafter = req.use_spec ? drafter_.get() : nullptr;
+            const models::SlotStepResult first = runtime_->begin_slot_decode(
+                req.slot, req.budget, req.sampling, req.prompt_ids, req.stop_ids, slot_drafter,
+                req.cancel);
+            req.phase = RequestPhase::decode;
+            apply_decode_step_result(req, first, step_out, std::max(1, batch_now));
+        } catch (const std::exception& e) {
+            fail_slot(req.slot, step_out, e.what());
+            refresh_vram_cache();
+        }
+    }
+
+    void run_one_prefill_slice(ActiveRequest& req, EngineSlotStep& step_out, int batch_now) {
+        try {
+            const models::PrefillSliceStatus st =
+                runtime_->advance_slot_prefill(req.slot, prefill_slice_tokens_, req.cancel);
+            req.batch_width_sum += static_cast<uint64_t>(batch_now);
+            ++req.batch_step_count;
+
+            if (st.cancelled || req.cancel.is_requested()) {
+                complete_cancelled_slot(req, step_out);
+                return;
+            }
+
+            if (st.total_tokens > 0) {
+                req.remaining_prefill_tokens = std::max(0, st.total_tokens - st.cursor);
+            } else {
+                req.remaining_prefill_tokens =
+                    std::max(0, req.remaining_prefill_tokens - st.processed_tokens);
+            }
+
+            if (st.done) {
+                req.remaining_prefill_tokens = 0;
+                req.committed_pos = req.stats.prompt_tokens;
+                slot_pool_->note_prefill_complete(req.slot, req.prompt_ids);
+                transition_slot_to_decode(req, step_out, batch_now);
+            }
+        } catch (const std::exception& e) {
+            fail_slot(req.slot, step_out, e.what());
+            refresh_vram_cache();
+        }
+    }
+
+    GenerateStats generate_via_slots(
+        const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
+        std::span<const int32_t> stop_ids,
+        const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
+        std::atomic<int>* reused_tokens_out) {
+        const int handle = begin_request(prompt, max_new_tokens, sampling, stop_ids, cancel,
+                                         reused_tokens_out);
+        const std::array<int, 1> handles{handle};
+        std::vector<EngineSlotStep> steps;
+        GenerateStats final_stats{};
+        bool cancelled_out = false;
+        try {
+            for (;;) {
+                step_requests(handles, steps);
+                SEPPIA_CHECK(steps.size() == 1,
+                             "LiveEngine::generate: unexpected step_requests size");
+                EngineSlotStep& step = steps[0];
+                if (step.failure.has_value()) {
+                    const std::string err = *step.failure;
+                    release_request(handle, true);
+                    throw std::runtime_error(err);
+                }
+                bool keep_going = true;
+                if (!step.tokens.empty() && on_tokens) {
+                    keep_going = on_tokens(step.tokens);
+                }
+                if (step.finished) {
+                    final_stats = step.stats;
+                    cancelled_out = (final_stats.finish == FinishReason::cancelled);
+                    break;
+                }
+                if (!keep_going) {
+                    ActiveRequest& req = active_requests_[static_cast<std::size_t>(handle)];
+                    if (req.saw_first_token) {
+                        req.stats.decode_s = req.stats.generated_tokens > 1
+                                                 ? seconds_since(req.t_decode_start)
+                                                 : 0.0;
+                    } else {
+                        req.stats.prefill_s = seconds_since(req.t_start);
+                        req.stats.ttft_s = req.stats.prefill_s;
+                    }
+                    req.stats.finish = FinishReason::stop;
+                    const int mat =
+                        std::clamp(req.committed_pos - req.stats.prompt_tokens, 0,
+                                   static_cast<int>(req.generated_tokens_buf.size()));
+                    const bool synced = (drafter_ == nullptr);
+                    req.stats.materialized_tokens = mat;
+                    req.stats.drafter_synced = synced;
+                    req.stats.avg_active_batch =
+                        req.batch_step_count > 0
+                            ? static_cast<double>(req.batch_width_sum) /
+                                  static_cast<double>(req.batch_step_count)
+                            : 1.0;
+                    if (slot_pool_->is_prefill_completed(handle)) {
+                        slot_pool_->note_decoded(
+                            handle,
+                            std::span<const int32_t>(req.generated_tokens_buf.data(),
+                                                     static_cast<std::size_t>(mat)),
+                            synced);
+                        req.decoded_committed = true;
+                    }
+                    finalize_slot_metrics(req);
+                    final_stats = req.stats;
+                    break;
+                }
+            }
+        } catch (...) {
+            release_request(handle, true);
+            throw;
+        }
+        release_request(handle, cancelled_out);
+        return final_stats;
+    }
+
+    void sync_live_slot_counts() noexcept {
+        if (!slot_pool_) return;
+        std::lock_guard lock(stats_mu_);
+        cached_stats_.active_slots = slot_pool_->active_slots();
+        cached_stats_.max_batch = slot_pool_->num_slots();
+        cached_stats_.used_ctx_tokens = slot_pool_->used_ctx_tokens();
+    }
+
     void refresh_vram_cache() noexcept {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
@@ -428,12 +1128,16 @@ class LiveEngine final : public Engine {
         std::lock_guard lock(stats_mu_);
         cached_stats_.vram_used_bytes = total_bytes - free_bytes;
         cached_stats_.vram_total_bytes = total_bytes;
-        if (session_) cached_stats_.used_ctx_tokens = session_->used_ctx_tokens();
+        if (slot_pool_) {
+            cached_stats_.active_slots = slot_pool_->active_slots();
+            cached_stats_.max_batch = slot_pool_->num_slots();
+            cached_stats_.used_ctx_tokens = slot_pool_->used_ctx_tokens();
+        }
         if (store_) cached_stats_.parking = store_->stats();
     }
 
-    void finalize_request_metrics(const GenerateStats& stats) {
-        perf::state().emit(perf::Summary{
+    void emit_perf_line(const GenerateStats& stats) const {
+        const perf::Summary summary{
             .kv_format = kv::name_of(kv_format_),
             .reuse_mode = name_of(stats.reuse),
             .prompt_tokens = stats.prompt_tokens,
@@ -444,8 +1148,32 @@ class LiveEngine final : public Engine {
             .prefill_s = stats.prefill_s,
             .decode_s = stats.decode_s,
             .ttft_s = stats.ttft_s,
-        });
+        };
+        if (stats.max_batch <= 1) {
+            perf::state().emit(summary);
+            return;
+        }
+        perf::EmitLines lines = perf::state().take_emit(summary);
+        char batch_buf[64]{};
+        std::snprintf(batch_buf, sizeof(batch_buf), " batch=%.2f/%d", stats.avg_active_batch,
+                      stats.max_batch);
+        lines.summary += batch_buf;
+        lines.summary += '\n';
+        std::fwrite(lines.summary.data(), 1, lines.summary.size(), stderr);
+        if (!lines.warning.empty()) {
+            lines.warning += '\n';
+            std::fwrite(lines.warning.data(), 1, lines.warning.size(), stderr);
+        }
+    }
 
+    void finalize_slot_metrics(ActiveRequest& req) {
+        if (req.metrics_emitted) return;
+        req.metrics_emitted = true;
+        finalize_request_metrics(req.stats);
+    }
+
+    void finalize_request_metrics(const GenerateStats& stats) {
+        emit_perf_line(stats);
         refresh_vram_cache();
         std::lock_guard lock(stats_mu_);
         cached_stats_.last_request = stats;
@@ -453,20 +1181,22 @@ class LiveEngine final : public Engine {
 
     std::string model_id_;
     int head_device_ = 0;
+    int prefill_slice_tokens_ = 4096;
     kv::Format kv_format_ = kv::Format::int8;
     std::unique_ptr<models::ModelRuntime> runtime_;
     std::unique_ptr<draft::Drafter> drafter_;
     std::unique_ptr<tier::Store> store_;
-    std::unique_ptr<Session> session_;
+    std::unique_ptr<SlotPool> slot_pool_;
+    std::array<ActiveRequest, k_max_batch_limit> active_requests_{};
 
     mutable std::mutex stats_mu_;
     LiveStats cached_stats_{};
 };
 
-}  // namespace
+}
 
 std::unique_ptr<Engine> open_engine(const Options& options) {
     return std::make_unique<LiveEngine>(options);
 }
 
-}  // namespace seppia
+}

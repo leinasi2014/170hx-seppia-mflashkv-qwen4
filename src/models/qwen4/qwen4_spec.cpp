@@ -81,7 +81,7 @@ const float* apply_single_row_penalty(State& st, int vocab, const float* logits_
     return st.dev_logits;
 }
 
-}  // namespace
+}
 
 void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
     const int m = static_cast<int>(tokens.size());
@@ -521,4 +521,4 @@ SpecStats Qwen4Runtime::run_spec_decode(
     return stats;
 }
 
-}  // namespace seppia::models::qwen4
+}

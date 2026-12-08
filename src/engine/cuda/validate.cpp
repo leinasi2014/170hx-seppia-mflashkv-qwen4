@@ -2,7 +2,7 @@
 
 #include "core/cuda/check.h"
 #include "core/cuda/peer.h"
-#include "engine/cuda/session.h"
+#include "engine/cuda/slot_pool.h"
 #include "engine/host/options.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
@@ -20,7 +20,7 @@ namespace {
 
 constexpr std::size_t k_auto_fit_margin_bytes = std::size_t{512} << 20;
 
-}  // namespace
+}
 
 LogitsSession::LogitsSession(const Options& options) {
     const std::vector<int> devices = resolved_devices(options);
@@ -96,4 +96,4 @@ std::vector<float> LogitsSession::decode_logits(int32_t token, int pos) {
     return out;
 }
 
-}  // namespace seppia::validate
+}

@@ -422,6 +422,7 @@ if(SEPPIA_ENABLE_CUDA)
   add_library(seppia_model_qwen4 STATIC
     src/models/qwen4/mtp.cpp
     src/models/qwen4/qwen4.cpp
+    src/models/qwen4/qwen4_batch.cpp
     src/models/qwen4/qwen4_forward.cpp
     src/models/qwen4/qwen4_kernels.cu
     src/models/qwen4/qwen4_load.cpp
@@ -600,5 +601,6 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l1 model_vision tests/l1/model_vision.cpp seppia_engine_cuda seppia_image)
     seppia_add_test(l1 model_pp_synthetic tests/l1/model_pp_synthetic.cpp seppia_engine_cuda)
     seppia_add_test(l1 model_tp_synthetic tests/l1/model_tp_synthetic.cpp seppia_engine_cuda)
+    seppia_add_test(l1 model_batch_parity tests/l1/model_batch_parity.cpp seppia_engine_cuda)
   endif()
 endif()

@@ -11,6 +11,7 @@
 namespace seppia::kernels::dense {
 
 inline constexpr int k_max_decode_m = 8;
+inline constexpr int k_max_batched_decode_m = 64;
 inline constexpr int k_max_mix_blocks = 5;
 inline constexpr int k_max_mix_queries = 4;
 inline constexpr int k_max_gates = 3;
@@ -65,7 +66,10 @@ constexpr bool q8_1_needs_sum(weights::DenseFormat fmt) noexcept {
     return fmt == weights::DenseFormat::q4_k || fmt == weights::DenseFormat::q5_k;
 }
 
+void ensure_q8_scratch(Stream stream);
+
 Q8Scratch q8_1_scratch();
+Q8Scratch q8_1_scratch(Stream stream);
 
 bool can_prepare_q8_1(const weights::Dense& w, int m) noexcept;
 

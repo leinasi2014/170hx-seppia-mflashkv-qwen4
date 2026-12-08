@@ -44,6 +44,41 @@ int Config::effective_ring_slots(int max_ctx_tokens) const noexcept {
     return base;
 }
 
+int Config::effective_ring_slots(int max_ctx_tokens, int num_slots) const noexcept {
+    const int single = effective_ring_slots(max_ctx_tokens);
+    if (num_slots <= 1) return single;
+    const int cap =
+        (sliding_window > 0) ? std::min(sliding_window, k_multi_slot_max_ring) : k_multi_slot_max_ring;
+    const int base = std::min(std::max(max_ctx_tokens, block_size), single);
+    return std::max(block_size, std::min(base, cap));
+}
+
+std::size_t per_slot_kv_ring_bytes(const Config& cfg, int max_ctx_tokens, int num_slots) noexcept {
+    const int ring_slots = cfg.effective_ring_slots(max_ctx_tokens, num_slots);
+    const std::size_t layer_kv_bytes = static_cast<std::size_t>(ring_slots) *
+                                       static_cast<std::size_t>(cfg.kv_dim()) * sizeof(uint16_t);
+    return static_cast<std::size_t>(cfg.num_layers) * 2u * layer_kv_bytes;
+}
+
+std::size_t per_slot_state_bytes(const Config& cfg, int max_ctx_tokens, int num_slots,
+                                 bool embed_on_host) noexcept {
+    const std::size_t kv_bytes = per_slot_kv_ring_bytes(cfg, max_ctx_tokens, num_slots);
+    const std::size_t kv_aligned = align_slot_bytes(kv_bytes);
+    const std::size_t ckpt_aligned = align_slot_bytes(kv_bytes);
+    const std::size_t params_aligned = align_slot_bytes(sizeof(DeviceParams));
+    const std::size_t commit_taps_bytes = static_cast<std::size_t>(cfg.block_size) *
+                                          static_cast<std::size_t>(cfg.num_taps()) *
+                                          static_cast<std::size_t>(cfg.hidden_size) *
+                                          sizeof(uint16_t);
+    const std::size_t commit_taps_aligned = align_slot_bytes(commit_taps_bytes);
+    const std::size_t embed_bytes =
+        embed_on_host ? (static_cast<std::size_t>(cfg.block_size) *
+                         static_cast<std::size_t>(cfg.hidden_size) * sizeof(uint16_t))
+                      : 0u;
+    const std::size_t embed_aligned = align_slot_bytes(embed_bytes);
+    return kv_aligned + ckpt_aligned + params_aligned + commit_taps_aligned + embed_aligned;
+}
+
 void Config::validate() const {
     SEPPIA_CHECK(hidden_size > 0 && (hidden_size % 8) == 0,
                  "dflash2: hidden_size must be positive and divisible by 8");

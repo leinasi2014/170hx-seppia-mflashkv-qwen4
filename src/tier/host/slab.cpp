@@ -91,6 +91,8 @@ std::optional<SlabAllocation> Slab::alloc(Entry& entry, std::size_t payload_byte
     });
     slots_.push_back(Slot{id, *gap, need_bytes, ++clock_, meta});
     used_bytes_ += need_bytes;
+    bytes_written_ += static_cast<uint64_t>(payload_bytes);
+    ++park_ops_;
     return SlabAllocation{id, *gap, payload_bytes, need_bytes, std::move(meta)};
 }
 
@@ -174,13 +176,24 @@ void Slab::touch(uint64_t id) {
     for (Slot& s : slots_) {
         if (s.id == id) {
             s.last_used_tick = ++clock_;
+            bytes_read_ += static_cast<uint64_t>(s.meta ? s.meta->payload_bytes : 0);
+            ++restore_ops_;
             return;
         }
     }
 }
 
 Usage Slab::usage() const noexcept {
-    return Usage{static_cast<int>(slots_.size()), used_bytes_, budget_bytes_};
+    return Usage{
+        static_cast<int>(slots_.size()),
+        used_bytes_,
+        budget_bytes_,
+        bytes_written_,
+        bytes_read_,
+        park_ops_,
+        restore_ops_,
+        skipped_parks_,
+    };
 }
 
 }  // namespace seppia::tier

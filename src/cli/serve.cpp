@@ -184,6 +184,11 @@ int serve(int argc, char** argv) {
         const auto t_start = std::chrono::steady_clock::now();
         const text::ChatFormat fmt = text::ChatFormat::load(options.model_path);
         std::unique_ptr<Engine> engine = open_engine(options);
+        if (engine->max_batch() > 1) {
+            log::info("serve: continuous batching max_batch=" +
+                      std::to_string(engine->max_batch()) +
+                      " max_queue=" + std::to_string(max_queue));
+        }
 
         serve::ServerOptions srv_opts;
         srv_opts.max_queue = max_queue;

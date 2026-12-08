@@ -15,7 +15,7 @@
 
 namespace seppia::model {
 
-inline constexpr std::size_t k_max_graph_entries = 4;
+inline constexpr std::size_t k_max_graph_entries = 16;
 inline constexpr std::size_t k_max_warm_shapes = 16;
 inline constexpr int k_auto_max_tokens = 16384;
 
@@ -103,11 +103,16 @@ struct GraphCache {
   }
 
   GraphCacheEntry<Key, Payload>& insert(const Key& key, cudaGraphExec_t exec, Payload payload = {}) {
-    if (entries.size() >= MaxEntries) {
-      auto victim = std::min_element(entries.begin(), entries.end(),
-                                     [](const auto& a, const auto& b) { return a.last_use < b.last_use; });
-      if (victim->exec) cudaGraphExecDestroy(victim->exec);
-      entries.erase(victim);
+    if constexpr (MaxEntries > 0) {
+      if (entries.size() >= MaxEntries) {
+        auto victim = std::min_element(entries.begin(), entries.end(),
+                                       [](const auto& a, const auto& b) { return a.last_use < b.last_use; });
+        if (victim->exec) {
+          perf::state().note("graph_cache_evict", "CUDA graph cache evicted LRU entry");
+          cudaGraphExecDestroy(victim->exec);
+        }
+        entries.erase(victim);
+      }
     }
     entries.push_back(GraphCacheEntry<Key, Payload>{key, exec, std::move(payload), ++clock});
     return entries.back();

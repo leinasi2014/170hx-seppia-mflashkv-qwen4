@@ -329,7 +329,11 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
               "                        vision={" + join_names(gpu::k_vision_format_names) + "}",
               &f.quant);
     ap.option("--ctx", "N|auto", "maximum context tokens or 'auto'", &f.ctx);
+    ap.option("--max-batch", "N", "maximum concurrent batch slots [1, 8] (default: 1)", &f.max_batch);
     ap.option("--prefill-chunk", "N", "prompt tokens per prefill chunk", &f.prefill_chunk);
+    ap.option("--prefill-slice", "N",
+              "prompt tokens per reentrant prefill slice (>= 256, default: 4096)",
+              &f.prefill_slice);
     ap.option("--drafter", "{" + join_names(draft::k_kind_names) + "}", "speculative drafter kind",
               &f.drafter, enum_choices(draft::k_kind_names));
     ap.flag("--spec", "shorthand for --drafter dspark", &f.spec);
@@ -359,7 +363,11 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.option("--kv-host-budget", "SIZE|auto|off", "pinned host-RAM KV parking budget", &f.kv_host_budget);
     ap.option("--kv-disk-dir", "DIR", "NVMe disk KV parking directory", &f.kv_disk_dir);
     ap.option("--kv-disk-budget", "SIZE", "NVMe disk KV parking budget", &f.kv_disk_budget);
-    ap.option("--min-park-tokens", "N", "minimum prompt length for KV parking (default: 256)", &f.min_park_tokens);
+    ap.option("--min-park-tokens", "N", "minimum prompt length for KV parking (default: 4096)",
+              &f.min_park_tokens);
+    ap.option("--min-park-delta-tokens", "N",
+              "minimum token extension before rewriting disk KV snapshot (default: 4096)",
+              &f.min_park_delta_tokens);
     ap.option("--qcache-dir", "DIR", "on-disk quantized dense weight cache directory", &f.qcache_dir);
     ap.flag("--no-qcache", "disable on-disk quantized dense weight cache", &f.no_qcache);
     ap.flag("--no-cuda-graphs", "disable CUDA graph capture and replay", &f.no_cuda_graphs);
@@ -407,7 +415,9 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
         }
     }
     if (ap.given("--ctx")) opt.overrides.ctx = parse_ctx_limit(f.ctx);
+    if (ap.given("--max-batch")) opt.max_batch = f.max_batch;
     if (ap.given("--prefill-chunk")) opt.overrides.prefill_chunk_tokens = f.prefill_chunk;
+    if (ap.given("--prefill-slice")) opt.prefill_slice_tokens = f.prefill_slice;
     if (ap.given("--drafter")) {
         opt.overrides.drafter = parse::named("--drafter", f.drafter, draft::k_kind_names);
     } else if (f.spec) {
@@ -443,6 +453,9 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f) {
     if (ap.given("--kv-disk-dir")) opt.tier.disk_dir = f.kv_disk_dir;
     if (ap.given("--kv-disk-budget")) opt.tier.disk_budget_bytes = parse::bytes("--kv-disk-budget", f.kv_disk_budget);
     if (ap.given("--min-park-tokens")) opt.tier.min_park_tokens = f.min_park_tokens;
+    if (ap.given("--min-park-delta-tokens")) {
+        opt.tier.min_park_delta_tokens = f.min_park_delta_tokens;
+    }
     if (f.no_cuda_graphs) opt.use_cuda_graphs = false;
     if (ap.given("--device")) opt.device_index = f.device;
     if (ap.given("--devices")) opt.devices = parse_device_list("--devices", f.devices);

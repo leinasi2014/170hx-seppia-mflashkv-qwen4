@@ -8,6 +8,8 @@
 
 namespace seppia {
 
+inline constexpr int k_min_prefill_slice_tokens = 256;
+
 struct ResolvedOptions {
     Options options{};
     gpu::Profile profile{};

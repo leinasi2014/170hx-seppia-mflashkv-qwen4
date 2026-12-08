@@ -39,6 +39,31 @@ struct Shape {
 static_assert(std::is_trivially_copyable_v<Shape>);
 static_assert(!std::is_polymorphic_v<Shape>);
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
+struct alignas(32) BatchSlotPointers {
+    float* conv_state = nullptr;
+    float* rec_state = nullptr;
+    float* conv_snap = nullptr;
+};
+
+struct alignas(32) BatchLaneControl {
+    int32_t phys_slot = 0;
+    int32_t active = 0;
+    int32_t m_valid = 0;
+    int32_t accepted_idx = -1;
+};
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+static_assert(std::is_trivially_copyable_v<BatchSlotPointers>);
+static_assert(!std::is_polymorphic_v<BatchSlotPointers>);
+static_assert(std::is_trivially_copyable_v<BatchLaneControl>);
+static_assert(!std::is_polymorphic_v<BatchLaneControl>);
+
 void conv1d_silu(const __nv_bfloat16* x, const float* weight, const float* state_in,
                  float* state_out, __nv_bfloat16* out, int tokens, int channels, int conv_k,
                  cudaStream_t stream, float* state_snapshots = nullptr, int commit_tokens = -1);
@@ -46,6 +71,22 @@ void conv1d_silu(const __nv_bfloat16* x, const float* weight, const float* state
 void conv1d_silu(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* state_in,
                  float* state_out, __nv_bfloat16* out, int tokens, int channels, int conv_k,
                  cudaStream_t stream, float* state_snapshots = nullptr, int commit_tokens = -1);
+
+void conv1d_silu_batched(const __nv_bfloat16* x, const float* weight,
+                         const BatchSlotPointers* slots_dev, const BatchLaneControl* lanes_dev,
+                         __nv_bfloat16* out, int b_bucket, int m_stride, int channels, int conv_k,
+                         cudaStream_t stream, bool save_snapshots = true,
+                         bool update_state = true);
+
+void conv1d_silu_batched(const __nv_bfloat16* x, const __nv_bfloat16* weight,
+                         const BatchSlotPointers* slots_dev, const BatchLaneControl* lanes_dev,
+                         __nv_bfloat16* out, int b_bucket, int m_stride, int channels, int conv_k,
+                         cudaStream_t stream, bool save_snapshots = true,
+                         bool update_state = true);
+
+void conv1d_commit_batched(const BatchSlotPointers* slots_dev, const BatchLaneControl* lanes_dev,
+                           int b_bucket, int m_stride, int channels, int conv_k,
+                           cudaStream_t stream, const int32_t* accepted_idx_dev = nullptr);
 
 void compute_gates(const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log,
                    const float* dt_bias, int tokens, int v_heads, float* g_out, float* beta_out,
@@ -98,6 +139,90 @@ static_assert(!std::is_polymorphic_v<ReplayCommitParams>);
 
 void commit_replay_ssm(const ReplayCommitParams& params, int commit_len,
                        const int32_t* commit_len_dev, cudaStream_t stream);
+
+void recurrent_step_batched(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
+                            const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
+                            const float* g, const float* beta, const BatchSlotPointers* slots_dev,
+                            const BatchLaneControl* lanes_dev, float* out, int b_bucket,
+                            int m_stride, cudaStream_t stream, bool update_state = true);
+
+void recurrent_step_batched(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
+                            const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
+                            const float* g, const float* beta, const BatchSlotPointers* slots_dev,
+                            const BatchLaneControl* lanes_dev, __nv_bfloat16* out, int b_bucket,
+                            int m_stride, cudaStream_t stream, bool update_state = true);
+
+void recurrent_step_batched(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
+                            const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
+                            const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log,
+                            const float* dt_bias, bool a_is_neg_exp,
+                            const BatchSlotPointers* slots_dev, const BatchLaneControl* lanes_dev,
+                            float* out, int b_bucket, int m_stride, cudaStream_t stream,
+                            bool update_state = true, int ba_stride = 0);
+
+void recurrent_step_batched(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
+                            const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
+                            const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log,
+                            const float* dt_bias, bool a_is_neg_exp,
+                            const BatchSlotPointers* slots_dev, const BatchLaneControl* lanes_dev,
+                            __nv_bfloat16* out, int b_bucket, int m_stride, cudaStream_t stream,
+                            bool update_state = true, int ba_stride = 0);
+
+void recurrent_step_fused_batched(const Shape& shape, const __nv_bfloat16* q,
+                                  const __nv_bfloat16* k, const __nv_bfloat16* v, int q_stride,
+                                  int k_stride, int v_stride, const __nv_bfloat16* a,
+                                  const __nv_bfloat16* b, const float* a_log, const float* dt_bias,
+                                  bool a_is_neg_exp, const BatchSlotPointers* slots_dev,
+                                  const BatchLaneControl* lanes_dev, float* out, int b_bucket,
+                                  int m_stride, cudaStream_t stream, bool update_state = true,
+                                  int ba_stride = 0);
+
+void recurrent_step_fused_batched(const Shape& shape, const __nv_bfloat16* q,
+                                  const __nv_bfloat16* k, const __nv_bfloat16* v, int q_stride,
+                                  int k_stride, int v_stride, const __nv_bfloat16* a,
+                                  const __nv_bfloat16* b, const float* a_log, const float* dt_bias,
+                                  bool a_is_neg_exp, const BatchSlotPointers* slots_dev,
+                                  const BatchLaneControl* lanes_dev, __nv_bfloat16* out,
+                                  int b_bucket, int m_stride, cudaStream_t stream,
+                                  bool update_state = true, int ba_stride = 0);
+
+struct BatchReplayCommitParams {
+    Shape shape;
+    int num_layers = 0;
+    int b_bucket = 0;
+    int m_stride = 0;
+    int ba_stride = 0;
+    bool a_is_neg_exp = false;
+    bool commit_conv_snap = false;
+    const BatchSlotPointers* const* slots_dev = nullptr;
+    const BatchLaneControl* lanes_dev = nullptr;
+    const int32_t* accepted_idx_dev = nullptr;
+    const __nv_bfloat16* const* conv_out_dev = nullptr;
+    const __nv_bfloat16* const* a_dev = nullptr;
+    const __nv_bfloat16* const* b_dev = nullptr;
+    const float* const* a_log_dev = nullptr;
+    const float* const* dt_bias_dev = nullptr;
+    const int32_t* ba_stride_dev = nullptr;
+};
+
+static_assert(std::is_trivially_copyable_v<BatchReplayCommitParams>);
+static_assert(!std::is_polymorphic_v<BatchReplayCommitParams>);
+
+void commit_replay_batched(const Shape& shape, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                           int k_stride, int v_stride, const float* g, const float* beta,
+                           const BatchSlotPointers* slots_dev, const BatchLaneControl* lanes_dev,
+                           int b_bucket, int m_stride, cudaStream_t stream,
+                           const int32_t* accepted_idx_dev = nullptr);
+
+void commit_replay_batched(const Shape& shape, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                           int k_stride, int v_stride, const __nv_bfloat16* a,
+                           const __nv_bfloat16* b, const float* a_log, const float* dt_bias,
+                           bool a_is_neg_exp, const BatchSlotPointers* slots_dev,
+                           const BatchLaneControl* lanes_dev, int b_bucket, int m_stride,
+                           cudaStream_t stream, const int32_t* accepted_idx_dev = nullptr,
+                           int ba_stride = 0);
+
+void commit_replay_batched(const BatchReplayCommitParams& params, cudaStream_t stream);
 
 void prefill(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
              const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride, const float* g,

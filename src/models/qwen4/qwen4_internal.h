@@ -175,17 +175,35 @@ struct alignas(64) InputStageSlot {
 static_assert(std::is_trivially_copyable_v<InputStageSlot>);
 static_assert(sizeof(InputStageSlot) == 64);
 
+struct alignas(64) BatchInputStageSlot {
+    kernels::attn::AttnLaneControl attn_lanes[kernels_q4::k_max_batch]{};
+    kernels::gdn::BatchLaneControl gdn_lanes[kernels_q4::k_max_batch]{};
+    kernels_q4::Qwen4BatchLaneDesc q4_lanes[kernels_q4::k_max_batch]{};
+    kernels_q4::PenaltyParams pen_params[kernels_q4::k_max_batch]{};
+    int32_t tokens[kernels_q4::k_hc_int8_max_m]{};
+};
+static_assert(std::is_trivially_copyable_v<BatchInputStageSlot>);
+
+struct alignas(64) BatchCommitStageSlot {
+    kernels::gdn::BatchLaneControl gdn_lanes[kernels_q4::k_max_batch]{};
+    kernels_q4::Qwen4BatchLaneDesc q4_lanes[kernels_q4::k_max_batch]{};
+    int32_t tokens[kernels_q4::k_hc_int8_max_m]{};
+};
+static_assert(std::is_trivially_copyable_v<BatchCommitStageSlot>);
+
 struct GraphKey {
     int m = 1;
     int part = 0;
+    int qsa_block_bucket = 0;
+    uint8_t b_bucket = 1;
     bool snapshots = false;
     bool sparse_qsa = false;
-    int qsa_block_bucket = 0;
     bool operator==(const GraphKey&) const noexcept = default;
 };
 
-inline constexpr std::size_t gdn_ver_ba_a_offset(int v_heads) noexcept {
-    return (static_cast<std::size_t>(k_max_decode_m) * static_cast<std::size_t>(v_heads) + 7u) &
+inline constexpr std::size_t gdn_ver_ba_a_offset(int v_heads,
+                                                 int max_rows = k_max_decode_m) noexcept {
+    return (static_cast<std::size_t>(max_rows) * static_cast<std::size_t>(v_heads) + 7u) &
            ~std::size_t{7u};
 }
 
@@ -193,6 +211,39 @@ inline constexpr int sealed_blocks_at(int pos) noexcept {
     return std::max(kv::k_seal_sink_tokens, pos - kv::k_seal_distance_tokens) /
            kv::k_seal_block_tokens;
 }
+
+struct StageSlotState {
+    void* kv_k[kv::k_max_full_visits]{};
+    void* kv_v[kv::k_max_full_visits]{};
+    void* kv_aux[kv::k_max_full_visits]{};
+    void* kv_k_sink[kv::k_max_full_visits]{};
+    void* kv_v_sink[kv::k_max_full_visits]{};
+    void* kv_k_win[kv::k_max_full_visits]{};
+    void* kv_v_win[kv::k_max_full_visits]{};
+
+    float* qsa_k_tail[kv::k_max_full_visits]{};
+    float* qsa_k_tail_snap[kv::k_max_full_visits]{};
+    uint8_t* qsa_k_pool[kv::k_max_full_visits]{};
+
+    std::vector<float*> gdn_conv;
+    std::vector<float*> gdn_rec;
+    std::vector<float*> gdn_conv_snap;
+    std::byte* gdn_base = nullptr;
+    std::size_t gdn_bytes = 0;
+
+    float* ple_conv = nullptr;
+    float* ple_conv_snap = nullptr;
+    std::size_t ple_bytes = 0;
+
+    void* ckpt_base = nullptr;
+    void* ckpt_gdn = nullptr;
+    void* ckpt_ple = nullptr;
+    void* ckpt_qsa_tail = nullptr;
+    std::vector<void*> ckpt_k_sink;
+    std::vector<void*> ckpt_v_sink;
+    std::vector<void*> ckpt_k_win;
+    std::vector<void*> ckpt_v_win;
+};
 
 struct StageState {
     int stage_idx = 0;
@@ -206,13 +257,16 @@ struct StageState {
     cuda::OwnedStream aux_stream;
     mutable cuda::Event aux_fork_event;
     mutable cuda::Event aux_join_event;
-    std::unique_ptr<model::GraphCache<GraphKey, std::monostate, 96>> graphs;
+    std::unique_ptr<model::GraphCache<GraphKey, std::monostate, 160>> graphs;
 
     cuda::Arena kv_arena;
     cuda::Arena qsa_arena;
     cuda::Arena gdn_arena;
     cuda::Arena snap_arena;
     cuda::Arena ple_state_arena;
+    cuda::Arena slot_tables_arena;
+
+    std::vector<StageSlotState> slots;
 
     void* kv_k[kv::k_max_full_visits]{};
     void* kv_v[kv::k_max_full_visits]{};
@@ -232,8 +286,18 @@ struct StageState {
     std::vector<__nv_bfloat16*> gdn_ver_conv_out;
     std::vector<__nv_bfloat16*> gdn_ver_ba;
     kernels::gdn::ReplayCommitParams gdn_replay_params{};
+    kernels::gdn::BatchReplayCommitParams gdn_batch_replay_params{};
     kernels_q4::SnapCopyDesc* d_snap_copy_descs = nullptr;
+    kernels_q4::SnapCopyDesc* d_batch_snap_descs = nullptr;
     int snap_copy_count = 0;
+
+    kernels::attn::AttnSlotPointers* d_attn_slots[kv::k_max_full_visits]{};
+    std::vector<kernels::gdn::BatchSlotPointers*> d_gdn_slots;
+    const kernels::gdn::BatchSlotPointers* const* d_gdn_slots_table = nullptr;
+    std::vector<float**> d_gdn_conv_states;
+    std::vector<float**> d_gdn_conv_snaps;
+    float** d_ple_conv_states = nullptr;
+    float** d_ple_conv_snaps = nullptr;
 
     float* ple_conv = nullptr;
     float* ple_conv_snap = nullptr;
@@ -244,6 +308,13 @@ struct StageState {
     std::array<bool, 2> ple_host_in_flight = {false, false};
     bool ple_dev_in_use = false;
     cuda::DeviceBuffer ple_dev_raw;
+
+    cuda::Event prefill_ple_ready_event;
+    cuda::Event prefill_ple_consumed_event;
+    std::array<cuda::Event, 2> prefill_ple_host_done;
+    std::array<bool, 2> prefill_ple_host_in_flight = {false, false};
+    bool prefill_ple_dev_in_use = false;
+    cuda::DeviceBuffer prefill_ple_dev_raw;
 
     cuda::Arena checkpoint_arena;
     void* ckpt_gdn = nullptr;
@@ -260,6 +331,12 @@ struct StageState {
     cuda::Arena fixed_io_arena;
     std::array<cuda::Event, k_input_stage_slots> input_h2d_done;
     std::array<bool, k_input_stage_slots> input_h2d_in_flight{};
+    std::array<cuda::Event, k_input_stage_slots> batch_input_h2d_done;
+    std::array<bool, k_input_stage_slots> batch_input_h2d_in_flight{};
+    std::array<cuda::Event, k_input_stage_slots> batch_commit_h2d_done;
+    std::array<bool, k_input_stage_slots> batch_commit_h2d_in_flight{};
+    BatchInputStageSlot* dev_batch_input = nullptr;
+    BatchCommitStageSlot* dev_batch_commit = nullptr;
     int32_t* dev_tokens = nullptr;
     int64_t* dev_pos = nullptr;
     __nv_bfloat16* dev_embed_stage = nullptr;
@@ -294,6 +371,100 @@ struct DecodeSegment {
     bool last = false;
 };
 
+struct EncodedPromptImage {
+    int begin = 0;
+    int end = 0;
+    cuda::DeviceBuffer emb;
+};
+
+struct SlotPrefillState {
+    bool active = false;
+    std::vector<int32_t> tokens;
+    std::vector<int32_t> sanitized_tokens;
+    std::vector<int32_t> mrope_thw;
+    std::vector<EncodedPromptImage> encoded_imgs;
+    bool has_images = false;
+    int start_pos = 0;
+    int cursor = 0;
+    bool record_taps = false;
+    draft::Drafter* drafter = nullptr;
+
+    void clear() noexcept {
+        active = false;
+        tokens.clear();
+        sanitized_tokens.clear();
+        mrope_thw.clear();
+        encoded_imgs.clear();
+        has_images = false;
+        start_pos = 0;
+        cursor = 0;
+        record_taps = false;
+        drafter = nullptr;
+    }
+};
+
+struct SlotDecodeState {
+    bool active = false;
+    bool finished = true;
+    int max_new_tokens = 0;
+    int generated = 0;
+    bool greedy = true;
+    kernels::head::SamplingParams samp{};
+    kernels::head::PenaltyParams pen{};
+    kernels::head::SamplerRng rng{};
+    std::vector<int32_t> stop_ids;
+    draft::Drafter* drafter = nullptr;
+    bool use_spec = false;
+    bool drafter_synced = true;
+    bool has_pending_proposal = false;
+    draft::Proposal pending_prop{};
+    int32_t pending_anchor = 0;
+    int pending_draft_count = 0;
+    std::array<int32_t, k_max_decode_m> pending_tokens{};
+
+    void clear() noexcept {
+        active = false;
+        finished = true;
+        max_new_tokens = 0;
+        generated = 0;
+        greedy = true;
+        samp = {};
+        pen = {};
+        rng = {};
+        stop_ids.clear();
+        drafter = nullptr;
+        use_spec = false;
+        drafter_synced = true;
+        has_pending_proposal = false;
+        pending_prop = {};
+        pending_anchor = 0;
+        pending_draft_count = 0;
+        pending_tokens.fill(0);
+    }
+};
+
+struct SlotState {
+    float* ckpt_logits = nullptr;
+    CheckpointMeta* ckpt_meta = nullptr;
+    float* first_logits_dev = nullptr;
+    uint32_t* dev_penalty_state = nullptr;
+    std::vector<int32_t> token_history;
+    std::vector<int32_t> ckpt_token_history;
+    std::array<int32_t, 2> prev_tokens{0, 0};
+    int prev_tokens_len = 0;
+    std::array<int32_t, 2> ckpt_prev_tokens{0, 0};
+    int ckpt_prev_tokens_len = 0;
+    int cur_pos = 0;
+    int sealed_blocks = kv::k_seal_sink_tokens / kv::k_seal_block_tokens;
+    int ckpt_pos = 0;
+    int64_t rope_pos_delta = 0;
+    int64_t ckpt_rope_pos_delta = 0;
+    bool ckpt_meta_dirty = false;
+    bool has_first_logits = false;
+    SlotPrefillState prefill;
+    SlotDecodeState decode;
+};
+
 struct State {
     kv::Format kv_fmt = kv::Format::fp8;
     int max_ctx = 0;
@@ -302,14 +473,19 @@ struct State {
     int num_gdn = 0;
     int head_stage_idx = 0;
     bool has_ple = false;
+    int num_slots = 1;
+    int dummy_slot = 1;
+    int max_decode_rows = k_max_decode_m;
 
     std::vector<StageState> stages;
+    std::vector<SlotState> slots;
 
     float* ckpt_logits = nullptr;
     CheckpointMeta* ckpt_meta = nullptr;
 
     __nv_bfloat16* dev_hc_mid = nullptr;
     float* dev_logits = nullptr;
+    float* prefill_dev_logits = nullptr;
     int32_t* dev_argmax = nullptr;
     kernels::head::AcceptResult* dev_accept = nullptr;
     void* head_scratch = nullptr;
@@ -333,6 +509,11 @@ struct State {
     bool ple_pretouch_checked = false;
     bool ple_pretouch_enabled = true;
 
+    std::array<cuda::PinnedHost, 2> prefill_ple_ring;
+    int prefill_ple_ring_slot = 0;
+    int prefill_ple_max_stage_tokens = 0;
+    std::vector<int32_t> prefill_ple_row_ids;
+
     struct PlePretouchWorker {
         std::thread thread;
         std::mutex mu;
@@ -355,6 +536,10 @@ struct State {
     cuda::PinnedHost io_pinned;
     InputStageSlot* host_input_ring_pinned = nullptr;
     int input_ring_slot = 0;
+    BatchInputStageSlot* host_batch_input_ring_pinned = nullptr;
+    int batch_input_ring_slot = 0;
+    BatchCommitStageSlot* host_batch_commit_ring_pinned = nullptr;
+    int batch_commit_ring_slot = 0;
     int32_t* host_out_token_pinned = nullptr;
     kernels::head::AcceptResult* host_accept_pinned = nullptr;
     int32_t* host_draft_count_pinned = nullptr;
@@ -506,6 +691,34 @@ class Qwen4Runtime final : public ModelRuntime {
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
 
+    bool supports_continuous_batch() const noexcept override;
+    int num_slots() const noexcept override { return num_slots_; }
+    std::size_t multi_slot_overhead_bytes(int slots) const noexcept override;
+
+    void reset_slot(int slot) override;
+    void save_slot_checkpoint(int slot) override;
+    void restore_slot_checkpoint(int slot) override;
+    void clone_slot_checkpoint(int src_slot, int dst_slot, int prefix_tokens) override;
+    void clone_slot_live(int src_slot, int dst_slot, int prefix_tokens) override;
+    std::vector<ConstDeviceSpan> slot_checkpoint_read_spans(int slot,
+                                                            int prefix_tokens) const override;
+    std::vector<DeviceSpan> slot_checkpoint_write_spans(int slot, int prefix_tokens) override;
+    void adopt_slot_checkpoint(int slot, int prefix_tokens) override;
+    const float* slot_checkpoint_logits_dev(int slot) const override;
+
+    void begin_slot_prefill(int slot, const PrefillRequest& req,
+                            draft::Drafter* drafter = nullptr) override;
+    PrefillSliceStatus advance_slot_prefill(int slot, int max_slice_tokens,
+                                            CancelToken cancel = {}) override;
+    SlotStepResult begin_slot_decode(int slot, int max_new_tokens, const Sampling& sampling,
+                                     std::span<const int32_t> prompt_ids,
+                                     std::span<const int32_t> stop_ids,
+                                     draft::Drafter* drafter = nullptr,
+                                     CancelToken cancel = {}) override;
+    void step_decode_batch(std::span<const int> active_slots,
+                           std::span<SlotStepResult> results) override;
+    void abort_slot(int slot, draft::Drafter* drafter = nullptr) override;
+
   private:
     friend class MtpDrafter;
 
@@ -541,6 +754,9 @@ class Qwen4Runtime final : public ModelRuntime {
     bool is_tp() const noexcept { return cfg_.parallel == ParallelMode::tp; }
     void check_allreduce() const;
     void clear_graphs() noexcept;
+    void require_valid_slot(int slot, const char* fn) const;
+    void sync_slot0_to_legacy() noexcept;
+    void sync_legacy_to_slot0() noexcept;
 
     const float* next_layer_norm_w(const StageState& st, int layer_idx, int end_layer,
                                    bool fuse_head_norm) const noexcept;
@@ -553,6 +769,9 @@ class Qwen4Runtime final : public ModelRuntime {
     void allocate_stage_scratch(StageState& st);
     void allocate_scratch();
     void stage_ple_async(std::span<const int32_t> tokens, std::span<const int32_t> prev_tokens);
+    void stage_ple_prefill_async(std::span<const int32_t> tokens,
+                                 std::span<const int32_t> prev_tokens);
+    void stage_ple_batch_async(int b_bucket, int m_stride, const BatchInputStageSlot& batch_slot);
     void pretouch_ple_async(std::span<const int32_t> tokens,
                             std::span<const int32_t> prev_tokens);
     void stage_embed_if_host(std::span<const int32_t> tokens);
@@ -565,18 +784,22 @@ class Qwen4Runtime final : public ModelRuntime {
                                          bool& x_q8_ready, const StageState* st = nullptr) const;
     void run_ple_layer(nn::Ctx& c, const StageState& st, const LayerWeights& lw,
                        nn::Tensor<__nv_bfloat16> hc_state, int tokens, bool is_prefill,
-                       bool record_snapshots) const;
+                       bool record_snapshots, int b_bucket = 1, int m_stride = 1, int slot = 0,
+                       bool use_prefill_ple_buf = false) const;
     nn::Tensor<__nv_bfloat16> run_gdn_layer(nn::Ctx& c, const StageState& st,
                                             const LayerWeights& lw, int gdn_idx,
                                             nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
-                                            bool is_prefill, bool record_snapshots) const;
+                                            bool is_prefill, bool record_snapshots,
+                                            int b_bucket = 1, int m_stride = 1,
+                                            int slot = 0) const;
     nn::Tensor<__nv_bfloat16> run_qsa_layer(nn::Ctx& c, const StageState& st,
                                             const LayerWeights& lw, int full_idx,
                                             nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
                                             int pos0, const int64_t* pos_dev,
                                             const int32_t* mrope_thw, bool is_prefill,
                                             bool sparse_qsa, bool record_snapshots,
-                                            int qsa_block_bucket = 0) const;
+                                            int qsa_block_bucket = 0, int b_bucket = 1,
+                                            int m_stride = 1, int slot = 0) const;
     void run_moe_and_combine(nn::Ctx& c, const StageState& st, const LayerWeights& lw,
                              nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
                              nn::Tensor<__nv_bfloat16> hc_state, const float* inject_w,
@@ -588,18 +811,26 @@ class Qwen4Runtime final : public ModelRuntime {
                    bool& hc_norm_valid, bool& hc_q8_valid, const float* next_norm_w,
                    bool want_next_hc_q8, int pos0, const int64_t* pos_dev,
                    const int32_t* mrope_thw, bool is_prefill, bool sparse_qsa,
-                   bool record_snapshots, uint16_t* taps_out, int qsa_block_bucket = 0) const;
+                   bool record_snapshots, uint16_t* taps_out, int qsa_block_bucket = 0,
+                   int b_bucket = 1, int m_stride = 1, int slot = 0,
+                   bool use_prefill_ple_buf = false) const;
 
     void emit_decode_segment(nn::Ctx& c, const StageState& st, const DecodeSegment& seg, int m,
-                             bool record_snapshots, bool sparse_qsa,
-                             int qsa_block_bucket = 0) const;
+                             bool record_snapshots, bool sparse_qsa, int qsa_block_bucket = 0,
+                             int b_bucket = 1) const;
     void run_decode_segment(StageState& st, int seg_index, const DecodeSegment& seg, int m,
                             bool use_graph, bool record_snapshots, bool sparse_qsa,
-                            int qsa_block_bucket, bool& graph_ok, const char*& graph_err);
+                            int qsa_block_bucket, bool& graph_ok, const char*& graph_err,
+                            int b_bucket = 1);
     void transfer_hc(int from_stage, int rows);
     const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots);
+    const float* run_decode_batch_impl(int b_bucket, int m_stride,
+                                       const BatchInputStageSlot& batch_slot, bool allow_graph,
+                                       bool record_snapshots, int max_end_pos, bool& out_graph_ok,
+                                       const char*& out_graph_err);
     void commit_verify_to(int accepted_idx);
     void seal_committed_blocks(int committed_pos);
+    void seal_slot_committed_blocks(int slot, int committed_pos);
 
     RuntimeConfig cfg_{};
     ModelConfig model_{};
@@ -620,6 +851,7 @@ class Qwen4Runtime final : public ModelRuntime {
     cuda::AllReduce2 ar_;
     TpWorker tp_worker_;
     bool graphs_enabled_ = true;
+    int num_slots_ = 1;
 };
 
-}  // namespace seppia::models::qwen4
+}

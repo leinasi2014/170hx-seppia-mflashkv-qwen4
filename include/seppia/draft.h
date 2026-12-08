@@ -6,11 +6,13 @@
 #include "seppia/weights.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -106,6 +108,105 @@ class Drafter {
     virtual std::vector<DeviceSpan> checkpoint_write_spans() = 0;
     virtual std::span<const int32_t> context_tokens() const noexcept = 0;
     virtual void adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) = 0;
+
+    virtual bool supports_multi_slot() const noexcept { return false; }
+    virtual int num_slots() const noexcept { return 1; }
+
+    virtual void configure_slots(int slots, Stream stream) {
+        (void)stream;
+        if (slots != 1) {
+            throw std::runtime_error("drafter does not support multi-slot batching");
+        }
+    }
+
+    virtual std::size_t extra_slot_vram_bytes(int max_ctx_tokens) const noexcept {
+        (void)max_ctx_tokens;
+        return 0;
+    }
+
+    virtual Proposal proposal_buffers_slot(int slot) const {
+        require_single_slot(slot, "draft::Drafter::proposal_buffers_slot: slot out of range");
+        return proposal_buffers();
+    }
+
+    virtual void reset_slot(int slot, Stream stream) {
+        require_single_slot(slot, "draft::Drafter::reset_slot: slot out of range");
+        reset(stream);
+    }
+
+    virtual void note_prompt_slot(int slot, std::span<const int32_t> tokens,
+                                  const uint16_t* taps_bf16_dev, int start_token_pos,
+                                  Stream stream) {
+        require_single_slot(slot, "draft::Drafter::note_prompt_slot: slot out of range");
+        note_prompt(tokens, taps_bf16_dev, start_token_pos, stream);
+    }
+
+    virtual Proposal propose_slot(int slot, int32_t anchor_token, int token_pos, float temperature,
+                                  uint64_t seed, Stream stream) {
+        require_single_slot(slot, "draft::Drafter::propose_slot: slot out of range");
+        return propose(anchor_token, token_pos, temperature, seed, stream);
+    }
+
+    virtual Proposal advance_slot(int slot, std::span<const int32_t> verified_tokens,
+                                  const int32_t* verified_tokens_dev,
+                                  const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
+                                  float temperature, uint64_t seed, Stream stream) {
+        require_single_slot(slot, "draft::Drafter::advance_slot: slot out of range");
+        return advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
+                       first_verified_pos, temperature, seed, stream);
+    }
+
+    virtual void finish_round_slot(int slot, std::span<const int32_t> accepted_tokens,
+                                   const int32_t* accepted_tokens_dev,
+                                   const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
+                                   Stream stream) {
+        require_single_slot(slot, "draft::Drafter::finish_round_slot: slot out of range");
+        finish_round(accepted_tokens, accepted_tokens_dev, verified_taps_bf16_dev,
+                     first_accepted_pos, stream);
+    }
+
+    virtual void save_checkpoint_slot(int slot, Stream stream) {
+        require_single_slot(slot, "draft::Drafter::save_checkpoint_slot: slot out of range");
+        save_checkpoint(stream);
+    }
+
+    virtual void restore_checkpoint_slot(int slot, Stream stream) {
+        require_single_slot(slot, "draft::Drafter::restore_checkpoint_slot: slot out of range");
+        restore_checkpoint(stream);
+    }
+
+    virtual void clone_checkpoint_slot(int src_slot, int dst_slot, Stream stream) {
+        (void)stream;
+        if (src_slot != 0 || dst_slot != 0) {
+            throw std::runtime_error("drafter does not support multi-slot checkpoint cloning");
+        }
+    }
+
+    virtual std::vector<ConstDeviceSpan> checkpoint_read_spans_slot(int slot) const {
+        require_single_slot(slot, "draft::Drafter::checkpoint_read_spans_slot: slot out of range");
+        return checkpoint_read_spans();
+    }
+
+    virtual std::vector<DeviceSpan> checkpoint_write_spans_slot(int slot) {
+        require_single_slot(slot, "draft::Drafter::checkpoint_write_spans_slot: slot out of range");
+        return checkpoint_write_spans();
+    }
+
+    virtual std::span<const int32_t> context_tokens_slot(int slot) const {
+        require_single_slot(slot, "draft::Drafter::context_tokens_slot: slot out of range");
+        return context_tokens();
+    }
+
+    virtual void adopt_checkpoint_slot(int slot, std::span<const int32_t> ctx_tokens,
+                                       Stream stream) {
+        require_single_slot(slot, "draft::Drafter::adopt_checkpoint_slot: slot out of range");
+        adopt_checkpoint(ctx_tokens, stream);
+    }
+
+  private:
+    static void require_single_slot(int slot, const char* msg) {
+        if (slot != 0) throw std::runtime_error(msg);
+    }
 };
 
 constexpr std::string_view name_of(Kind kind) noexcept { return lookup_name(k_kind_names, kind); }
@@ -117,4 +218,4 @@ std::unique_ptr<Drafter> make(Kind kind, const Settings& settings,
                               const SharedWeights* shared_weights,
                               int max_ctx_tokens, Stream stream);
 
-}  // namespace seppia::draft
+}

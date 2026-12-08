@@ -311,7 +311,13 @@ void test_measure_linear_and_mlp() {
     const nn::Tensor<__nv_bfloat16> x{nullptr, 16, 128};
     const nn::Tensor<__nv_bfloat16> y{nullptr, 16, 64};
     lin.forward(mc, x, y);
-    SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{64 * 128 * 2 + 4096});
+    SEPPIA_TEST_EQ(mc.total_bytes(), std::size_t{16 * 64 * 4});
+
+    nn::Ctx mc_gemm = nn::Ctx::measure();
+    const nn::Tensor<__nv_bfloat16> x_pf{nullptr, 128, 128};
+    const nn::Tensor<__nv_bfloat16> y_pf{nullptr, 128, 64};
+    lin.forward(mc_gemm, x_pf, y_pf);
+    SEPPIA_TEST_EQ(mc_gemm.total_bytes(), std::size_t{64 * 128 * 2 + 4096});
   }
 
   {

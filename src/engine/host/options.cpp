@@ -196,8 +196,14 @@ Options options_from_env(Options base) {
     if (const std::string v = env::str("SEPPIA_CTX"); !v.empty()) {
         base.overrides.ctx = parse_ctx_limit(v);
     }
+    if (const std::string v = env::str("SEPPIA_MAX_BATCH"); !v.empty()) {
+        base.max_batch = parse::number<int>("SEPPIA_MAX_BATCH", v, v);
+    }
     if (const std::string v = env::str("SEPPIA_PREFILL_CHUNK"); !v.empty()) {
         base.overrides.prefill_chunk_tokens = parse::number<int>("SEPPIA_PREFILL_CHUNK", v, v);
+    }
+    if (const std::string v = env::str("SEPPIA_PREFILL_SLICE"); !v.empty()) {
+        base.prefill_slice_tokens = parse::number<int>("SEPPIA_PREFILL_SLICE", v, v);
     }
     apply_env_enum("SEPPIA_DRAFTER", base.overrides.drafter, draft::parse,
                    "must be one of none, dspark, dflash2, mtp, suffix, hybrid");
@@ -254,6 +260,9 @@ Options options_from_env(Options base) {
     if (const std::string v = env::str("SEPPIA_MIN_PARK_TOKENS"); !v.empty()) {
         base.tier.min_park_tokens = parse::number<int>("SEPPIA_MIN_PARK_TOKENS", v, v);
     }
+    if (const std::string v = env::str("SEPPIA_MIN_PARK_DELTA_TOKENS"); !v.empty()) {
+        base.tier.min_park_delta_tokens = parse::number<int>("SEPPIA_MIN_PARK_DELTA_TOKENS", v, v);
+    }
     if (!env::str("SEPPIA_CUDA_GRAPHS").empty()) {
         base.use_cuda_graphs = parse_env_bool("SEPPIA_CUDA_GRAPHS");
     }
@@ -269,6 +278,12 @@ Options options_from_env(Options base) {
 void validate_options(const Options& options) {
     if (options.device_index < 0) {
         throw std::invalid_argument("device_index must be non-negative");
+    }
+    if (options.max_batch < 1 || options.max_batch > k_max_batch_limit) {
+        throw std::invalid_argument("max_batch must be in [1, 8]");
+    }
+    if (options.prefill_slice_tokens < k_min_prefill_slice_tokens) {
+        throw std::invalid_argument("prefill_slice_tokens must be >= 256");
     }
     validate_parallel(options);
     if (options.overrides.ctx.has_value() && options.overrides.ctx->tokens <= 0) {
@@ -293,6 +308,9 @@ void validate_options(const Options& options) {
     }
     if (options.tier.min_park_tokens < 0) {
         throw std::invalid_argument("tier.min_park_tokens must be non-negative");
+    }
+    if (options.tier.min_park_delta_tokens < 0) {
+        throw std::invalid_argument("tier.min_park_delta_tokens must be non-negative");
     }
     if (options.tier.host_mode == tier::HostMode::fixed_bytes && options.tier.host_budget_bytes == 0) {
         throw std::invalid_argument("tier.host_budget_bytes must be positive for fixed_bytes mode");

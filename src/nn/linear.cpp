@@ -1,5 +1,6 @@
 #include "nn/linear.h"
 
+#include "core/host/perf.h"
 #include "kernels/norm/norm.h"
 #include "nn/nn_internal.h"
 
@@ -53,6 +54,10 @@ void run_linear(const Linear& lin, Ctx& c, const LinearCall& call) {
   auto blas_ws = !use_gemv ? c.alloc_ws(lin.blas_workspace_bytes) : Workspace{};
   const void* w_bf16 = lin.w.data;
   if (need_dequant && !c.is_measuring()) {
+    if (rows <= kernels::dense::k_max_batched_decode_m) {
+      perf::state().note("dequant_fallback",
+                         "nn::Linear fell back to BF16 dequant_rows for batched decode");
+    }
     kernels::dense::dequant_rows(lin.w, w_dequant.data, c.stream);
     w_bf16 = w_dequant.data;
   }

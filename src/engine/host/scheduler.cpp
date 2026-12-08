@@ -3,6 +3,7 @@
 #include "core/host/log.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <exception>
 #include <random>
@@ -23,7 +24,7 @@ std::string random_hex32() {
     return std::string(buf, 32);
 }
 
-}  // namespace
+}
 
 Job::Job(std::vector<int32_t>&& prompt_ids_in, int max_new_tokens_in, Sampling sampling_in,
          std::vector<PromptImage>&& images_in, std::string prompt_text_in)
@@ -105,10 +106,13 @@ Scheduler::~Scheduler() { close(); }
 
 bool Scheduler::submit(std::shared_ptr<Job> job) {
     if (!job) return false;
+    const int eff_max_batch = std::max(1, engine_.max_batch());
     {
         std::lock_guard lock(mu_);
-        const int in_flight = static_cast<int>(waiting_.size()) + (active_ != nullptr ? 1 : 0);
-        if (closed_ || in_flight >= 1 + max_queue_) return false;
+        const int running_slots =
+            (active_ != nullptr ? 1 : 0) + static_cast<int>(active_batch_.size());
+        const int in_flight = static_cast<int>(waiting_.size()) + running_slots;
+        if (closed_ || in_flight >= eff_max_batch + max_queue_) return false;
         waiting_.push_back(std::move(job));
     }
     cv_.notify_all();
@@ -128,13 +132,19 @@ void Scheduler::withdraw(const std::shared_ptr<Job>& job) {
         }
     }
     if (removed) job->finish();
+    cv_.notify_all();
 }
 
 SchedulerStats Scheduler::stats() const {
+    const int eff_max_batch = std::max(1, engine_.max_batch());
     std::lock_guard lock(mu_);
+    const int running_slots =
+        (active_ != nullptr ? 1 : 0) + static_cast<int>(active_batch_.size());
     return SchedulerStats{
         static_cast<int>(waiting_.size()),
-        active_ != nullptr,
+        running_slots > 0,
+        running_slots,
+        eff_max_batch,
         max_queue_,
     };
 }
@@ -150,12 +160,59 @@ void Scheduler::close() {
         }
         waiting_.clear();
         if (active_) active_->cancel();
+        for (auto& job : active_batch_) {
+            if (job) job->cancel();
+        }
     }
     cv_.notify_all();
     if (worker_.joinable()) worker_.join();
 }
 
+void Scheduler::remove_active_job(const std::shared_ptr<Job>& job) {
+    std::lock_guard lock(mu_);
+    auto it = std::find(active_batch_.begin(), active_batch_.end(), job);
+    if (it != active_batch_.end()) active_batch_.erase(it);
+}
+
+void Scheduler::notify_finished(const Job& job, const GenerateStats& st,
+                                std::span<const int32_t> generated) const {
+    if (on_finished_ && !job.prompt_text.empty() && st.finish == FinishReason::stop &&
+        st.drafter_synced && st.materialized_tokens > 0 &&
+        static_cast<std::size_t>(st.materialized_tokens) <= generated.size()) {
+        on_finished_(job, st,
+                     std::span<const int32_t>(generated.data(),
+                                              static_cast<std::size_t>(st.materialized_tokens)));
+    }
+}
+
+void Scheduler::emit_request_log(const Job& job, const GenerateStats& st) {
+    char fields[320];
+    if (st.max_batch > 1) {
+        std::snprintf(
+            fields, sizeof(fields),
+            "id=%s reuse=%.*s reused=%d prefilled=%d generated=%d batch=%.2f/%d prefill_s=%.3f decode_s=%.3f",
+            job.id.c_str(),
+            static_cast<int>(name_of(st.reuse).size()), name_of(st.reuse).data(),
+            st.reused_tokens, st.prompt_tokens - st.reused_tokens, st.generated_tokens,
+            st.avg_active_batch, st.max_batch, st.prefill_s, st.decode_s);
+    } else {
+        std::snprintf(
+            fields, sizeof(fields),
+            "id=%s reuse=%.*s reused=%d prefilled=%d generated=%d prefill_s=%.3f decode_s=%.3f",
+            job.id.c_str(),
+            static_cast<int>(name_of(st.reuse).size()), name_of(st.reuse).data(),
+            st.reused_tokens, st.prompt_tokens - st.reused_tokens, st.generated_tokens,
+            st.prefill_s, st.decode_s);
+    }
+    log::emit("request", fields);
+}
+
 void Scheduler::worker_loop() {
+    if (engine_.supports_continuous_batch()) {
+        run_continuous_loop();
+        return;
+    }
+
     for (;;) {
         std::shared_ptr<Job> job;
         {
@@ -167,10 +224,258 @@ void Scheduler::worker_loop() {
             active_ = job;
         }
         run_job(*job);
-        job->finish();
         {
             std::lock_guard lock(mu_);
             active_.reset();
+        }
+        job->finish();
+    }
+}
+
+void Scheduler::run_continuous_loop() {
+    std::vector<ActiveJob> active_jobs;
+    std::vector<std::shared_ptr<Job>> newly_admitted;
+    std::vector<std::shared_ptr<Job>> skipped_waiting;
+    std::vector<int> active_handles;
+    std::vector<EngineSlotStep> steps;
+    std::vector<int32_t> batch;
+
+    const auto retire_pre_step = [&](ActiveJob& aj) {
+        const bool cancelled = aj.job->is_cancelled();
+        GenerateStats st = aj.last_stats;
+        if (!aj.has_stats) {
+            st.prompt_tokens = static_cast<int>(aj.job->prompt_ids.size());
+            st.reused_tokens = aj.job->reused_tokens();
+            st.max_batch = std::max(1, engine_.max_batch());
+        }
+        st.generated_tokens = aj.emitted;
+        st.finish = cancelled ? FinishReason::cancelled : FinishReason::stop;
+        if (cancelled) {
+            st.materialized_tokens = 0;
+            st.drafter_synced = false;
+        } else if (st.materialized_tokens > aj.emitted) {
+            st.materialized_tokens = aj.emitted;
+        }
+        engine_.release_request(aj.slot_handle, cancelled);
+        aj.job->record_stats(st);
+        if (!cancelled) notify_finished(*aj.job, st, aj.generated);
+        emit_request_log(*aj.job, st);
+        std::shared_ptr<Job> finished_job = std::move(aj.job);
+        remove_active_job(finished_job);
+        finished_job->finish();
+    };
+
+    for (;;) {
+        for (std::size_t i = 0; i < active_jobs.size();) {
+            if (!active_jobs[i].job->is_cancelled() && !active_jobs[i].job->is_stopped()) {
+                ++i;
+                continue;
+            }
+            retire_pre_step(active_jobs[i]);
+            active_jobs.erase(active_jobs.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+
+        newly_admitted.clear();
+        skipped_waiting.clear();
+        bool should_exit = false;
+        {
+            std::unique_lock lock(mu_);
+            if (active_jobs.empty()) {
+                cv_.wait(lock, [&] { return !waiting_.empty() || closed_; });
+            }
+            if (closed_) {
+                should_exit = true;
+                active_batch_.clear();
+            } else {
+                const int eff_max_batch = std::max(1, engine_.max_batch());
+                while (!waiting_.empty() &&
+                       static_cast<int>(active_batch_.size()) < eff_max_batch) {
+                    std::shared_ptr<Job> next = std::move(waiting_.front());
+                    waiting_.pop_front();
+                    if (next->is_cancelled() || next->is_stopped()) {
+                        skipped_waiting.push_back(std::move(next));
+                        continue;
+                    }
+                    active_batch_.push_back(next);
+                    newly_admitted.push_back(std::move(next));
+                }
+            }
+        }
+
+        for (auto& skipped : skipped_waiting) {
+            skipped->finish();
+        }
+
+        if (should_exit) {
+            for (ActiveJob& aj : active_jobs) {
+                engine_.release_request(aj.slot_handle, true);
+                aj.job->finish();
+            }
+            active_jobs.clear();
+            return;
+        }
+
+        for (auto& job : newly_admitted) {
+            if (job->is_cancelled() || job->is_stopped()) {
+                remove_active_job(job);
+                job->finish();
+                continue;
+            }
+            job->mark_started();
+            int handle = -1;
+            try {
+                const Prompt prompt{job->prompt_ids, job->images};
+                handle = engine_.begin_request(prompt, job->max_new_tokens, job->sampling,
+                                               stop_list_, job->cancel_token(),
+                                               &job->reused_tokens_);
+            } catch (const std::exception& e) {
+                const std::string msg = std::string("generation failed: ") + e.what();
+                log::error(msg);
+                job->fail(msg);
+                remove_active_job(job);
+                job->finish();
+                continue;
+            } catch (...) {
+                log::error("generation failed: unknown exception");
+                job->fail("generation failed: unknown exception");
+                remove_active_job(job);
+                job->finish();
+                continue;
+            }
+
+            ActiveJob aj;
+            aj.job = std::move(job);
+            aj.slot_handle = handle;
+            if (on_finished_ && !aj.job->prompt_text.empty() && aj.job->max_new_tokens > 0) {
+                aj.generated.reserve(
+                    static_cast<std::size_t>(std::min(aj.job->max_new_tokens, 4096)));
+            }
+            active_jobs.push_back(std::move(aj));
+        }
+
+        for (std::size_t i = 0; i < active_jobs.size();) {
+            if (!active_jobs[i].job->is_cancelled() && !active_jobs[i].job->is_stopped()) {
+                ++i;
+                continue;
+            }
+            retire_pre_step(active_jobs[i]);
+            active_jobs.erase(active_jobs.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+
+        if (active_jobs.empty()) continue;
+
+        active_handles.clear();
+        active_handles.reserve(active_jobs.size());
+        for (const ActiveJob& aj : active_jobs) {
+            active_handles.push_back(aj.slot_handle);
+        }
+        steps.clear();
+
+        try {
+            engine_.step_requests(active_handles, steps);
+        } catch (const std::exception& e) {
+            const std::string msg = std::string("generation failed: ") + e.what();
+            log::error(msg);
+            for (ActiveJob& aj : active_jobs) {
+                engine_.release_request(aj.slot_handle, true);
+                aj.job->fail(msg);
+                remove_active_job(aj.job);
+                aj.job->finish();
+            }
+            active_jobs.clear();
+            continue;
+        } catch (...) {
+            log::error("generation failed: unknown exception");
+            for (ActiveJob& aj : active_jobs) {
+                engine_.release_request(aj.slot_handle, true);
+                aj.job->fail("generation failed: unknown exception");
+                remove_active_job(aj.job);
+                aj.job->finish();
+            }
+            active_jobs.clear();
+            continue;
+        }
+
+        for (const EngineSlotStep& step : steps) {
+            auto it = std::find_if(
+                active_jobs.begin(), active_jobs.end(),
+                [&](const ActiveJob& aj) { return aj.slot_handle == step.slot_handle; });
+            if (it == active_jobs.end()) continue;
+            ActiveJob& aj = *it;
+            aj.last_stats = step.stats;
+            aj.has_stats = true;
+
+            bool hit_stop_tok = false;
+            bool hit_max_tok = false;
+            if (!step.tokens.empty()) {
+                if (on_finished_ && !aj.job->prompt_text.empty()) {
+                    aj.generated.insert(aj.generated.end(), step.tokens.begin(), step.tokens.end());
+                }
+                batch.clear();
+                for (int32_t tok : step.tokens) {
+                    if (aj.job->is_cancelled() || aj.job->is_stopped()) {
+                        break;
+                    }
+                    batch.push_back(tok);
+                    ++aj.emitted;
+                    if (stop_set_.contains(tok)) {
+                        hit_stop_tok = true;
+                        break;
+                    }
+                    if (aj.emitted >= aj.job->max_new_tokens) {
+                        hit_max_tok = true;
+                        break;
+                    }
+                    if (aj.job->is_cancelled() || aj.job->is_stopped()) {
+                        break;
+                    }
+                }
+                aj.job->push(batch);
+            }
+
+            if (step.failure.has_value()) {
+                const std::string msg = step.failure->starts_with("generation failed:")
+                                            ? *step.failure
+                                            : ("generation failed: " + *step.failure);
+                log::error(msg);
+                engine_.release_request(aj.slot_handle, true);
+                aj.job->fail(msg);
+                std::shared_ptr<Job> failed_job = std::move(aj.job);
+                active_jobs.erase(it);
+                remove_active_job(failed_job);
+                failed_job->finish();
+                continue;
+            }
+
+            const bool job_cancelled =
+                aj.job->is_cancelled() ||
+                (step.finished && step.stats.finish == FinishReason::cancelled);
+            const bool job_stopped = !job_cancelled && (hit_stop_tok || aj.job->is_stopped());
+            const bool should_retire = step.finished || job_cancelled || job_stopped || hit_max_tok;
+            if (!should_retire) continue;
+
+            GenerateStats st = step.stats;
+            st.generated_tokens = aj.emitted;
+            if (job_cancelled) {
+                st.finish = FinishReason::cancelled;
+                st.materialized_tokens = 0;
+                st.drafter_synced = false;
+            } else if (job_stopped) {
+                st.finish = FinishReason::stop;
+                if (st.materialized_tokens > aj.emitted) st.materialized_tokens = aj.emitted;
+            } else if (!step.finished && hit_max_tok) {
+                st.finish = FinishReason::length;
+                if (st.materialized_tokens > aj.emitted) st.materialized_tokens = aj.emitted;
+            }
+
+            engine_.release_request(aj.slot_handle, job_cancelled);
+            aj.job->record_stats(st);
+            if (!job_cancelled) notify_finished(*aj.job, st, aj.generated);
+            emit_request_log(*aj.job, st);
+            std::shared_ptr<Job> done_job = std::move(aj.job);
+            active_jobs.erase(it);
+            remove_active_job(done_job);
+            done_job->finish();
         }
     }
 }
@@ -214,21 +519,8 @@ void Scheduler::run_job(Job& job) {
             prompt, job.max_new_tokens, job.sampling, stop_list_, on_tokens, job.cancel_token(),
             &job.reused_tokens_);
         job.record_stats(st);
-        if (on_finished_ && !job.prompt_text.empty() && st.finish == FinishReason::stop &&
-            st.drafter_synced && st.materialized_tokens > 0 &&
-            static_cast<std::size_t>(st.materialized_tokens) <= generated.size()) {
-            on_finished_(job, st,
-                         std::span<const int32_t>(generated.data(),
-                                                  static_cast<std::size_t>(st.materialized_tokens)));
-        }
-        char fields[256];
-        std::snprintf(fields, sizeof(fields),
-                      "id=%s reuse=%.*s reused=%d prefilled=%d generated=%d prefill_s=%.3f decode_s=%.3f",
-                      job.id.c_str(),
-                      static_cast<int>(name_of(st.reuse).size()), name_of(st.reuse).data(),
-                      st.reused_tokens, st.prompt_tokens - st.reused_tokens, st.generated_tokens,
-                      st.prefill_s, st.decode_s);
-        log::emit("request", fields);
+        notify_finished(job, st, generated);
+        emit_request_log(job, st);
     } catch (const std::exception& e) {
         log::error(std::string("generation failed: ") + e.what());
         job.fail(std::string("generation failed: ") + e.what());
@@ -238,4 +530,4 @@ void Scheduler::run_job(Job& job) {
     }
 }
 
-}  // namespace seppia
+}
